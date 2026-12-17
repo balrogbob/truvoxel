@@ -1,6 +1,5 @@
 #pragma once
 #include <cstdint>
-#include <vector>
 
 #include "gpu/vk.hpp"
 
@@ -40,8 +39,14 @@ public:
 
     void waitIdle() const;
 
-    // Process-wide counts of validation messages since start (incremented by the
-    // debug messenger callback; atomic).
+    // True when validation was requested AND both VK_LAYER_KHRONOS_validation and the
+    // debug messenger are active, i.e. the counters below are meaningful.
+    bool validationActive() const { return m_validationActive; }
+
+    // Process-wide counts of messages of type VALIDATION since start (incremented by the
+    // debug messenger callback; atomic). GENERAL/PERFORMANCE messages (loader, driver,
+    // third-party layers) are logged but not counted. Messages emitted while the Context
+    // is destroyed are counted too, so read these after the Context is gone.
     static uint32_t validationErrorCount();
     static uint32_t validationWarningCount();
 
@@ -55,6 +60,7 @@ private:
     uint32_t m_queueFamily = 0;
     VkPhysicalDeviceProperties m_properties{};
     bool m_rayTracingSupported = false;
+    bool m_validationActive = false;
 };
 
 } // namespace tv

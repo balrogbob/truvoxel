@@ -19,17 +19,23 @@ std::atomic<uint32_t> g_validationWarnings{0};
 
 constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
 
+constexpr int kEnumerateAttempts = 8;
+
 VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
-                                             VkDebugUtilsMessageTypeFlagsEXT /*types*/,
+                                             VkDebugUtilsMessageTypeFlagsEXT types,
                                              const VkDebugUtilsMessengerCallbackDataEXT* data,
                                              void* /*userData*/) {
     const char* msg = (data != nullptr && data->pMessage != nullptr) ? data->pMessage : "(no message)";
+    const bool isValidation = (types & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) != 0;
+    const char* tag = isValidation ? "validation"
+                      : (types & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT) != 0 ? "performance"
+                                                                                       : "general";
     if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
-        g_validationErrors.fetch_add(1, std::memory_order_relaxed);
-        TV_LOG_ERROR("[validation] %s", msg);
+        if (isValidation) g_validationErrors.fetch_add(1, std::memory_order_relaxed);
+        TV_LOG_ERROR("[%s] %s", tag, msg);
     } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0) {
-        g_validationWarnings.fetch_add(1, std::memory_order_relaxed);
-        TV_LOG_WARN("[validation] %s", msg);
+        if (isValidation) g_validationWarnings.fetch_add(1, std::memory_order_relaxed);
+        TV_LOG_WARN("[%s] %s", tag, msg);
     }
     return VK_FALSE;
 }
@@ -66,36 +72,52 @@ bool containsName(const std::vector<const char*>& names, const char* name) {
     return false;
 }
 
+// Two-call enumeration: query(&count, nullptr) then query(&count, data). If the count changed
+// in between the driver returns VK_INCOMPLETE and the whole sequence is retried. Other
+// errors are fatal. query has the signature (uint32_t*, T*) -> VkResult.
+template <typename T, typename Query>
+std::vector<T> enumerateAll(const char* what, Query query) {
+    for (int attempt = 0; attempt < kEnumerateAttempts; ++attempt) {
+        uint32_t count = 0;
+        const VkResult countResult = query(&count, nullptr);
+        if (countResult != VK_SUCCESS) TV_FATAL("%s failed: %s", what, vkResultString(countResult));
+        std::vector<T> items(count);
+        const VkResult result = query(&count, items.data());
+        if (result == VK_SUCCESS) {
+            items.resize(count);
+            return items;
+        }
+        if (result != VK_INCOMPLETE) TV_FATAL("%s failed: %s", what, vkResultString(result));
+    }
+    TV_FATAL("%s kept returning VK_INCOMPLETE after %d attempts", what, kEnumerateAttempts);
+}
+
 std::vector<VkExtensionProperties> enumerateInstanceExtensions() {
-    uint32_t count = 0;
-    TV_VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr));
-    std::vector<VkExtensionProperties> props(count);
-    TV_VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data()));
-    return props;
+    return enumerateAll<VkExtensionProperties>(
+        "vkEnumerateInstanceExtensionProperties", [](uint32_t* count, VkExtensionProperties* data) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, data);
+        });
 }
 
 std::vector<VkLayerProperties> enumerateInstanceLayers() {
-    uint32_t count = 0;
-    TV_VK_CHECK(vkEnumerateInstanceLayerProperties(&count, nullptr));
-    std::vector<VkLayerProperties> props(count);
-    TV_VK_CHECK(vkEnumerateInstanceLayerProperties(&count, props.data()));
-    return props;
+    return enumerateAll<VkLayerProperties>("vkEnumerateInstanceLayerProperties",
+                                           [](uint32_t* count, VkLayerProperties* data) {
+                                               return vkEnumerateInstanceLayerProperties(count, data);
+                                           });
 }
 
 std::vector<VkExtensionProperties> enumerateDeviceExtensions(VkPhysicalDevice device) {
-    uint32_t count = 0;
-    TV_VK_CHECK(vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr));
-    std::vector<VkExtensionProperties> props(count);
-    TV_VK_CHECK(vkEnumerateDeviceExtensionProperties(device, nullptr, &count, props.data()));
-    return props;
+    return enumerateAll<VkExtensionProperties>(
+        "vkEnumerateDeviceExtensionProperties", [device](uint32_t* count, VkExtensionProperties* data) {
+            return vkEnumerateDeviceExtensionProperties(device, nullptr, count, data);
+        });
 }
 
 std::vector<VkPhysicalDevice> enumeratePhysicalDevices(VkInstance instance) {
-    uint32_t count = 0;
-    TV_VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
-    std::vector<VkPhysicalDevice> devices(count);
-    TV_VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
-    return devices;
+    return enumerateAll<VkPhysicalDevice>("vkEnumeratePhysicalDevices",
+                                          [instance](uint32_t* count, VkPhysicalDevice* data) {
+                                              return vkEnumeratePhysicalDevices(instance, count, data);
+                                          });
 }
 
 std::string versionString(uint32_t v) {
@@ -267,11 +289,30 @@ Context::Context(const ContextDesc& desc, const Window& window) {
     instanceInfo.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     instanceInfo.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
-    TV_VK_CHECK(vkCreateInstance(&instanceInfo, nullptr, &m_instance));
+    const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &m_instance);
+    if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER || instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT) {
+        TV_FATAL("vkCreateInstance failed: %s (no Vulkan 1.3 driver installed / surface extension missing; "
+                 "install GPU drivers)",
+                 vkResultString(instanceResult));
+    }
+    if (instanceResult != VK_SUCCESS) TV_FATAL("vkCreateInstance failed: %s", vkResultString(instanceResult));
     volkLoadInstance(m_instance);
 
     if (debugUtils) {
         TV_VK_CHECK(vkCreateDebugUtilsMessengerEXT(m_instance, &messengerInfo, nullptr, &m_messenger));
+    }
+
+    // Validation counts are meaningful only if the layer and the messenger both came up.
+    const bool layerEnabled = !layers.empty();
+    m_validationActive = desc.enableValidation && layerEnabled && m_messenger != VK_NULL_HANDLE;
+    if (desc.enableValidation && !m_validationActive) {
+        std::string missing;
+        if (!layerEnabled) missing = kValidationLayerName;
+        if (!debugUtils) {
+            if (!missing.empty()) missing += ", ";
+            missing += VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        }
+        TV_LOG_WARN("validation requested but not active (missing: %s)", missing.c_str());
     }
 
     m_surface = window.createSurface(m_instance);

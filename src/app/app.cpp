@@ -53,8 +53,8 @@ struct BackgroundPipeline {
 void printUsage(std::FILE* out) {
     std::fprintf(out,
                  "usage: truvoxel [options]\n"
-                 "  --width N        window width in pixels, 1..%u (default 1280)\n"
-                 "  --height N       window height in pixels, 1..%u (default 720)\n"
+                 "  --width N        window width in screen coordinates, 1..%u (default 1280)\n"
+                 "  --height N       window height in screen coordinates, 1..%u (default 720)\n"
                  "  --frames N       render N frames then exit; 0 runs until the window closes (default 0)\n"
                  "  --validation     enable Vulkan validation layers\n"
                  "  --no-validation  disable Vulkan validation layers\n"
@@ -297,8 +297,11 @@ void recordFrame(VkCommandBuffer cmd, const Swapchain& swapchain, uint32_t image
     toPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     toPresent.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     toPresent.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    toPresent.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
-    toPresent.dstAccessMask = 0;
+    // Declares the present read to synchronization validation: without it, every present reports
+    // SYNC-HAZARD-PRESENT-AFTER-WRITE. Presentation is already ordered by the renderFinished
+    // semaphore, so this only changes what the validation layer sees.
+    toPresent.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    toPresent.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
     toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     toPresent.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -318,12 +321,7 @@ void recordFrame(VkCommandBuffer cmd, const Swapchain& swapchain, uint32_t image
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
-    AppOptions opts;
-#ifdef NDEBUG
-    opts.validation = false;
-#else
-    opts.validation = true;
-#endif
+    AppOptions opts; // validation defaults to kDefaultValidation (on in debug builds)
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -349,12 +347,21 @@ AppOptions parseOptions(int argc, char** argv) {
     return opts;
 }
 
-int runApp(const AppOptions& options) {
-    TV_LOG_INFO("options: %ux%u frames=%u validation=%s vsync=%s", options.width, options.height,
-                options.frames, options.validation ? "on" : "off", options.vsync ? "on" : "off");
+// True when the framebuffer no longer matches the swapchain extent (used for SUBOPTIMAL).
+static bool framebufferDiffers(const Window& window, VkExtent2D extent) {
+    int w = 0;
+    int h = 0;
+    window.framebufferSize(w, h);
+    return w < 0 || h < 0 || static_cast<uint32_t>(w) != extent.width ||
+           static_cast<uint32_t>(h) != extent.height;
+}
 
-    // Declaration order matters for destruction: Swapchain, then Context, then Window.
-    // The per-frame objects and pipeline are released explicitly below, before these.
+// Owns every object that holds Vulkan or GLFW state. Everything is destroyed when this returns
+// (Swapchain, then Context, then Window), so validation messages emitted during teardown are
+// counted by the caller. validationActive receives Context::validationActive().
+static void runScoped(const AppOptions& options, bool& validationActive) {
+    // Declaration order matters for destruction: Swapchain first, then Context, then Window.
+    // The per-frame objects and pipeline are released explicitly at the end, before these.
     WindowDesc windowDesc;
     windowDesc.width = static_cast<int>(options.width);
     windowDesc.height = static_cast<int>(options.height);
@@ -363,8 +370,11 @@ int runApp(const AppOptions& options) {
     ContextDesc contextDesc;
     contextDesc.enableValidation = options.validation;
     Context context(contextDesc, window);
+    validationActive = context.validationActive();
 
     window.waitWhileMinimized();
+    if (window.shouldClose()) return;
+
     int fbWidth = 0;
     int fbHeight = 0;
     window.framebufferSize(fbWidth, fbHeight);
@@ -383,20 +393,22 @@ int runApp(const AppOptions& options) {
     bg.colorFormat = swapchain.format();
     bg.pipeline = createPipeline(device, bg.layout, bg.colorFormat);
 
-    // Rebuilds the swapchain for the current framebuffer size; rebuilds the pipeline if the
-    // format changed. Does nothing for a 0x0 framebuffer (the caller waits for non-zero).
-    auto recreateSwapchain = [&]() {
+    // Rebuilds the swapchain for the current framebuffer size. Returns false if the surface is
+    // not ready (the swapchain is then unchanged); the caller retries on a later frame. The
+    // pipeline is rebuilt only when the swapchain was rebuilt and its format changed.
+    auto recreateSwapchain = [&]() -> bool {
         int w = 0;
         int h = 0;
         window.framebufferSize(w, h);
-        if (w <= 0 || h <= 0) return;
-        swapchain.recreate(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        if (w <= 0 || h <= 0) return false;
+        if (!swapchain.recreate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
         if (swapchain.format() != bg.colorFormat) {
             context.waitIdle();
             vkDestroyPipeline(device, bg.pipeline, nullptr);
             bg.colorFormat = swapchain.format();
             bg.pipeline = createPipeline(device, bg.layout, bg.colorFormat);
         }
+        return true;
     };
 
     const auto startTime = std::chrono::steady_clock::now();
@@ -404,12 +416,19 @@ int runApp(const AppOptions& options) {
     uint32_t statsFrames = 0;
     uint32_t submitted = 0;
     uint32_t slot = 0;
+    bool needRebuild = false;
 
     while (!window.shouldClose() && (options.frames == 0 || submitted < options.frames)) {
         window.pollEvents();
         window.waitWhileMinimized();
         if (window.shouldClose()) break;
-        if (window.consumeResized()) recreateSwapchain();
+
+        if (window.consumeResized()) needRebuild = true;
+        if (needRebuild) {
+            // Surface not ready yet: keep the request and try again on a later iteration.
+            if (!recreateSwapchain()) continue;
+            needRebuild = false;
+        }
 
         FrameSync& frame = frames[slot];
         TV_VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
@@ -417,8 +436,11 @@ int runApp(const AppOptions& options) {
         uint32_t imageIndex = 0;
         const VkResult acquired = swapchain.acquire(frame.imageAvailable, imageIndex);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
-            recreateSwapchain();
-            continue; // fence is still signalled; nothing was submitted
+            // Nothing was submitted and the fence is still signalled. Rebuild at the top of the
+            // next iteration, after pollEvents/waitWhileMinimized, so a not-ready surface does
+            // not spin here.
+            needRebuild = true;
+            continue;
         }
 
         // Only reset the fence once we know work will be submitted for it.
@@ -458,8 +480,12 @@ int runApp(const AppOptions& options) {
         TV_VK_CHECK(vkQueueSubmit2(context.queue(), 1, &submit, frame.inFlight));
 
         const VkResult presented = swapchain.present(context.queue(), imageIndex);
-        if (presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR)
-            recreateSwapchain();
+        if (presented == VK_ERROR_OUT_OF_DATE_KHR) {
+            needRebuild = true;
+        } else if (presented == VK_SUBOPTIMAL_KHR && framebufferDiffers(window, swapchain.extent())) {
+            // SUBOPTIMAL can persist on some platforms; only rebuild when the size really changed.
+            needRebuild = true;
+        }
 
         ++submitted;
         slot = (slot + 1) % kFramesInFlight;
@@ -484,15 +510,26 @@ int runApp(const AppOptions& options) {
         vkDestroyCommandPool(device, frame.pool, nullptr); // frees frame.cmd
     }
     frames.clear();
+}
 
-    int exitCode = 0;
-    if (options.validation) {
-        const uint32_t errors = Context::validationErrorCount();
-        const uint32_t warnings = Context::validationWarningCount();
-        TV_LOG_INFO("validation: %u errors, %u warnings", errors, warnings);
-        if (errors > 0) exitCode = 1;
+int runApp(const AppOptions& options) {
+    TV_LOG_INFO("options: %ux%u frames=%u validation=%s vsync=%s", options.width, options.height,
+                options.frames, options.validation ? "on" : "off", options.vsync ? "on" : "off");
+
+    bool validationActive = false;
+    runScoped(options, validationActive);
+
+    // Read the counters only now: teardown messages (leaked objects reported by vkDestroyDevice /
+    // vkDestroyInstance) are emitted while Swapchain, Context and Window are destroyed above.
+    if (!options.validation) return 0;
+    if (!validationActive) {
+        TV_LOG_ERROR("validation requested but not active");
+        return 1;
     }
-    return exitCode;
+    const uint32_t errors = Context::validationErrorCount();
+    const uint32_t warnings = Context::validationWarningCount();
+    TV_LOG_INFO("validation: %u errors, %u warnings", errors, warnings);
+    return errors > 0 ? 1 : 0;
 }
 
 } // namespace tv

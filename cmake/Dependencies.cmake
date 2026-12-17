@@ -24,17 +24,14 @@ FetchContent_Declare(volk
     GIT_SHALLOW    TRUE
     SOURCE_SUBDIR  cmake/tv-volk-sources-only
 )
-FetchContent_Populate(volk)
+FetchContent_MakeAvailable(volk)
 
-if(NOT TARGET volk)
-    add_library(volk STATIC ${volk_SOURCE_DIR}/volk.c)
-    target_include_directories(volk PUBLIC ${volk_SOURCE_DIR})
-    target_link_libraries(volk PUBLIC Vulkan::Headers)
-    target_compile_definitions(volk PUBLIC VK_NO_PROTOTYPES)
-    if(NOT WIN32)
-        target_link_libraries(volk PUBLIC ${CMAKE_DL_LIBS})
-    endif()
-    add_library(tv::volk ALIAS volk)
+add_library(volk STATIC ${volk_SOURCE_DIR}/volk.c)
+target_include_directories(volk PUBLIC ${volk_SOURCE_DIR})
+target_link_libraries(volk PUBLIC Vulkan::Headers)
+target_compile_definitions(volk PUBLIC VK_NO_PROTOTYPES)
+if(NOT WIN32)
+    target_link_libraries(volk PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 # ---------------------------------------------------------------------------

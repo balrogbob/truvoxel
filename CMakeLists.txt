@@ -17,15 +17,15 @@ endif()
 
 option(TV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in TruVoxel targets" OFF)
 
-include(cmake/Dependencies.cmake)
-include(cmake/Shaders.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/Dependencies.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/Shaders.cmake)
 
 # ---------------------------------------------------------------------------
 # Warning interface (applied PRIVATE to our targets only; never to third-party code)
 # ---------------------------------------------------------------------------
 add_library(tv_warnings INTERFACE)
 target_compile_options(tv_warnings INTERFACE
-    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8 /external:anglebrackets /external:W0>
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
 )
 if(TV_WARNINGS_AS_ERRORS)
@@ -35,8 +35,18 @@ if(TV_WARNINGS_AS_ERRORS)
     )
 endif()
 
+# ---------------------------------------------------------------------------
+# Required compile flags (correctness, not warnings). src/core/log.hpp's TV_ASSERT
+# uses C++20 __VA_OPT__, which MSVC's traditional preprocessor does not support, so
+# /Zc:preprocessor is mandatory. Linked PRIVATE into every TruVoxel target.
+# ---------------------------------------------------------------------------
+add_library(tv_compile_options INTERFACE)
+target_compile_options(tv_compile_options INTERFACE
+    $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>
+)
+
 function(tv_configure_target target)
-    target_link_libraries(${target} PRIVATE tv_warnings)
+    target_link_libraries(${target} PRIVATE tv_warnings tv_compile_options)
     if(MSVC)
         target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()

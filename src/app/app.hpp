@@ -3,11 +3,17 @@
 
 namespace tv {
 
+#ifdef NDEBUG
+inline constexpr bool kDefaultValidation = false;
+#else
+inline constexpr bool kDefaultValidation = true;
+#endif
+
 struct AppOptions {
-    uint32_t width = 1280;
+    uint32_t width = 1280;   // window size in screen coordinates (framebuffer may differ on HiDPI)
     uint32_t height = 720;
     uint32_t frames = 0;     // 0 = run until window closed; N = render N frames then exit
-    bool validation = false; // default: true in debug builds (no NDEBUG), false in release
+    bool validation = kDefaultValidation;
     bool vsync = true;
 };
 
@@ -15,8 +21,10 @@ struct AppOptions {
 // On --help prints usage and exits(0); on bad input prints usage and exits(2).
 AppOptions parseOptions(int argc, char** argv);
 
-// Runs the app. Returns process exit code: 0 on success; 1 if validation was enabled and
-// any validation error was reported during the run.
+// Runs the app. Escape or closing the window quits. Returns the process exit code:
+// 0 on success; 1 if validation was requested but is not active (layer or debug_utils
+// missing), or if any validation error was reported during the run, including during
+// teardown (counts are read after the Window/Context/Swapchain are destroyed).
 int runApp(const AppOptions& options);
 
 } // namespace tv

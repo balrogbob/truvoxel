@@ -57,17 +57,24 @@ jobs:
             xvfb
 
       - name: Restore FetchContent cache
+        # FetchContent sources live in .deps (see FETCHCONTENT_BASE_DIR below). The *-src trees
+        # and the *-subbuild download projects (whose stamp files stop FetchContent re-cloning)
+        # are cached; both are compiler- and build-type-independent, so one entry per OS serves
+        # all matrix legs and is keyed on the pinned versions.
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: fetchcontent-linux-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake') }}
+          path: |
+            .deps/*-src
+            .deps/*-subbuild
+          key: fetchcontent-linux-${{ hashFiles('cmake/Dependencies.cmake') }}
           restore-keys: |
-            fetchcontent-linux-${{ matrix.compiler }}-${{ matrix.build_type }}-
+            fetchcontent-linux-
 
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
           -DTV_WARNINGS_AS_ERRORS=ON
 
       - name: Build
@@ -104,37 +111,44 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install glslangValidator (KhronosGroup/glslang main-tot)
-        # The main-tot release publishes glslang-main-windows-x86_64-<config>.zip
-        # (see .github/workflows/continuous_deployment.yml in KhronosGroup/glslang).
-        # The archive ships bin/glslang.exe only; the build looks for
-        # glslangValidator, so a copy under that name is added alongside it.
+      - name: Install glslang (KhronosGroup/glslang 16.7.0)
+        # Pinned to a tagged release instead of the rolling main-tot release, so CI does not
+        # change underneath us. The Windows zip for this tag ships bin/glslang.exe. CMake's
+        # find_program accepts the name "glslang" as well as "glslangValidator", so no rename
+        # is needed; the bin directory is simply added to PATH.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $url = 'https://github.com/KhronosGroup/glslang/releases/download/main-tot/glslang-main-windows-x86_64-release.zip'
+          $url = 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip'
           $dir = Join-Path $env:RUNNER_TEMP 'glslang'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $zip = Join-Path $dir 'glslang.zip'
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Remove-Item -Path $zip -Force
           $bin = Join-Path $dir 'bin'
-          Copy-Item -Path (Join-Path $bin 'glslang.exe') -Destination (Join-Path $bin 'glslangValidator.exe') -Force
           Add-Content -Path $env:GITHUB_PATH -Value $bin
-          & (Join-Path $bin 'glslangValidator.exe') -v
+          & (Join-Path $bin 'glslang.exe') -v
 
       - name: Restore FetchContent cache
+        # Same scheme as Linux: .deps/*-src and .deps/*-subbuild are cached, keyed on the pinned
+        # dependency versions and the OS, not on the compiler or build type.
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: fetchcontent-windows-${{ matrix.build_type }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake') }}
+          path: |
+            .deps/*-src
+            .deps/*-subbuild
+          key: fetchcontent-windows-${{ hashFiles('cmake/Dependencies.cmake') }}
           restore-keys: |
-            fetchcontent-windows-${{ matrix.build_type }}-
+            fetchcontent-windows-
 
+      # TODO: MSVC warnings have not been seen yet. Keep /WX off until the first green Windows
+      # run has been reviewed, then set this back to ON.
       - name: Configure (Visual Studio default generator)
         run: >
           cmake -S . -B build
-          -DTV_WARNINGS_AS_ERRORS=ON
+          -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
+          -DTV_WARNINGS_AS_ERRORS=OFF
 
       - name: Build
         run: cmake --build build --config ${{ matrix.build_type }} --parallel

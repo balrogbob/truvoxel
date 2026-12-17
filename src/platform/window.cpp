@@ -35,6 +35,12 @@ Window::Window(const WindowDesc& desc) {
         if (self)
             self->m_resized = true;
     });
+
+    // Escape requests a clean shutdown, same as closing the window.
+    glfwSetKeyCallback(m_window, [](GLFWwindow* window, int key, int, int action, int) {
+        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+    });
 }
 
 Window::~Window() {
@@ -72,9 +78,7 @@ bool Window::consumeResized() {
 }
 
 std::vector<const char*> Window::requiredInstanceExtensions() const {
-    if (glfwVulkanSupported() != GLFW_TRUE)
-        TV_FATAL("GLFW reports that Vulkan is not supported on this system");
-
+    // Vulkan support was already verified by the constructor.
     uint32_t count = 0;
     const char** extensions = glfwGetRequiredInstanceExtensions(&count);
     if (!extensions)

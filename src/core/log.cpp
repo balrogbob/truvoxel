@@ -54,6 +54,33 @@ const char* levelPrefix(LogLevel level) {
     return "[info] ";
 }
 
+// Strips the directory part of a path, treating both '/' and '\\' as separators.
+const char* baseName(const char* path) {
+    if (!path)
+        return "<unknown>";
+    const char* base = path;
+    for (const char* p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    return base;
+}
+
+// Writes "[fatal] <basename>:<line>: <body>\n" to stderr and aborts. Never returns.
+[[noreturn]] void failWithText(const char* file, int line, const std::string& body) {
+    std::string text = "[fatal] ";
+    text += baseName(file);
+    text += ':';
+    text += std::to_string(line);
+    text += ": ";
+    text += body;
+    text += '\n';
+
+    writeLine(stderr, text);
+    std::fflush(stderr);
+    std::abort();
+}
+
 } // namespace
 
 void logMessage(LogLevel level, const char* fmt, ...) {
@@ -77,17 +104,26 @@ void fatal(const char* file, int line, const char* fmt, ...) {
     va_start(args, fmt);
     const std::string message = formatMessage(fmt, args);
     va_end(args);
+    failWithText(file, line, message);
+}
 
-    std::string text = "[fatal] ";
-    text += file;
-    text += ':';
-    text += std::to_string(line);
-    text += ": ";
-    text += message;
-    text += '\n';
+void fatalAssert(const char* file, int line, const char* cond) {
+    std::string body = "assertion failed: ";
+    body += cond ? cond : "<null>";
+    failWithText(file, line, body);
+}
 
-    writeLine(stderr, text);
-    std::abort();
+void fatalAssert(const char* file, int line, const char* cond, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    const std::string message = formatMessage(fmt, args);
+    va_end(args);
+
+    std::string body = "assertion failed: ";
+    body += cond ? cond : "<null>";
+    body += " -- ";
+    body += message;
+    failWithText(file, line, body);
 }
 
 } // namespace tv
