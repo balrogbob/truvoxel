@@ -69,6 +69,23 @@ add_library(tv_core STATIC
 target_include_directories(tv_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
 tv_configure_target(tv_core)
 
+# CPU voxel data structure (sparse 64-tree) and procedural content. No GPU dependency.
+add_library(tv_voxel STATIC
+    src/voxel/format.cpp
+    src/voxel/run_allocator.cpp
+    src/voxel/tree.cpp
+    src/voxel/raycast.cpp
+    src/world/noise.cpp
+    src/world/generators.cpp
+)
+target_link_libraries(tv_voxel PUBLIC tv_core)
+# Procedural content must be bit-identical on every compiler: no FMA contraction.
+target_compile_options(tv_voxel PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>
+    $<$<CXX_COMPILER_ID:MSVC>:/fp:precise>
+)
+tv_configure_target(tv_voxel)
+
 add_library(tv_gpu STATIC
     src/gpu/vk.cpp
     src/gpu/context.cpp
@@ -121,12 +138,22 @@ if(BUILD_TESTING)
     add_executable(tv_tests
         tests/test_main.cpp
         tests/tlsf_test.cpp
+        tests/run_allocator_test.cpp
+        tests/format_test.cpp
+        tests/tree_test.cpp
+        tests/raycast_test.cpp
+        tests/noise_test.cpp
     )
-    target_link_libraries(tv_tests PRIVATE tv_core)
+    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     add_test(NAME unit COMMAND tv_tests)
-    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 120)
+    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 60)
+
+    # Tree build / ray throughput (not a test; run by hand, Release only).
+    add_executable(voxel_bench tools/voxel_bench.cpp)
+    target_link_libraries(voxel_bench PRIVATE tv_voxel)
+    tv_configure_target(voxel_bench)
 
     add_test(NAME smoke COMMAND truvoxel --frames 120 --validation)
     set_tests_properties(smoke PROPERTIES

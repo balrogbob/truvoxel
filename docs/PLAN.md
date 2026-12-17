@@ -197,7 +197,7 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M0 | Repo scaffold: CMake, GLFW, volk, shader build, validation layers, CI building on Linux + Windows | Window clears to a colour; zero validation errors |
 | M1 | GPU foundation: memory allocator, buffers, bindless descriptors, render graph v1, timestamps, hot reload | Fullscreen compute pass writing to swapchain, timings overlay |
 | M2 | CPU 64-tree: build from dense array/generator, edit API, unit tests (insert/remove/query/ray) | Tests pass; CPU ray cast matches brute force on random scenes |
-| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural 160 m terrain renders; ≥ 4 M unique visible voxels counted; ≥ 60 fps at 1440p primary-only |
+| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural 160 m terrain renders; ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
 | M4 | Path tracer v1: sun/sky, diffuse + emissive materials, NEE, 2 bounces, accumulation when camera is still | Converged image matches a CPU reference render within tolerance |
 | M5 | Denoiser + TAA: temporal reprojection, SVGF à-trous, TAA | Moving camera at 1 spp stable; target 60 fps at 1440p |
 | M6 | Radiance cache (§4.2) | Equal-time comparison shows lower noise vs. plain 2-bounce |
