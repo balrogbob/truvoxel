@@ -5,8 +5,10 @@
 #include "test.hpp"
 
 int main(int argc, char** argv) {
-    // Line-buffered so a hang or abort under ctest still shows the last "[ RUN ]" line.
-    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    // Unbuffered so a hang or abort under ctest still shows the last "[ RUN ]" line. (Not
+    // _IOLBF: MSVC's CRT has no line buffering and rejects it with size 0 as an invalid
+    // parameter, aborting the process.)
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::string filter = argc > 1 ? argv[1] : "";
     int ran = 0;
     int failed = 0;
