@@ -235,9 +235,14 @@ the same structure.
 
 ## 10. Open decisions
 
-These have defaults above but should be confirmed:
-1. **Target hardware**: is hardware RT required, or must it run on non-RT GPUs too? (Default: both.)
-2. **Shader language**: GLSL (default) or Slang.
-3. **Content**: procedural worlds, imported volumes, or voxelized meshes first? (Default: procedural.)
-4. **Dynamic content**: are moving voxel objects (separate trees as TLAS instances) needed early?
-5. **Platforms**: Linux + Windows (default); macOS via MoltenVK is out of scope for ray tracing.
+Decided:
+- **Target hardware: both.** The compute traversal is the required baseline and must meet
+  every §1 target on its own; hardware RT is an optional, faster backend chosen at runtime
+  when `VK_KHR_ray_tracing_pipeline`/`VK_KHR_ray_query` are present. Build order stays
+  compute first (M3–M6), hardware RT second (M7), and both must render identical images.
+
+Still open (defaults above apply until confirmed):
+1. **Shader language**: GLSL (default) or Slang.
+2. **Content**: procedural worlds, imported volumes, or voxelized meshes first? (Default: procedural.)
+3. **Dynamic content**: are moving voxel objects (separate trees as TLAS instances) needed early?
+4. **Platforms**: Linux + Windows (default); macOS via MoltenVK is out of scope for ray tracing.
