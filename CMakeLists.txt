@@ -1,0 +1,94 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(truvoxel LANGUAGES C CXX)
+
+# ---------------------------------------------------------------------------
+# Global settings
+# ---------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+get_property(TV_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT TV_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+
+option(TV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in TruVoxel targets" OFF)
+
+include(cmake/Dependencies.cmake)
+include(cmake/Shaders.cmake)
+
+# ---------------------------------------------------------------------------
+# Warning interface (applied PRIVATE to our targets only; never to third-party code)
+# ---------------------------------------------------------------------------
+add_library(tv_warnings INTERFACE)
+target_compile_options(tv_warnings INTERFACE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+)
+if(TV_WARNINGS_AS_ERRORS)
+    target_compile_options(tv_warnings INTERFACE
+        $<$<CXX_COMPILER_ID:MSVC>:/WX>
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror>
+    )
+endif()
+
+function(tv_configure_target target)
+    target_link_libraries(${target} PRIVATE tv_warnings)
+    if(MSVC)
+        target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Libraries
+# ---------------------------------------------------------------------------
+add_library(tv_core STATIC
+    src/core/log.cpp
+    src/core/paths.cpp
+)
+target_include_directories(tv_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+tv_configure_target(tv_core)
+
+add_library(tv_gpu STATIC
+    src/gpu/vk.cpp
+    src/gpu/context.cpp
+    src/gpu/swapchain.cpp
+    src/gpu/shader.cpp
+    # Window lives in platform/ but belongs here: Context depends on it and
+    # Window depends on Vulkan types.
+    src/platform/window.cpp
+)
+target_link_libraries(tv_gpu PUBLIC tv_core volk glfw)
+target_compile_definitions(tv_gpu PRIVATE GLFW_INCLUDE_NONE)
+tv_configure_target(tv_gpu)
+
+# ---------------------------------------------------------------------------
+# Executable
+# ---------------------------------------------------------------------------
+add_executable(truvoxel
+    src/main.cpp
+    src/app/app.cpp
+)
+target_link_libraries(truvoxel PRIVATE tv_gpu)
+tv_configure_target(truvoxel)
+
+tv_add_shaders(TARGET truvoxel
+    SOURCES
+        shaders/fullscreen.vert
+        shaders/background.frag
+)
+
+# ---------------------------------------------------------------------------
+# Testing
+# ---------------------------------------------------------------------------
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME smoke COMMAND truvoxel --frames 120 --validation)
+    set_tests_properties(smoke PROPERTIES
+        LABELS gpu
+        TIMEOUT 120
+    )
+endif()
