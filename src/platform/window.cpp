@@ -9,8 +9,72 @@
 namespace tv {
 namespace {
 
+constexpr size_t kKeyCount = static_cast<size_t>(Key::Count);
+
 void glfwErrorCallback(int code, const char* description) {
     TV_LOG_ERROR("GLFW error %d: %s", code, description ? description : "(no description)");
+}
+
+// GLFW key code for each Key (GLFW_KEY_UNKNOWN for none).
+int glfwKeyFor(Key key) {
+    switch (key) {
+    case Key::W: return GLFW_KEY_W;
+    case Key::A: return GLFW_KEY_A;
+    case Key::S: return GLFW_KEY_S;
+    case Key::D: return GLFW_KEY_D;
+    case Key::Q: return GLFW_KEY_Q;
+    case Key::E: return GLFW_KEY_E;
+    case Key::Shift: return GLFW_KEY_LEFT_SHIFT;
+    case Key::Ctrl: return GLFW_KEY_LEFT_CONTROL;
+    case Key::Space: return GLFW_KEY_SPACE;
+    case Key::Tab: return GLFW_KEY_TAB;
+    case Key::Num1: return GLFW_KEY_1;
+    case Key::Num2: return GLFW_KEY_2;
+    case Key::Num3: return GLFW_KEY_3;
+    case Key::Num4: return GLFW_KEY_4;
+    case Key::Num5: return GLFW_KEY_5;
+    case Key::Num6: return GLFW_KEY_6;
+    case Key::Num7: return GLFW_KEY_7;
+    case Key::F1: return GLFW_KEY_F1;
+    case Key::F2: return GLFW_KEY_F2;
+    case Key::F12: return GLFW_KEY_F12;
+    case Key::Count: break;
+    }
+    return GLFW_KEY_UNKNOWN;
+}
+
+// Second GLFW key code that also means the key (the right Shift / Ctrl), else GLFW_KEY_UNKNOWN.
+int glfwAltKeyFor(Key key) {
+    switch (key) {
+    case Key::Shift: return GLFW_KEY_RIGHT_SHIFT;
+    case Key::Ctrl: return GLFW_KEY_RIGHT_CONTROL;
+    default: break;
+    }
+    return GLFW_KEY_UNKNOWN;
+}
+
+// The Key a GLFW key code belongs to, or Key::Count when the app does not read it.
+Key keyFromGlfw(int code) {
+    if (code == GLFW_KEY_UNKNOWN) return Key::Count;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        const Key key = static_cast<Key>(i);
+        if (glfwKeyFor(key) == code || glfwAltKeyFor(key) == code) return key;
+    }
+    return Key::Count;
+}
+
+// Cursor capture for right-drag look. Raw motion is only switched on while the cursor is
+// disabled, and switched off before the cursor is shown again.
+void setLookCapture(GLFWwindow* window, bool capture) {
+    if (capture) {
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        if (glfwRawMouseMotionSupported() == GLFW_TRUE)
+            glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+    } else {
+        if (glfwRawMouseMotionSupported() == GLFW_TRUE)
+            glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+    }
 }
 
 } // namespace
@@ -36,10 +100,32 @@ Window::Window(const WindowDesc& desc) {
             self->m_resized = true;
     });
 
-    // Escape requests a clean shutdown, same as closing the window.
+    // Escape requests a clean shutdown, same as closing the window. Presses of the keys the app
+    // reads are latched here, so a press between two frames is not lost.
     glfwSetKeyCallback(m_window, [](GLFWwindow* window, int key, int, int action, int) {
         if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
             glfwSetWindowShouldClose(window, GLFW_TRUE);
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window));
+        if (!self || action != GLFW_PRESS)
+            return;
+        const Key mapped = keyFromGlfw(key);
+        if (mapped != Key::Count)
+            self->m_pressLatch[static_cast<size_t>(mapped)] = true;
+    });
+
+    // Losing focus releases the mouse capture, so the cursor is never stuck hidden.
+    glfwSetWindowFocusCallback(m_window, [](GLFWwindow* window, int focused) {
+        if (focused == GLFW_TRUE)
+            return;
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window));
+        if (!self)
+            return;
+        if (self->m_looking) {
+            self->m_looking = false;
+            setLookCapture(window, false);
+        }
+        self->m_accumDx = 0.0f;
+        self->m_accumDy = 0.0f;
     });
 }
 
@@ -55,6 +141,71 @@ bool Window::shouldClose() const {
 
 void Window::pollEvents() {
     glfwPollEvents();
+
+    // Held state is read now. Presses come from the key callback (m_pressLatch).
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        const Key key = static_cast<Key>(i);
+        const int code = glfwKeyFor(key);
+        const int alt = glfwAltKeyFor(key);
+        const bool down = (code != GLFW_KEY_UNKNOWN && glfwGetKey(m_window, code) == GLFW_PRESS) ||
+                          (alt != GLFW_KEY_UNKNOWN && glfwGetKey(m_window, alt) == GLFW_PRESS);
+        m_keyDown[i] = down;
+    }
+
+    // Right button drag: the cursor is hidden and captured while it is held (only while the
+    // window has focus), and the movement is accumulated until beginFrameInput().
+    const bool rightDown = glfwGetMouseButton(m_window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    const bool focused = glfwGetWindowAttrib(m_window, GLFW_FOCUSED) == GLFW_TRUE;
+    if (rightDown && focused && !m_looking) {
+        m_looking = true;
+        setLookCapture(m_window, true);
+        glfwGetCursorPos(m_window, &m_lastCursorX, &m_lastCursorY);
+    } else if ((!rightDown || !focused) && m_looking) {
+        m_looking = false;
+        setLookCapture(m_window, false);
+    }
+
+    if (m_looking) {
+        double x = 0.0;
+        double y = 0.0;
+        glfwGetCursorPos(m_window, &x, &y);
+        m_accumDx += static_cast<float>(x - m_lastCursorX);
+        m_accumDy += static_cast<float>(y - m_lastCursorY);
+        m_lastCursorX = x;
+        m_lastCursorY = y;
+    }
+}
+
+void Window::beginFrameInput() {
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        m_keyPressed[i] = m_pressLatch[i];
+        m_pressLatch[i] = false;
+    }
+    m_mouseDx = m_accumDx;
+    m_mouseDy = m_accumDy;
+    m_accumDx = 0.0f;
+    m_accumDy = 0.0f;
+}
+
+bool Window::keyDown(Key key) const {
+    return m_keyDown[static_cast<size_t>(key)];
+}
+
+bool Window::keyPressed(Key key) const {
+    return m_keyPressed[static_cast<size_t>(key)];
+}
+
+void Window::mouseDelta(float& dx, float& dy) const {
+    dx = m_mouseDx;
+    dy = m_mouseDy;
+}
+
+void Window::setTitle(const char* title) {
+    glfwSetWindowTitle(m_window, title);
+}
+
+void Window::waitEventsTimeout(double seconds) {
+    glfwWaitEventsTimeout(seconds);
 }
 
 void Window::waitWhileMinimized() {

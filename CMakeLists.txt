@@ -86,6 +86,21 @@ target_compile_options(tv_voxel PRIVATE
 )
 tv_configure_target(tv_voxel)
 
+# CPU side of rendering: camera, shared GPU struct packing, traversal verification, scenes.
+add_library(tv_scene STATIC
+    src/render/gpu_types.cpp
+    src/render/camera.cpp
+    src/render/traversal_check.cpp
+    src/world/scenes.cpp
+)
+target_link_libraries(tv_scene PUBLIC tv_voxel)
+# cameraRay must match shaders/common/camera.glsl (which uses `precise`): no FMA contraction.
+target_compile_options(tv_scene PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>
+    $<$<CXX_COMPILER_ID:MSVC>:/fp:precise>
+)
+tv_configure_target(tv_scene)
+
 add_library(tv_gpu STATIC
     src/gpu/vk.cpp
     src/gpu/context.cpp
@@ -98,11 +113,15 @@ add_library(tv_gpu STATIC
     src/gpu/profiler.cpp
     src/render/graph.cpp
     src/render/debug_text.cpp
+    src/gpu/upload.cpp
+    src/render/voxel_scene.cpp
+    src/render/readback.cpp
+    src/render/voxel_renderer.cpp
     # Window lives in platform/ but belongs here: Context depends on it and
     # Window depends on Vulkan types.
     src/platform/window.cpp
 )
-target_link_libraries(tv_gpu PUBLIC tv_core volk glfw)
+target_link_libraries(tv_gpu PUBLIC tv_core tv_scene volk glfw)
 target_compile_definitions(tv_gpu PRIVATE
     GLFW_INCLUDE_NONE
     # Hot reload bakes absolute source/compiler paths into the binary: keep it out of Release.
@@ -126,7 +145,8 @@ tv_add_shaders(TARGET truvoxel
     SOURCES
         shaders/fullscreen.vert
         shaders/present.frag
-        shaders/test_pattern.comp
+        shaders/primary.comp
+        shaders/shade.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -143,8 +163,9 @@ if(BUILD_TESTING)
         tests/tree_test.cpp
         tests/raycast_test.cpp
         tests/noise_test.cpp
+        tests/camera_test.cpp
     )
-    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel)
+    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     add_test(NAME unit COMMAND tv_tests)
@@ -155,9 +176,24 @@ if(BUILD_TESTING)
     target_link_libraries(voxel_bench PRIVATE tv_voxel)
     tv_configure_target(voxel_bench)
 
-    add_test(NAME smoke COMMAND truvoxel --frames 120 --validation)
+    add_test(NAME smoke COMMAND truvoxel --frames 60 --render-size 640x360 --scene-size 256 --validation)
     set_tests_properties(smoke PROPERTIES
         LABELS gpu
         TIMEOUT 120
     )
+
+    # GPU traversal vs CPU ray cast (every pixel) plus exact unique-voxel / hit-pixel counts.
+    # terrain: the default (frame-filling) view, at tree coordinates near 32768 (float precision);
+    # spheres: overhangs and silhouettes; camera_inside: origin below the stored surface
+    # shell (surface-only storage) inside the content box, rays hitting it from beneath; outside_tree: origin outside the 65536^3 tree
+    # (clipping on entry).
+    set(_verify_common --frames 3 --render-size 480x270 --verify --validation)
+    add_test(NAME gpu_verify_terrain COMMAND truvoxel ${_verify_common} --scene terrain --scene-size 1024)
+    add_test(NAME gpu_verify_spheres COMMAND truvoxel ${_verify_common} --scene spheres --scene-size 512)
+    add_test(NAME gpu_verify_camera_inside COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 256 --camera 32768,30010,32768,30,-10)
+    add_test(NAME gpu_verify_outside_tree COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 256 --camera 32768,70000,-4000,0,-40)
+    set_tests_properties(gpu_verify_terrain gpu_verify_spheres gpu_verify_camera_inside
+                         gpu_verify_outside_tree PROPERTIES LABELS gpu TIMEOUT 120)
 endif()

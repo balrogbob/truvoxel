@@ -1,0 +1,121 @@
+// GLSL mirror of src/render/gpu_types.hpp. Must match it exactly (scalar layout).
+#ifndef TV_GPU_TYPES_GLSL
+#define TV_GPU_TYPES_GLSL
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#define TV_VIEW_SHADED 0u
+#define TV_VIEW_NORMAL 1u
+#define TV_VIEW_DEPTH 2u
+#define TV_VIEW_STEPS 3u
+#define TV_VIEW_MATERIAL 4u
+#define TV_VIEW_VOXEL_ID 5u
+#define TV_VIEW_FACE 6u
+
+#define TV_MAX_MATERIALS 256u
+
+struct TvFrameUniforms {
+    vec3 cameraPosition;
+    float tanHalfFovY;
+    vec3 cameraRight;
+    float aspect;
+    vec3 cameraUp;
+    uint width;
+    vec3 cameraForward;
+    uint height;
+    vec3 sunDirection;
+    float time;
+    uint debugView;
+    uint frameIndex;
+    uint countUnique;
+    uint extent;
+    float invWidth;
+    float invHeight;
+    uint hashEpoch;
+    float exposure;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
+    TvFrameUniforms f;
+};
+
+struct TvMaterial {
+    vec3 albedo;
+    float roughness;
+    vec3 emission;
+    float reserved;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvMaterialRef {
+    TvMaterial m[];
+};
+
+// voxel::Node: uvec4(maskLo, maskHi, childBase, reserved).
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvNodeRef {
+    uvec4 n[];
+};
+// voxel::VoxelAttr: material in bits 0..15, stored normal in bits 16..31.
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer TvAttrRef {
+    uint a[];
+};
+
+struct TvFrameStats {
+    uint uniqueVoxels;
+    uint hitPixels;
+    uint64_t totalSteps;
+    uint maxSteps;
+    uint hashOverflow;
+    uint reserved[2];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvStatsRef {
+    TvFrameStats s;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvHashRef {
+    uint64_t slots[];
+};
+
+// Visibility texel packing (see gpu_types.hpp).
+uint tvEncodeFace(ivec3 n) {
+    if (n.x > 0) return 1u;
+    if (n.x < 0) return 2u;
+    if (n.y > 0) return 3u;
+    if (n.y < 0) return 4u;
+    if (n.z > 0) return 5u;
+    if (n.z < 0) return 6u;
+    return 0u;
+}
+ivec3 tvDecodeFace(uint face) {
+    if (face == 0u || face > 6u) return ivec3(0);
+    int s = (face & 1u) == 1u ? 1 : -1;
+    uint axis = (face - 1u) >> 1;
+    return axis == 0u ? ivec3(s, 0, 0) : (axis == 1u ? ivec3(0, s, 0) : ivec3(0, 0, s));
+}
+uvec4 tvPackVisibility(bool hit, ivec3 voxel, ivec3 normal, uint steps, float t, uint attr) {
+    uint s = min(steps, 4095u) << 19;
+    if (!hit) return uvec4(0u, s, 0x7f800000u, 0u); // t = +inf bits
+    return uvec4(uint(voxel.x) | (uint(voxel.y) << 16),
+                 uint(voxel.z) | (tvEncodeFace(normal) << 16) | s | 0x80000000u,
+                 floatBitsToUint(t), attr);
+}
+bool tvVisHit(uvec4 v) { return (v.y & 0x80000000u) != 0u; }
+ivec3 tvVisVoxel(uvec4 v) { return ivec3(int(v.x & 0xFFFFu), int(v.x >> 16), int(v.y & 0xFFFFu)); }
+ivec3 tvVisNormal(uvec4 v) { return tvDecodeFace((v.y >> 16) & 7u); }
+uint tvVisSteps(uvec4 v) { return (v.y >> 19) & 0xFFFu; }
+float tvVisT(uvec4 v) { return uintBitsToFloat(v.z); }
+uint tvVisMaterial(uvec4 v) { return v.w & 0xFFFFu; }
+uint tvVisStoredNormal(uvec4 v) { return v.w >> 16; }
+
+uint64_t tvVoxelKey(ivec3 v) {
+    return uint64_t(uint(v.x) & 0xFFFFu) | (uint64_t(uint(v.y) & 0xFFFFu) << 16) |
+           (uint64_t(uint(v.z) & 0xFFFFu) << 32);
+}
+uint64_t tvHashSlotValue(ivec3 v, uint epoch) {
+    return tvVoxelKey(v) | (uint64_t(epoch & 0xFFFFu) << 48);
+}
+
+// Large finite stand-in for +infinity: the shaders avoid inf arithmetic (no SPIR-V float
+// controls are declared, so some compilers may assume finite math).
+#define TV_FAR 3.0e38
+
+#endif // TV_GPU_TYPES_GLSL

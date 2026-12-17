@@ -25,7 +25,8 @@ struct ContextDesc {
 //               descriptorBindingUpdateUnusedWhilePending,
 //               shaderSampledImageArrayNonUniformIndexing,
 //               shaderStorageImageArrayNonUniformIndexing, scalarBlockLayout,
-//               timelineSemaphore, hostQueryReset, shaderInt8, storageBuffer8BitAccess
+//               timelineSemaphore, hostQueryReset, shaderInt8, storageBuffer8BitAccess,
+//               shaderBufferInt64Atomics (exact unique-voxel counting)
 //   Vulkan 1.3: dynamicRendering, synchronization2, maintenance4
 // VK_EXT_debug_utils is enabled whenever available (object names for tools such as
 // RenderDoc); the validation layer and messenger only when validation is requested.

@@ -15,8 +15,9 @@ class Context;
 //   GpuOnly:  DEVICE_LOCAL without HOST_VISIBLE > DEVICE_LOCAL > any allowed type
 //   Upload:   HOST_VISIBLE|HOST_COHERENT, not DEVICE_LOCAL, not HOST_CACHED > not DEVICE_LOCAL
 //             > any HOST_VISIBLE|HOST_COHERENT  (keeps the small BAR heap free)
-//   Readback: HOST_VISIBLE|HOST_COHERENT|HOST_CACHED, not DEVICE_LOCAL > HOST_CACHED
-//             > any HOST_VISIBLE|HOST_COHERENT
+//   Readback: HOST_VISIBLE|HOST_COHERENT|HOST_CACHED, not DEVICE_LOCAL
+//             > HOST_VISIBLE|HOST_COHERENT|HOST_CACHED (any DEVICE_LOCAL)
+//             > any HOST_VISIBLE|HOST_COHERENT (HOST_COHERENT is required by every tier)
 enum class MemoryUsage : uint8_t {
     GpuOnly,  // device-local, not CPU-visible
     Upload,   // persistently mapped; CPU writes, GPU reads

@@ -42,7 +42,8 @@ constexpr int kEnumerateAttempts = 8;
     X(o, timelineSemaphore)                                                                        \
     X(o, hostQueryReset)                                                                           \
     X(o, shaderInt8)                                                                               \
-    X(o, storageBuffer8BitAccess)
+    X(o, storageBuffer8BitAccess)                                                                  \
+    X(o, shaderBufferInt64Atomics)
 #define TV_FEATURES_13(X, o)                                                                       \
     X(o, dynamicRendering)                                                                         \
     X(o, synchronization2)                                                                         \
