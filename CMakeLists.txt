@@ -16,6 +16,7 @@ if(NOT TV_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(TV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in TruVoxel targets" OFF)
+option(TV_SHADER_HOT_RELOAD "Recompile and reload shaders at runtime when their sources change" ON)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/Dependencies.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/Shaders.cmake)
@@ -63,6 +64,7 @@ endfunction()
 add_library(tv_core STATIC
     src/core/log.cpp
     src/core/paths.cpp
+    src/core/tlsf.cpp
 )
 target_include_directories(tv_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
 tv_configure_target(tv_core)
@@ -72,12 +74,24 @@ add_library(tv_gpu STATIC
     src/gpu/context.cpp
     src/gpu/swapchain.cpp
     src/gpu/shader.cpp
+    src/gpu/memory.cpp
+    src/gpu/resources.cpp
+    src/gpu/bindless.cpp
+    src/gpu/pipelines.cpp
+    src/gpu/profiler.cpp
+    src/render/graph.cpp
+    src/render/debug_text.cpp
     # Window lives in platform/ but belongs here: Context depends on it and
     # Window depends on Vulkan types.
     src/platform/window.cpp
 )
 target_link_libraries(tv_gpu PUBLIC tv_core volk glfw)
-target_compile_definitions(tv_gpu PRIVATE GLFW_INCLUDE_NONE)
+target_compile_definitions(tv_gpu PRIVATE
+    GLFW_INCLUDE_NONE
+    TV_SHADER_HOT_RELOAD=$<BOOL:${TV_SHADER_HOT_RELOAD}>
+    TV_SHADER_SOURCE_DIR="${PROJECT_SOURCE_DIR}/shaders"
+    TV_GLSLANG_EXECUTABLE="${GLSLANG_VALIDATOR}"
+)
 tv_configure_target(tv_gpu)
 
 # ---------------------------------------------------------------------------
@@ -93,7 +107,8 @@ tv_configure_target(truvoxel)
 tv_add_shaders(TARGET truvoxel
     SOURCES
         shaders/fullscreen.vert
-        shaders/background.frag
+        shaders/present.frag
+        shaders/test_pattern.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -101,6 +116,17 @@ tv_add_shaders(TARGET truvoxel
 # ---------------------------------------------------------------------------
 include(CTest)
 if(BUILD_TESTING)
+    # CPU unit tests (no GPU needed).
+    add_executable(tv_tests
+        tests/test_main.cpp
+        tests/tlsf_test.cpp
+    )
+    target_link_libraries(tv_tests PRIVATE tv_core)
+    target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+    tv_configure_target(tv_tests)
+    add_test(NAME unit COMMAND tv_tests)
+    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 120)
+
     add_test(NAME smoke COMMAND truvoxel --frames 120 --validation)
     set_tests_properties(smoke PROPERTIES
         LABELS gpu

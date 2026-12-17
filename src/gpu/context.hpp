@@ -7,14 +7,28 @@ namespace tv {
 
 class Window;
 
+// Frames the CPU may record ahead of the GPU.
+inline constexpr uint32_t kFramesInFlight = 2;
+
 struct ContextDesc {
     const char* appName = "TruVoxel";
     bool enableValidation = false; // VK_LAYER_KHRONOS_validation + debug messenger if available
 };
 
 // Instance, surface, physical device, logical device and the single universal queue.
-// Requires Vulkan 1.3 with dynamicRendering, synchronization2, bufferDeviceAddress,
-// descriptorIndexing (runtimeDescriptorArray, descriptorBindingPartiallyBound) and timelineSemaphore.
+// Required (device rejected otherwise) and enabled features:
+//   Vulkan 1.0: shaderInt64, shaderInt16, shaderStorageImageReadWithoutFormat,
+//               shaderStorageImageWriteWithoutFormat
+//   Vulkan 1.2: bufferDeviceAddress, descriptorIndexing, runtimeDescriptorArray,
+//               descriptorBindingPartiallyBound, descriptorBindingSampledImageUpdateAfterBind,
+//               descriptorBindingStorageImageUpdateAfterBind,
+//               descriptorBindingUpdateUnusedWhilePending,
+//               shaderSampledImageArrayNonUniformIndexing,
+//               shaderStorageImageArrayNonUniformIndexing, scalarBlockLayout,
+//               timelineSemaphore, hostQueryReset, shaderInt8, storageBuffer8BitAccess
+//   Vulkan 1.3: dynamicRendering, synchronization2, maintenance4
+// VK_EXT_debug_utils is enabled whenever available (object names for tools such as
+// RenderDoc); the validation layer and messenger only when validation is requested.
 // Device choice: discrete > integrated > virtual > cpu, among devices that meet the
 // requirements and have a queue family with graphics+compute+present.
 // Env var TV_DEVICE=<index> overrides the choice.
@@ -39,6 +53,18 @@ public:
 
     void waitIdle() const;
 
+    // Names a Vulkan object for debuggers; no-op when VK_EXT_debug_utils is unavailable
+    // or name is null.
+    void setDebugName(VkObjectType type, uint64_t handle, const char* name) const;
+    template <typename T>
+    void setDebugName(VkObjectType type, T handle, const char* name) const {
+        setDebugName(type, reinterpret_cast<uint64_t>(handle), name);
+    }
+
+    // Timestamp support for the universal queue family (validBits == 0 means unsupported).
+    uint32_t timestampValidBits() const { return m_timestampValidBits; }
+    float timestampPeriodNs() const { return m_properties.limits.timestampPeriod; }
+
     // True when validation was requested AND both VK_LAYER_KHRONOS_validation and the
     // debug messenger are active, i.e. the counters below are meaningful.
     bool validationActive() const { return m_validationActive; }
@@ -61,6 +87,8 @@ private:
     VkPhysicalDeviceProperties m_properties{};
     bool m_rayTracingSupported = false;
     bool m_validationActive = false;
+    bool m_debugUtils = false;
+    uint32_t m_timestampValidBits = 0;
 };
 
 } // namespace tv

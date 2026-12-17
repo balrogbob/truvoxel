@@ -21,6 +21,37 @@ constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
 
 constexpr int kEnumerateAttempts = 8;
 
+// Single source of truth for the required (and enabled) device features; keep in step with
+// the list in context.hpp. X(object, name) is applied to each feature.
+#define TV_FEATURES_10(X, o)                                                                       \
+    X(o, shaderInt64)                                                                              \
+    X(o, shaderInt16)                                                                              \
+    X(o, shaderStorageImageReadWithoutFormat)                                                      \
+    X(o, shaderStorageImageWriteWithoutFormat)
+#define TV_FEATURES_12(X, o)                                                                       \
+    X(o, bufferDeviceAddress)                                                                      \
+    X(o, descriptorIndexing)                                                                       \
+    X(o, runtimeDescriptorArray)                                                                   \
+    X(o, descriptorBindingPartiallyBound)                                                          \
+    X(o, descriptorBindingSampledImageUpdateAfterBind)                                             \
+    X(o, descriptorBindingStorageImageUpdateAfterBind)                                             \
+    X(o, descriptorBindingUpdateUnusedWhilePending)                                                \
+    X(o, shaderSampledImageArrayNonUniformIndexing)                                                \
+    X(o, shaderStorageImageArrayNonUniformIndexing)                                                \
+    X(o, scalarBlockLayout)                                                                        \
+    X(o, timelineSemaphore)                                                                        \
+    X(o, hostQueryReset)                                                                           \
+    X(o, shaderInt8)                                                                               \
+    X(o, storageBuffer8BitAccess)
+#define TV_FEATURES_13(X, o)                                                                       \
+    X(o, dynamicRendering)                                                                         \
+    X(o, synchronization2)                                                                         \
+    X(o, maintenance4)
+
+#define TV_FEATURE_CHECK(o, name)                                                                  \
+    if ((o).name == VK_FALSE) missing.push_back(#name);
+#define TV_FEATURE_ENABLE(o, name) (o).name = VK_TRUE;
+
 VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                              VkDebugUtilsMessageTypeFlagsEXT types,
                                              const VkDebugUtilsMessengerCallbackDataEXT* data,
@@ -146,7 +177,8 @@ int deviceTypeScore(VkPhysicalDeviceType type) {
 }
 
 // Finds the first queue family with graphics + compute that can present to the surface.
-bool findQueueFamily(VkPhysicalDevice device, VkSurfaceKHR surface, uint32_t& family) {
+// Also reports that family's timestampValidBits (0 = no timestamp support).
+bool findQueueFamily(VkPhysicalDevice device, VkSurfaceKHR surface, uint32_t& family, uint32_t& timestampBits) {
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
     std::vector<VkQueueFamilyProperties> props(count);
@@ -158,13 +190,14 @@ bool findQueueFamily(VkPhysicalDevice device, VkSurfaceKHR surface, uint32_t& fa
         TV_VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &presentSupport));
         if (presentSupport == VK_TRUE) {
             family = i;
+            timestampBits = props[i].timestampValidBits;
             return true;
         }
     }
     return false;
 }
 
-// Names of the required Vulkan 1.2/1.3 features the device does not support (empty = all present).
+// Names of the required features the device does not support (empty = all present).
 std::vector<const char*> missingFeatures(VkPhysicalDevice device) {
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -177,20 +210,25 @@ std::vector<const char*> missingFeatures(VkPhysicalDevice device) {
     vkGetPhysicalDeviceFeatures2(device, &features2);
 
     std::vector<const char*> missing;
-    if (f13.dynamicRendering == VK_FALSE) missing.push_back("dynamicRendering");
-    if (f13.synchronization2 == VK_FALSE) missing.push_back("synchronization2");
-    if (f12.bufferDeviceAddress == VK_FALSE) missing.push_back("bufferDeviceAddress");
-    if (f12.descriptorIndexing == VK_FALSE) missing.push_back("descriptorIndexing");
-    if (f12.runtimeDescriptorArray == VK_FALSE) missing.push_back("runtimeDescriptorArray");
-    if (f12.descriptorBindingPartiallyBound == VK_FALSE) missing.push_back("descriptorBindingPartiallyBound");
-    if (f12.timelineSemaphore == VK_FALSE) missing.push_back("timelineSemaphore");
+    TV_FEATURES_10(TV_FEATURE_CHECK, features2.features)
+    TV_FEATURES_12(TV_FEATURE_CHECK, f12)
+    TV_FEATURES_13(TV_FEATURE_CHECK, f13)
     return missing;
+}
+
+// Sets every required feature to VK_TRUE in the structures that will be passed to vkCreateDevice.
+void enableRequiredFeatures(VkPhysicalDeviceFeatures2& features2, VkPhysicalDeviceVulkan12Features& f12,
+                            VkPhysicalDeviceVulkan13Features& f13) {
+    TV_FEATURES_10(TV_FEATURE_ENABLE, features2.features)
+    TV_FEATURES_12(TV_FEATURE_ENABLE, f12)
+    TV_FEATURES_13(TV_FEATURE_ENABLE, f13)
 }
 
 struct DeviceInfo {
     VkPhysicalDevice handle = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
     uint32_t queueFamily = 0;
+    uint32_t timestampValidBits = 0;
     bool suitable = false;
     int score = 0;
     std::string reason; // why rejected (empty when suitable)
@@ -209,7 +247,7 @@ DeviceInfo inspectDevice(VkPhysicalDevice device, VkSurfaceKHR surface) {
         info.reason = std::string("missing ") + VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         return info;
     }
-    if (!findQueueFamily(device, surface, info.queueFamily)) {
+    if (!findQueueFamily(device, surface, info.queueFamily, info.timestampValidBits)) {
         info.reason = "no queue family with graphics+compute+present";
         return info;
     }
@@ -229,6 +267,12 @@ DeviceInfo inspectDevice(VkPhysicalDevice device, VkSurfaceKHR surface) {
 
 } // namespace
 
+#undef TV_FEATURE_ENABLE
+#undef TV_FEATURE_CHECK
+#undef TV_FEATURES_13
+#undef TV_FEATURES_12
+#undef TV_FEATURES_10
+
 uint32_t Context::validationErrorCount() {
     return g_validationErrors.load(std::memory_order_relaxed);
 }
@@ -247,28 +291,26 @@ Context::Context(const ContextDesc& desc, const Window& window) {
         TV_FATAL("Vulkan loader supports %s; TruVoxel requires 1.3", versionString(loaderVersion).c_str());
     }
 
-    // Instance extensions and layers.
+    // Instance extensions and layers. VK_EXT_debug_utils is always enabled when available;
+    // the validation layer and the messenger only when validation is requested.
     const std::vector<VkExtensionProperties> availableExtensions = enumerateInstanceExtensions();
     const std::vector<VkLayerProperties> availableLayers = enumerateInstanceLayers();
 
     std::vector<const char*> extensions = window.requiredInstanceExtensions();
     std::vector<const char*> layers;
-    bool debugUtils = false;
+    const bool debugUtilsAvailable = hasName(availableExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (debugUtilsAvailable && !containsName(extensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+    m_debugUtils = debugUtilsAvailable;
     if (desc.enableValidation) {
-        if (hasName(availableExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
-            debugUtils = true;
-            if (!containsName(extensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
-                extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-            }
-        } else {
-            TV_LOG_WARN("%s not available; validation messages will not be logged", VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-        }
         if (hasLayer(availableLayers, kValidationLayerName)) {
             layers.push_back(kValidationLayerName);
         } else {
             TV_LOG_WARN("%s not installed; continuing without validation layers", kValidationLayerName);
         }
     }
+    const bool useMessenger = desc.enableValidation && debugUtilsAvailable;
 
     // Messenger info is chained into instance creation so instance create/destroy are validated too.
     VkDebugUtilsMessengerCreateInfoEXT messengerInfo = makeMessengerInfo();
@@ -283,7 +325,7 @@ Context::Context(const ContextDesc& desc, const Window& window) {
 
     VkInstanceCreateInfo instanceInfo{};
     instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    instanceInfo.pNext = debugUtils ? &messengerInfo : nullptr;
+    instanceInfo.pNext = useMessenger ? &messengerInfo : nullptr;
     instanceInfo.pApplicationInfo = &appInfo;
     instanceInfo.enabledLayerCount = static_cast<uint32_t>(layers.size());
     instanceInfo.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
@@ -298,7 +340,7 @@ Context::Context(const ContextDesc& desc, const Window& window) {
     if (instanceResult != VK_SUCCESS) TV_FATAL("vkCreateInstance failed: %s", vkResultString(instanceResult));
     volkLoadInstance(m_instance);
 
-    if (debugUtils) {
+    if (useMessenger) {
         TV_VK_CHECK(vkCreateDebugUtilsMessengerEXT(m_instance, &messengerInfo, nullptr, &m_messenger));
     }
 
@@ -308,7 +350,7 @@ Context::Context(const ContextDesc& desc, const Window& window) {
     if (desc.enableValidation && !m_validationActive) {
         std::string missing;
         if (!layerEnabled) missing = kValidationLayerName;
-        if (!debugUtils) {
+        if (!debugUtilsAvailable) {
             if (!missing.empty()) missing += ", ";
             missing += VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
         }
@@ -361,17 +403,20 @@ Context::Context(const ContextDesc& desc, const Window& window) {
     }
     if (chosen == none) {
         TV_FATAL("no suitable Vulkan device: need Vulkan 1.3, VK_KHR_swapchain, a graphics+compute+present queue "
-                 "and dynamicRendering, synchronization2, bufferDeviceAddress, descriptorIndexing, "
-                 "runtimeDescriptorArray, descriptorBindingPartiallyBound, timelineSemaphore (see device list above)");
+                 "and every feature listed in context.hpp (see device list above)");
     }
 
     const DeviceInfo& picked = infos[chosen];
     m_physicalDevice = picked.handle;
     m_queueFamily = picked.queueFamily;
+    m_timestampValidBits = picked.timestampValidBits;
     m_properties = picked.props;
     TV_LOG_INFO("selected GPU: \"%s\" (%s), Vulkan %s, driver %s", m_properties.deviceName,
                 deviceTypeName(m_properties.deviceType), versionString(m_properties.apiVersion).c_str(),
                 versionString(m_properties.driverVersion).c_str());
+    TV_LOG_INFO("timestamps: queue family %u validBits=%u%s, period %.3f ns", m_queueFamily, m_timestampValidBits,
+                m_timestampValidBits == 0 ? " (unsupported)" : "",
+                static_cast<double>(m_properties.limits.timestampPeriod));
 
     // Ray tracing: detect only, not enabled.
     const std::vector<VkExtensionProperties> deviceExtensions = enumerateDeviceExtensions(m_physicalDevice);
@@ -391,20 +436,14 @@ Context::Context(const ContextDesc& desc, const Window& window) {
 
     VkPhysicalDeviceVulkan13Features enabled13{};
     enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    enabled13.dynamicRendering = VK_TRUE;
-    enabled13.synchronization2 = VK_TRUE;
     VkPhysicalDeviceVulkan12Features enabled12{};
     enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    enabled12.bufferDeviceAddress = VK_TRUE;
-    enabled12.descriptorIndexing = VK_TRUE;
-    enabled12.runtimeDescriptorArray = VK_TRUE;
-    enabled12.descriptorBindingPartiallyBound = VK_TRUE;
-    enabled12.timelineSemaphore = VK_TRUE;
     enabled13.pNext = &enabled12;
 
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &enabled13;
+    enableRequiredFeatures(features2, enabled12, enabled13);
 
     const char* const requiredDeviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
@@ -432,6 +471,16 @@ Context::~Context() {
 
 void Context::waitIdle() const {
     TV_VK_CHECK(vkDeviceWaitIdle(m_device));
+}
+
+void Context::setDebugName(VkObjectType type, uint64_t handle, const char* name) const {
+    if (!m_debugUtils || name == nullptr || handle == 0 || m_device == VK_NULL_HANDLE) return;
+    VkDebugUtilsObjectNameInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
+    info.objectType = type;
+    info.objectHandle = handle;
+    info.pObjectName = name;
+    (void)vkSetDebugUtilsObjectNameEXT(m_device, &info);
 }
 
 } // namespace tv

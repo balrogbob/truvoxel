@@ -2,44 +2,62 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "gpu/bindless.hpp"
 #include "gpu/context.hpp"
-#include "gpu/shader.hpp"
+#include "gpu/memory.hpp"
+#include "gpu/pipelines.hpp"
+#include "gpu/profiler.hpp"
+#include "gpu/resources.hpp"
 #include "gpu/swapchain.hpp"
 #include "gpu/vk.hpp"
 #include "platform/window.hpp"
+#include "render/debug_text.hpp"
+#include "render/graph.hpp"
 
 namespace tv {
 namespace {
 
-constexpr uint32_t kFramesInFlight = 2;
 constexpr uint32_t kStatsInterval = 120;
 constexpr uint32_t kMaxDimension = 16384;
+constexpr uint32_t kComputeGroupSize = 8;
 
-// Must match the push-constant block in shaders/background.frag.
-struct PushConstants {
+// Must match the push-constant block in shaders/test_pattern.comp (16 bytes).
+struct TestPatternPush {
+    uint32_t outImage;
+    uint32_t width;
+    uint32_t height;
     float time;
-    float aspect;
-    float pad[2];
 };
-static_assert(sizeof(PushConstants) == 16, "push constant block must match background.frag");
+static_assert(sizeof(TestPatternPush) == 16, "push constant block must match test_pattern.comp");
+
+// Must match the push-constant block in shaders/present.frag (std430; textCells at offset 8).
+struct PresentPush {
+    uint32_t hdrTexture;
+    uint32_t samplerIndex;
+    uint64_t textCells;
+    float exposure;
+    uint32_t showText;
+};
+static_assert(sizeof(PresentPush) == 24, "push constant block must match present.frag");
+static_assert(offsetof(PresentPush, textCells) == 8, "textCells must sit at offset 8");
+static_assert(offsetof(PresentPush, exposure) == 16, "exposure must sit at offset 16");
+static_assert(offsetof(PresentPush, showText) == 20, "showText must sit at offset 20");
+static_assert(sizeof(PresentPush) <= BindlessHeap::kPushConstantSize,
+              "push constants exceed the bindless layout's range");
 
 struct FrameSync {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore imageAvailable = VK_NULL_HANDLE;
     VkFence inFlight = VK_NULL_HANDLE;
-};
-
-struct BackgroundPipeline {
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    VkFormat colorFormat = VK_FORMAT_UNDEFINED;
 };
 
 [[noreturn]] void usageError(const std::string& message) {
@@ -82,112 +100,6 @@ uint32_t parseUnsigned(const char* flag, const char* value, uint32_t minValue, u
     return static_cast<uint32_t>(parsed);
 }
 
-VkPipelineLayout createPipelineLayout(VkDevice device) {
-    VkPushConstantRange range{};
-    range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    range.offset = 0;
-    range.size = static_cast<uint32_t>(sizeof(PushConstants));
-
-    VkPipelineLayoutCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    info.pushConstantRangeCount = 1;
-    info.pPushConstantRanges = &range;
-
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    TV_VK_CHECK(vkCreatePipelineLayout(device, &info, nullptr, &layout));
-    return layout;
-}
-
-// Graphics pipeline for a single colour target of the given format (dynamic rendering).
-VkPipeline createPipeline(VkDevice device, VkPipelineLayout layout, VkFormat colorFormat) {
-    VkShaderModule vert = loadShaderModule(device, "fullscreen.vert");
-    VkShaderModule frag = loadShaderModule(device, "background.frag");
-
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vert;
-    stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = frag;
-    stages[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
-    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo raster{};
-    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_NONE;
-    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    raster.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo multisample{};
-    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineDepthStencilStateCreateInfo depthStencil{};
-    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-
-    VkPipelineColorBlendAttachmentState blendAttachment{};
-    blendAttachment.blendEnable = VK_FALSE;
-    blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-
-    VkPipelineColorBlendStateCreateInfo colorBlend{};
-    colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlend.attachmentCount = 1;
-    colorBlend.pAttachments = &blendAttachment;
-
-    const VkDynamicState dynamicStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamicState{};
-    dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamicState.dynamicStateCount = 2;
-    dynamicState.pDynamicStates = dynamicStates;
-
-    VkPipelineRenderingCreateInfo rendering{};
-    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &colorFormat;
-    rendering.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
-    rendering.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
-
-    VkGraphicsPipelineCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    info.pNext = &rendering;
-    info.stageCount = 2;
-    info.pStages = stages;
-    info.pVertexInputState = &vertexInput;
-    info.pInputAssemblyState = &inputAssembly;
-    info.pViewportState = &viewportState;
-    info.pRasterizationState = &raster;
-    info.pMultisampleState = &multisample;
-    info.pDepthStencilState = &depthStencil;
-    info.pColorBlendState = &colorBlend;
-    info.pDynamicState = &dynamicState;
-    info.layout = layout;
-    info.renderPass = VK_NULL_HANDLE;
-    info.subpass = 0;
-
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    TV_VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
-
-    // Shader modules are only needed for pipeline creation.
-    vkDestroyShaderModule(device, vert, nullptr);
-    vkDestroyShaderModule(device, frag, nullptr);
-    return pipeline;
-}
-
 FrameSync createFrameSync(VkDevice device, uint32_t queueFamily) {
     FrameSync frame;
 
@@ -216,106 +128,47 @@ FrameSync createFrameSync(VkDevice device, uint32_t queueFamily) {
     return frame;
 }
 
-void recordFrame(VkCommandBuffer cmd, const Swapchain& swapchain, uint32_t imageIndex,
-                 const BackgroundPipeline& bg, const PushConstants& pc) {
-    const VkExtent2D extent = swapchain.extent();
+// Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
+// the timing values, so lines do not jump around.
+void buildOverlay(DebugText& text, const Context& context, VkExtent2D extent, double frameMs,
+                  double fps, const GpuProfiler& profiler, const MemoryStats& memory,
+                  uint32_t barriers, const PipelineManager& pipelines) {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr uint32_t kLastRow = DebugText::kRows - 1;
 
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    TV_VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
+    text.clear();
+    uint32_t row = 0;
+    text.print(1, row++, DebugText::Yellow, "TruVoxel M1 - GPU foundation");
+    text.print(1, row++, DebugText::White, "device: %s", context.properties().deviceName);
+    text.print(1, row++, DebugText::White, "resolution: %ux%u", extent.width, extent.height);
+    text.print(1, row++, DebugText::Green, "frame: %.2f ms (cpu)  %.1f fps", frameMs, fps);
 
-    VkImageSubresourceRange range{};
-    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    range.baseMipLevel = 0;
-    range.levelCount = 1;
-    range.baseArrayLayer = 0;
-    range.layerCount = 1;
+    if (profiler.supported()) {
+        text.print(1, row++, DebugText::Green, "gpu total: %.3f ms", profiler.totalMs());
+        for (const GpuTiming& timing : profiler.timings()) {
+            if (row + 4 >= kLastRow) break; // keep room for the footer lines
+            text.print(3 + 2 * timing.depth, row++, DebugText::Cyan, "%s: %.3f ms",
+                       timing.name.c_str(), timing.smoothedMs);
+        }
+    } else {
+        text.print(1, row++, DebugText::Grey, "gpu timestamps: not supported");
+    }
 
-    // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL before rendering.
-    VkImageMemoryBarrier2 toColor{};
-    toColor.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toColor.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    toColor.srcAccessMask = 0;
-    toColor.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    toColor.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    toColor.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    toColor.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    toColor.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toColor.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toColor.image = swapchain.image(imageIndex);
-    toColor.subresourceRange = range;
+    text.print(1, row++, DebugText::White, "memory: %.1f MiB used / %.1f MiB reserved",
+               static_cast<double>(memory.usedBytes) / kMiB,
+               static_cast<double>(memory.reservedBytes) / kMiB);
+    text.print(1, row++, DebugText::White, "blocks: %u  allocations: %u (dedicated %u)",
+               memory.blockCount, memory.allocationCount, memory.dedicatedCount);
+    text.print(1, row++, DebugText::White, "render graph barriers (last frame): %u", barriers);
 
-    VkDependencyInfo toColorDep{};
-    toColorDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    toColorDep.imageMemoryBarrierCount = 1;
-    toColorDep.pImageMemoryBarriers = &toColor;
-    vkCmdPipelineBarrier2(cmd, &toColorDep);
+    const bool reload = pipelines.hotReloadEnabled();
+    text.print(1, row++, reload ? DebugText::Green : DebugText::Grey, "hot reload: %s",
+               reload ? "on" : "off");
+    if (!pipelines.hotReloadStatus().empty())
+        text.print(1, row++, DebugText::Yellow, "reload status: %s",
+                   pipelines.hotReloadStatus().c_str());
 
-    VkRenderingAttachmentInfo colorAttachment{};
-    colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    colorAttachment.imageView = swapchain.view(imageIndex);
-    colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    colorAttachment.clearValue.color.float32[0] = 0.02f;
-    colorAttachment.clearValue.color.float32[1] = 0.03f;
-    colorAttachment.clearValue.color.float32[2] = 0.08f;
-    colorAttachment.clearValue.color.float32[3] = 1.0f;
-
-    VkRenderingInfo renderingInfo{};
-    renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    renderingInfo.renderArea.offset = {0, 0};
-    renderingInfo.renderArea.extent = extent;
-    renderingInfo.layerCount = 1;
-    renderingInfo.colorAttachmentCount = 1;
-    renderingInfo.pColorAttachments = &colorAttachment;
-    vkCmdBeginRendering(cmd, &renderingInfo);
-
-    VkViewport viewport{};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = static_cast<float>(extent.width);
-    viewport.height = static_cast<float>(extent.height);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-
-    VkRect2D scissor{};
-    scissor.offset = {0, 0};
-    scissor.extent = extent;
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, bg.pipeline);
-    vkCmdPushConstants(cmd, bg.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                       static_cast<uint32_t>(sizeof(PushConstants)), &pc);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRendering(cmd);
-
-    // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR after rendering.
-    VkImageMemoryBarrier2 toPresent{};
-    toPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toPresent.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    toPresent.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    // Declares the present read to synchronization validation: without it, every present reports
-    // SYNC-HAZARD-PRESENT-AFTER-WRITE. Presentation is already ordered by the renderFinished
-    // semaphore, so this only changes what the validation layer sees.
-    toPresent.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    toPresent.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
-    toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    toPresent.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toPresent.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toPresent.image = swapchain.image(imageIndex);
-    toPresent.subresourceRange = range;
-
-    VkDependencyInfo toPresentDep{};
-    toPresentDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    toPresentDep.imageMemoryBarrierCount = 1;
-    toPresentDep.pImageMemoryBarriers = &toPresent;
-    vkCmdPipelineBarrier2(cmd, &toPresentDep);
-
-    TV_VK_CHECK(vkEndCommandBuffer(cmd));
+    text.print(1, kLastRow, DebugText::Grey, "Esc: quit");
 }
 
 } // namespace
@@ -357,11 +210,11 @@ static bool framebufferDiffers(const Window& window, VkExtent2D extent) {
 }
 
 // Owns every object that holds Vulkan or GLFW state. Everything is destroyed when this returns
-// (Swapchain, then Context, then Window), so validation messages emitted during teardown are
-// counted by the caller. validationActive receives Context::validationActive().
+// (in reverse declaration order), so validation messages emitted during teardown are counted by
+// the caller. validationActive receives Context::validationActive().
 static void runScoped(const AppOptions& options, bool& validationActive) {
-    // Declaration order matters for destruction: Swapchain first, then Context, then Window.
-    // The per-frame objects and pipeline are released explicitly at the end, before these.
+    // Declaration order matters for destruction: the render-side objects declared last go first,
+    // then Swapchain, Context and Window.
     WindowDesc windowDesc;
     windowDesc.width = static_cast<int>(options.width);
     windowDesc.height = static_cast<int>(options.height);
@@ -388,37 +241,55 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
     for (uint32_t i = 0; i < kFramesInFlight; ++i)
         frames.push_back(createFrameSync(device, context.queueFamily()));
 
-    BackgroundPipeline bg;
-    bg.layout = createPipelineLayout(device);
-    bg.colorFormat = swapchain.format();
-    bg.pipeline = createPipeline(device, bg.layout, bg.colorFormat);
+    // Render-side objects. Declared after Swapchain so they are destroyed before it.
+    // Teardown order (reverse of this list): graph, debugText, profiler, pipelines, heap,
+    // deletions (flushed explicitly before the heap and allocator go), allocator.
+    DeviceAllocator allocator(context);
+    DeletionQueue deletions;
+    BindlessHeap heap(context);
+    PipelineManager pipelines(context, heap);
+    GpuProfiler profiler(context, kFramesInFlight);
+    DebugText debugText(context, allocator, kFramesInFlight);
+    RenderGraph graph(context, allocator, heap, profiler, deletions);
+
+    ComputePipelineDesc testPatternDesc;
+    testPatternDesc.shader = "test_pattern.comp";
+    const PipelineHandle testPattern = pipelines.createCompute(testPatternDesc);
+
+    GraphicsPipelineDesc presentDesc;
+    presentDesc.vertexShader = "fullscreen.vert";
+    presentDesc.fragmentShader = "present.frag";
+    presentDesc.colorFormats = {swapchain.format()};
+    const PipelineHandle present = pipelines.createGraphics(presentDesc);
+    VkFormat presentFormat = swapchain.format();
 
     // Rebuilds the swapchain for the current framebuffer size. Returns false if the surface is
     // not ready (the swapchain is then unchanged); the caller retries on a later frame. The
-    // pipeline is rebuilt only when the swapchain was rebuilt and its format changed.
+    // present pipeline is updated only when the swapchain format changed.
+    uint64_t frameNumber = 0;
     auto recreateSwapchain = [&]() -> bool {
         int w = 0;
         int h = 0;
         window.framebufferSize(w, h);
         if (w <= 0 || h <= 0) return false;
         if (!swapchain.recreate(static_cast<uint32_t>(w), static_cast<uint32_t>(h))) return false;
-        if (swapchain.format() != bg.colorFormat) {
-            context.waitIdle();
-            vkDestroyPipeline(device, bg.pipeline, nullptr);
-            bg.colorFormat = swapchain.format();
-            bg.pipeline = createPipeline(device, bg.layout, bg.colorFormat);
+        if (swapchain.format() != presentFormat) {
+            presentFormat = swapchain.format();
+            pipelines.setColorFormats(present, {presentFormat}, deletions, frameNumber);
         }
         return true;
     };
 
     const auto startTime = std::chrono::steady_clock::now();
+    auto lastFrameTime = startTime;
     auto statsTime = startTime;
     uint32_t statsFrames = 0;
-    uint32_t submitted = 0;
-    uint32_t slot = 0;
+    double frameMs = 0.0;
+    double fps = 0.0;
+    bool haveFrameSample = false;
     bool needRebuild = false;
 
-    while (!window.shouldClose() && (options.frames == 0 || submitted < options.frames)) {
+    while (!window.shouldClose() && (options.frames == 0 || frameNumber < options.frames)) {
         window.pollEvents();
         window.waitWhileMinimized();
         if (window.shouldClose()) break;
@@ -430,8 +301,13 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
             needRebuild = false;
         }
 
+        const uint32_t slot = static_cast<uint32_t>(frameNumber % kFramesInFlight);
         FrameSync& frame = frames[slot];
         TV_VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+
+        // The slot's previous frame is complete now, so everything it released can go.
+        if (frameNumber >= kFramesInFlight) deletions.collect(frameNumber - kFramesInFlight);
+        pipelines.pollHotReload(deletions, frameNumber);
 
         uint32_t imageIndex = 0;
         const VkResult acquired = swapchain.acquire(frame.imageAvailable, imageIndex);
@@ -443,26 +319,129 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
             continue;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        const double intervalMs = std::chrono::duration<double, std::milli>(now - lastFrameTime).count();
+        lastFrameTime = now;
+        frameMs = haveFrameSample ? frameMs * 0.9 + intervalMs * 0.1 : intervalMs;
+        haveFrameSample = true;
+        fps = frameMs > 0.0 ? 1000.0 / frameMs : 0.0;
+
         // Only reset the fence once we know work will be submitted for it.
         TV_VK_CHECK(vkResetFences(device, 1, &frame.inFlight));
         TV_VK_CHECK(vkResetCommandBuffer(frame.cmd, 0));
 
-        const VkExtent2D extent = swapchain.extent();
-        PushConstants pc{};
-        pc.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
-        pc.aspect = static_cast<float>(extent.width) /
-                    static_cast<float>(extent.height > 0 ? extent.height : 1);
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        TV_VK_CHECK(vkBeginCommandBuffer(frame.cmd, &beginInfo));
 
-        recordFrame(frame.cmd, swapchain, imageIndex, bg, pc);
+        profiler.beginFrame(frame.cmd, slot);
+        graph.reset(frameNumber);
+
+        const VkExtent2D extent = swapchain.extent();
+        const float elapsed = std::chrono::duration<float>(now - startTime).count();
+
+        // Overlay text is built before graph.execute, since the present pass reads its address.
+        buildOverlay(debugText, context, extent, frameMs, fps, profiler, allocator.stats(),
+                     graph.lastBarrierCount(), pipelines);
+        const VkDeviceAddress textCells = debugText.upload(slot);
+
+        const ImageHandle swap = graph.importImage(
+            "swapchain", swapchain.image(imageIndex), swapchain.view(imageIndex), swapchain.format(),
+            extent, Access::None, Access::Present);
+
+        GraphImageDesc hdrDesc;
+        hdrDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        hdrDesc.width = extent.width;
+        hdrDesc.height = extent.height;
+        const ImageHandle hdr = graph.createImage("hdr", hdrDesc);
+
+        graph.addPass(
+            "test_pattern",
+            [&](PassBuilder& pass) { pass.use(hdr, Access::ComputeWrite); },
+            [&heap, &pipelines, testPattern, hdr, extent, elapsed](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(testPattern));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                TestPatternPush push{};
+                push.outImage = ctx.storageIndex(hdr);
+                push.width = extent.width;
+                push.height = extent.height;
+                push.time = elapsed;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, (extent.width + kComputeGroupSize - 1) / kComputeGroupSize,
+                              (extent.height + kComputeGroupSize - 1) / kComputeGroupSize, 1);
+            });
+
+        graph.addPass(
+            "present",
+            [&](PassBuilder& pass) {
+                pass.use(hdr, Access::FragmentSampled);
+                pass.use(swap, Access::ColorAttachment);
+            },
+            [&heap, &pipelines, present, hdr, swap, extent, textCells](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+
+                VkRenderingAttachmentInfo colorAttachment{};
+                colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                colorAttachment.imageView = ctx.view(swap);
+                colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; // fully overwritten
+                colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+                VkRenderingInfo renderingInfo{};
+                renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                renderingInfo.renderArea.offset = {0, 0};
+                renderingInfo.renderArea.extent = extent;
+                renderingInfo.layerCount = 1;
+                renderingInfo.colorAttachmentCount = 1;
+                renderingInfo.pColorAttachments = &colorAttachment;
+                vkCmdBeginRendering(cmd, &renderingInfo);
+
+                VkViewport viewport{};
+                viewport.x = 0.0f;
+                viewport.y = 0.0f;
+                viewport.width = static_cast<float>(extent.width);
+                viewport.height = static_cast<float>(extent.height);
+                viewport.minDepth = 0.0f;
+                viewport.maxDepth = 1.0f;
+                vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+                VkRect2D scissor{};
+                scissor.offset = {0, 0};
+                scissor.extent = extent;
+                vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.get(present));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+                PresentPush push{};
+                push.hdrTexture = ctx.sampledIndex(hdr);
+                push.samplerIndex = BindlessHeap::LinearClamp;
+                push.textCells = textCells;
+                push.exposure = 1.0f;
+                push.showText = 1;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd);
+            });
+
+        graph.execute(frame.cmd);
+        TV_VK_CHECK(vkEndCommandBuffer(frame.cmd));
 
         VkCommandBufferSubmitInfo cmdInfo{};
         cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
         cmdInfo.commandBuffer = frame.cmd;
 
+        // ALL_COMMANDS rather than COLOR_ATTACHMENT_OUTPUT: the graph's first barrier for the
+        // swapchain image may be issued before the colour stage (the compute pass runs first).
         VkSemaphoreSubmitInfo waitInfo{};
         waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         waitInfo.semaphore = frame.imageAvailable;
-        waitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
         VkSemaphoreSubmitInfo signalInfo{};
         signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -487,23 +466,23 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
             needRebuild = true;
         }
 
-        ++submitted;
-        slot = (slot + 1) % kFramesInFlight;
+        ++frameNumber;
 
         if (++statsFrames == kStatsInterval) {
-            const auto now = std::chrono::steady_clock::now();
-            const double seconds = std::chrono::duration<double>(now - statsTime).count();
+            const auto statsNow = std::chrono::steady_clock::now();
+            const double seconds = std::chrono::duration<double>(statsNow - statsTime).count();
             const double count = static_cast<double>(statsFrames);
             TV_LOG_INFO("avg %.1f fps, %.3f ms/frame", count / seconds, seconds * 1000.0 / count);
-            statsTime = now;
+            statsTime = statsNow;
             statsFrames = 0;
         }
     }
 
-    // Release everything this function created, in reverse order of creation.
+    // Release everything this function created. Pending deletions reference the heap and the
+    // allocator, so they run now, while both still exist. The remaining objects are destroyed
+    // by their destructors in reverse declaration order when this function returns.
     context.waitIdle();
-    vkDestroyPipeline(device, bg.pipeline, nullptr);
-    vkDestroyPipelineLayout(device, bg.layout, nullptr);
+    deletions.flush();
     for (FrameSync& frame : frames) {
         vkDestroySemaphore(device, frame.imageAvailable, nullptr);
         vkDestroyFence(device, frame.inFlight, nullptr);
@@ -520,7 +499,8 @@ int runApp(const AppOptions& options) {
     runScoped(options, validationActive);
 
     // Read the counters only now: teardown messages (leaked objects reported by vkDestroyDevice /
-    // vkDestroyInstance) are emitted while Swapchain, Context and Window are destroyed above.
+    // vkDestroyInstance) are emitted while the render objects, Swapchain, Context and Window are
+    // destroyed above.
     if (!options.validation) return 0;
     if (!validationActive) {
         TV_LOG_ERROR("validation requested but not active");
