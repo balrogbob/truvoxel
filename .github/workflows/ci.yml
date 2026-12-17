@@ -142,13 +142,11 @@ jobs:
           restore-keys: |
             fetchcontent-windows-
 
-      # TODO: MSVC warnings have not been seen yet. Keep /WX off until the first green Windows
-      # run has been reviewed, then set this back to ON.
       - name: Configure (Visual Studio default generator)
         run: >
           cmake -S . -B build
           -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
-          -DTV_WARNINGS_AS_ERRORS=OFF
+          -DTV_WARNINGS_AS_ERRORS=ON
 
       - name: Build
         run: cmake --build build --config ${{ matrix.build_type }} --parallel

@@ -44,6 +44,11 @@ add_library(tv_compile_options INTERFACE)
 target_compile_options(tv_compile_options INTERFACE
     $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>
 )
+# The standard C functions we use (std::getenv, vsnprintf) are not unsafe as used;
+# silence MSVC's C4996 "use _s variants" deprecations rather than writing MSVC-only code.
+target_compile_definitions(tv_compile_options INTERFACE
+    $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
+)
 
 function(tv_configure_target target)
     target_link_libraries(${target} PRIVATE tv_warnings tv_compile_options)
