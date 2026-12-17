@@ -9,7 +9,6 @@
 // Tone maps the HDR target and composites the debug text overlay. The swapchain is an sRGB format,
 // so the output is linear and the hardware performs the encoding.
 
-#extension GL_GOOGLE_include_directive : require
 #include "common/bindless.glsl"
 #include "common/debug_text.glsl"
 

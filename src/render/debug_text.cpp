@@ -63,6 +63,7 @@ void DebugText::print(uint32_t col, uint32_t row, Color color, const char* fmt, 
     va_end(args);
 
     const uint32_t colorBits = (static_cast<uint32_t>(color) & 0xFu) << 8;
+    const uint32_t backgroundBit = m_background ? (1u << 12) : 0u;
     uint32_t c = col;
     uint32_t r = row;
     for (const char ch : text) {
@@ -77,7 +78,7 @@ void DebugText::print(uint32_t col, uint32_t row, Color color, const char* fmt, 
 
         const unsigned char code = static_cast<unsigned char>(ch);
         const uint32_t glyph = (code >= 32 && code <= 126) ? code : static_cast<uint32_t>('?');
-        m_cells[r * kCols + c] = glyph | colorBits;
+        m_cells[r * kCols + c] = glyph | colorBits | backgroundBit;
         ++c;
     }
 }

@@ -21,6 +21,10 @@
 #include "gpu/shader.hpp"
 #include "gpu/vk.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #ifndef TV_SHADER_HOT_RELOAD
 #define TV_SHADER_HOT_RELOAD 0
 #endif
@@ -65,17 +69,69 @@ bool shaderFileUsable(std::string_view name)
     return magic == kSpirvMagic;
 }
 
-// Returns VK_NULL_HANDLE (after logging) on failure.
-VkPipeline buildCompute(const Context& context, const BindlessHeap& heap,
-                        const ComputePipelineDesc& desc, const char* debugName)
+// Shader name -> SPIR-V file to build from instead of <shaderDirectory()>/<name>.spv. Used by
+// hot reload to build from the freshly compiled temporaries before anything is installed.
+using StagedShaders = std::map<std::string, std::filesystem::path>;
+
+#if TV_SHADER_HOT_RELOAD
+// Creates a module from the SPIR-V file at `path`. Returns VK_NULL_HANDLE on any problem
+// (missing, empty, too large, not a multiple of 4 bytes, bad magic, or rejected by the driver).
+VkShaderModule loadModuleFromFile(VkDevice device, const std::filesystem::path& path)
 {
-    if (!shaderFileUsable(desc.shader)) {
+    std::error_code ec;
+    const uintmax_t fileSize = std::filesystem::file_size(path, ec);
+    if (ec || fileSize == 0 || fileSize % 4 != 0 || fileSize > kMaxShaderBytes)
+        return VK_NULL_HANDLE;
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return VK_NULL_HANDLE;
+    std::vector<uint32_t> code(static_cast<size_t>(fileSize) / sizeof(uint32_t));
+    if (!file.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(fileSize)))
+        return VK_NULL_HANDLE;
+    if (code.front() != kSpirvMagic)
+        return VK_NULL_HANDLE;
+
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = static_cast<size_t>(fileSize);
+    info.pCode = code.data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device, &info, nullptr, &module) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return module;
+}
+#endif
+
+// Module for a shader name: from the staged file when one is given for it, otherwise from the
+// installed <name>.spv (checked first, so loadShaderModule's fatal paths are never reached).
+// Returns VK_NULL_HANDLE on any problem.
+VkShaderModule makeModule(VkDevice device, const std::string& name,
+                          [[maybe_unused]] const StagedShaders* staged)
+{
+#if TV_SHADER_HOT_RELOAD
+    if (staged != nullptr) {
+        const auto it = staged->find(name);
+        if (it != staged->end())
+            return loadModuleFromFile(device, it->second);
+    }
+#endif
+    if (!shaderFileUsable(name))
+        return VK_NULL_HANDLE;
+    return loadShaderModule(device, name);
+}
+
+// Returns VK_NULL_HANDLE (after logging) on failure. `staged` is null outside hot reload.
+VkPipeline buildCompute(const Context& context, const BindlessHeap& heap,
+                        const ComputePipelineDesc& desc, const char* debugName,
+                        const StagedShaders* staged)
+{
+    const VkDevice device = context.device();
+    const VkShaderModule module = makeModule(device, desc.shader, staged);
+    if (module == VK_NULL_HANDLE) {
         TV_LOG_ERROR("pipeline '%s': shader '%s.spv' is missing or invalid", debugName,
                      desc.shader.c_str());
         return VK_NULL_HANDLE;
     }
-    const VkDevice device = context.device();
-    const VkShaderModule module = loadShaderModule(device, desc.shader);
 
     VkComputePipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -101,16 +157,24 @@ VkPipeline buildCompute(const Context& context, const BindlessHeap& heap,
 
 // Returns VK_NULL_HANDLE (after logging) on failure.
 VkPipeline buildGraphics(const Context& context, const BindlessHeap& heap,
-                         const GraphicsPipelineDesc& desc, const char* debugName)
+                         const GraphicsPipelineDesc& desc, const char* debugName,
+                         const StagedShaders* staged)
 {
-    if (!shaderFileUsable(desc.vertexShader) || !shaderFileUsable(desc.fragmentShader)) {
+    TV_ASSERT(desc.depthFormat != VK_FORMAT_S8_UINT,
+              "pipeline '%s': VK_FORMAT_S8_UINT is not a valid depthFormat (use a combined format)",
+              debugName);
+    const VkDevice device = context.device();
+    const VkShaderModule vertModule = makeModule(device, desc.vertexShader, staged);
+    const VkShaderModule fragModule = makeModule(device, desc.fragmentShader, staged);
+    if (vertModule == VK_NULL_HANDLE || fragModule == VK_NULL_HANDLE) {
         TV_LOG_ERROR("pipeline '%s': shader '%s' or '%s' is missing or invalid", debugName,
                      desc.vertexShader.c_str(), desc.fragmentShader.c_str());
+        if (vertModule != VK_NULL_HANDLE)
+            vkDestroyShaderModule(device, vertModule, nullptr);
+        if (fragModule != VK_NULL_HANDLE)
+            vkDestroyShaderModule(device, fragModule, nullptr);
         return VK_NULL_HANDLE;
     }
-    const VkDevice device = context.device();
-    const VkShaderModule vertModule = loadShaderModule(device, desc.vertexShader);
-    const VkShaderModule fragModule = loadShaderModule(device, desc.fragmentShader);
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -171,7 +235,7 @@ VkPipeline buildGraphics(const Context& context, const BindlessHeap& heap,
         attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         attachment.colorBlendOp = VK_BLEND_OP_ADD;
-        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         attachment.alphaBlendOp = VK_BLEND_OP_ADD;
         attachment.colorWriteMask = static_cast<VkColorComponentFlags>(
@@ -195,7 +259,11 @@ VkPipeline buildGraphics(const Context& context, const BindlessHeap& heap,
     rendering.colorAttachmentCount = attachmentCount;
     rendering.pColorAttachmentFormats = desc.colorFormats.empty() ? nullptr : desc.colorFormats.data();
     rendering.depthAttachmentFormat = desc.depthFormat;
-    rendering.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+    // A combined depth-stencil format carries the stencil attachment too.
+    const bool combinedDepthStencil = desc.depthFormat == VK_FORMAT_D16_UNORM_S8_UINT ||
+                                      desc.depthFormat == VK_FORMAT_D24_UNORM_S8_UINT ||
+                                      desc.depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    rendering.stencilAttachmentFormat = combinedDepthStencil ? desc.depthFormat : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -377,15 +445,13 @@ void discardTemporaries(const std::vector<ShaderJob>& jobs)
 bool installShader(const ShaderJob& job)
 {
     std::error_code ec;
-    std::filesystem::rename(job.tmp, job.spv, ec);
 #if defined(_WIN32)
-    // std::filesystem::rename does not replace an existing file on Windows.
-    if (ec) {
-        std::error_code removeEc;
-        std::filesystem::remove(job.spv, removeEc);
-        ec.clear();
-        std::filesystem::rename(job.tmp, job.spv, ec);
-    }
+    // Replaces an existing file in one call (std::filesystem::rename does not on Windows).
+    if (MoveFileExW(job.tmp.c_str(), job.spv.c_str(), MOVEFILE_REPLACE_EXISTING) == 0)
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+#else
+    // POSIX rename replaces the destination atomically.
+    std::filesystem::rename(job.tmp, job.spv, ec);
 #endif
     if (ec) {
         TV_LOG_ERROR("shader hot reload: cannot install '%s': %s", job.spv.string().c_str(),
@@ -457,7 +523,8 @@ PipelineHandle PipelineManager::createCompute(const ComputePipelineDesc& desc)
     entry->compute = true;
     entry->computeDesc = desc;
     entry->debugName = desc.shader;
-    entry->pipeline = buildCompute(m_context, m_heap, entry->computeDesc, entry->debugName.c_str());
+    entry->pipeline =
+        buildCompute(m_context, m_heap, entry->computeDesc, entry->debugName.c_str(), nullptr);
     if (entry->pipeline == VK_NULL_HANDLE)
         TV_FATAL("failed to create compute pipeline '%s'", desc.shader.c_str());
 
@@ -472,7 +539,7 @@ PipelineHandle PipelineManager::createGraphics(const GraphicsPipelineDesc& desc)
     entry->graphicsDesc = desc;
     entry->debugName = desc.vertexShader + " + " + desc.fragmentShader;
     entry->pipeline =
-        buildGraphics(m_context, m_heap, entry->graphicsDesc, entry->debugName.c_str());
+        buildGraphics(m_context, m_heap, entry->graphicsDesc, entry->debugName.c_str(), nullptr);
     if (entry->pipeline == VK_NULL_HANDLE)
         TV_FATAL("failed to create graphics pipeline '%s'", entry->debugName.c_str());
 
@@ -496,7 +563,7 @@ void PipelineManager::setColorFormats(PipelineHandle handle, const std::vector<V
 
     GraphicsPipelineDesc next = entry.graphicsDesc;
     next.colorFormats = formats;
-    const VkPipeline fresh = buildGraphics(m_context, m_heap, next, entry.debugName.c_str());
+    const VkPipeline fresh = buildGraphics(m_context, m_heap, next, entry.debugName.c_str(), nullptr);
     if (fresh == VK_NULL_HANDLE) {
         TV_LOG_ERROR("setColorFormats: keeping previous pipeline '%s'", entry.debugName.c_str());
         return;
@@ -536,6 +603,7 @@ uint32_t PipelineManager::pollHotReload([[maybe_unused]] DeletionQueue& deletion
     const std::string sourceDirString = sourceDir.string();
     const std::vector<ShaderJob> jobs = collectShaderJobs(sourceDir);
 
+    // Compile every shader to a temporary. Any compile failure keeps everything as it is.
     std::vector<std::string> compileFailed;
     for (const ShaderJob& job : jobs) {
         std::string output;
@@ -551,38 +619,58 @@ uint32_t PipelineManager::pollHotReload([[maybe_unused]] DeletionQueue& deletion
         return 0;
     }
 
+    // Build every pipeline from the temporaries. Nothing is installed or swapped yet, so a
+    // failure here leaves the files on disk and the live pipelines untouched.
+    StagedShaders staged;
+    for (const ShaderJob& job : jobs)
+        staged.emplace(job.name, job.tmp);
+
+    const VkDevice device = m_context.device();
+    std::vector<VkPipeline> fresh;
+    fresh.reserve(m_entries.size());
+    std::string buildFailed;
+    for (const std::unique_ptr<Entry>& entry : m_entries) {
+        const VkPipeline pipeline =
+            entry->compute
+                ? buildCompute(m_context, m_heap, entry->computeDesc, entry->debugName.c_str(), &staged)
+                : buildGraphics(m_context, m_heap, entry->graphicsDesc, entry->debugName.c_str(), &staged);
+        if (pipeline == VK_NULL_HANDLE) {
+            buildFailed = entry->debugName;
+            break;
+        }
+        fresh.push_back(pipeline);
+    }
+    if (!buildFailed.empty()) {
+        for (const VkPipeline pipeline : fresh)
+            vkDestroyPipeline(device, pipeline, nullptr); // never bound, so safe to destroy now
+        discardTemporaries(jobs);
+        m_status = "pipeline rebuild failed: " + buildFailed + " (kept previous shaders and pipelines)";
+        TV_LOG_ERROR("shader hot reload: %s", m_status.c_str());
+        return 0;
+    }
+
+    // Every pipeline built: install the compiled files, then swap the pipelines in. A failed
+    // install is reported, but the pipelines built from the temporaries are still used.
     std::vector<std::string> installFailed;
     for (const ShaderJob& job : jobs) {
         if (!installShader(job))
             installFailed.push_back(job.name);
     }
-
-    // Every pipeline is rebuilt; the rebuild reads the .spv files now on disk.
-    const VkDevice device = m_context.device();
-    uint32_t rebuilt = 0;
-    uint32_t failed = 0;
-    for (const std::unique_ptr<Entry>& entry : m_entries) {
-        const VkPipeline fresh =
-            entry->compute
-                ? buildCompute(m_context, m_heap, entry->computeDesc, entry->debugName.c_str())
-                : buildGraphics(m_context, m_heap, entry->graphicsDesc, entry->debugName.c_str());
-        if (fresh == VK_NULL_HANDLE) {
-            ++failed;
-            continue;
-        }
-        retirePipeline(device, entry->pipeline, deletions, currentFrame);
-        entry->pipeline = fresh;
-        ++rebuilt;
+    for (size_t i = 0; i < fresh.size(); ++i) {
+        retirePipeline(device, m_entries[i]->pipeline, deletions, currentFrame);
+        m_entries[i]->pipeline = fresh[i];
     }
+    const auto rebuilt = static_cast<uint32_t>(fresh.size());
 
     std::string status = "reloaded " + std::to_string(rebuilt) + " pipelines";
-    if (failed != 0)
-        status += ", " + std::to_string(failed) + " failed";
     if (!installFailed.empty())
         status += ", install failed: " + joinNames(installFailed);
     status += " at " + timeOfDay();
     m_status = std::move(status);
-    TV_LOG_INFO("shader hot reload: %s", m_status.c_str());
+    if (installFailed.empty())
+        TV_LOG_INFO("shader hot reload: %s", m_status.c_str());
+    else
+        TV_LOG_WARN("shader hot reload: %s", m_status.c_str());
     return rebuilt;
 #else
     return 0;

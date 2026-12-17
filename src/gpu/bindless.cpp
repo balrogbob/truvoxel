@@ -109,6 +109,8 @@ BindlessHeap::BindlessHeap(const Context& context) : m_context(context) {
     if (cap.sampled < kMaxSampledImages) {
         TV_LOG_WARN("bindless sampled image array clamped %u -> %u (device limit)", kMaxSampledImages, cap.sampled);
     }
+    m_storageCapacity = cap.storage;
+    m_sampledCapacity = cap.sampled;
 
     for (uint32_t i = 0; i < Sampler::Count; ++i) {
         const SamplerDesc& desc = kSamplerDescs[i];
@@ -218,8 +220,7 @@ BindlessHeap::~BindlessHeap() {
 
 uint32_t BindlessHeap::addStorageImage(VkImageView view) {
     TV_ASSERT(view != VK_NULL_HANDLE, "addStorageImage: null view");
-    const uint32_t capacity = deviceCapacity(m_context.physicalDevice()).storage;
-    const uint32_t index = allocateIndex(m_freeStorage, m_nextStorage, capacity, "storage image");
+    const uint32_t index = allocateIndex(m_freeStorage, m_nextStorage, m_storageCapacity, "storage image");
     writeImageSlot(m_context.device(), m_set, kStorageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, index, view,
                    VK_IMAGE_LAYOUT_GENERAL);
     return index;
@@ -227,18 +228,21 @@ uint32_t BindlessHeap::addStorageImage(VkImageView view) {
 
 uint32_t BindlessHeap::addSampledImage(VkImageView view) {
     TV_ASSERT(view != VK_NULL_HANDLE, "addSampledImage: null view");
-    const uint32_t capacity = deviceCapacity(m_context.physicalDevice()).sampled;
-    const uint32_t index = allocateIndex(m_freeSampled, m_nextSampled, capacity, "sampled image");
+    const uint32_t index = allocateIndex(m_freeSampled, m_nextSampled, m_sampledCapacity, "sampled image");
     writeImageSlot(m_context.device(), m_set, kSampledBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index, view,
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return index;
 }
 
 void BindlessHeap::freeStorageImage(uint32_t index) {
+    TV_ASSERT(index < m_storageCapacity, "freeStorageImage: index %u out of range (%u slots)", index,
+              m_storageCapacity);
     releaseIndex(m_freeStorage, m_nextStorage, index, "storage image");
 }
 
 void BindlessHeap::freeSampledImage(uint32_t index) {
+    TV_ASSERT(index < m_sampledCapacity, "freeSampledImage: index %u out of range (%u slots)", index,
+              m_sampledCapacity);
     releaseIndex(m_freeSampled, m_nextSampled, index, "sampled image");
 }
 

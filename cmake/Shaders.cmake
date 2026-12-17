@@ -1,7 +1,7 @@
 # GLSL -> SPIR-V compilation via glslangValidator (or glslang, as shipped by newer releases).
 #
 # Usage:
-#   tv_add_shaders(TARGET truvoxel SOURCES shaders/fullscreen.vert shaders/background.frag)
+#   tv_add_shaders(TARGET truvoxel SOURCES shaders/fullscreen.vert shaders/present.frag)
 #
 # Compiled .spv files are written to ${CMAKE_BINARY_DIR}/shaders_spv (an intermediate
 # directory, deliberately distinct from the runtime location) and then copied per file

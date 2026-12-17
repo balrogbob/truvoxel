@@ -20,6 +20,9 @@ constexpr uint32_t kNone = ~0u;
 // A transient image not declared for this many consecutive frames is destroyed.
 constexpr uint32_t kUnusedFramesBeforeEviction = 60;
 
+constexpr VkPipelineStageFlags2 kAllStages = ~static_cast<VkPipelineStageFlags2>(0);
+constexpr VkAccessFlags2 kAllAccesses = ~static_cast<VkAccessFlags2>(0);
+
 // Access table from graph.hpp: stage, access, layout and whether the use writes.
 struct AccessInfo {
     VkPipelineStageFlags2 stage;
@@ -50,14 +53,14 @@ constexpr AccessInfo accessInfo(Access access) {
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true};
     case Access::TransferSrc:
-        return {VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false};
+        return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false};
     case Access::TransferDst:
-        return {VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-                    VK_PIPELINE_STAGE_2_CLEAR_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true};
+        return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true};
     case Access::Present:
-        return {0, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, false};
+        return {VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                false};
     }
     return {0, 0, VK_IMAGE_LAYOUT_UNDEFINED, false};
 }
@@ -95,12 +98,23 @@ bool isBufferAccess(Access access) {
            access == Access::TransferSrc || access == Access::TransferDst;
 }
 
-// Synchronization state of one virtual resource as left by its last use this frame.
+// Synchronization state of one virtual resource, as left by its uses so far this frame.
 struct ResState {
-    VkPipelineStageFlags2 stage = 0;
-    VkAccessFlags2 access = 0;
+    // Last write: its stages and access. writeAccess is the srcAccess of every barrier, so the
+    // write is made available by the first barrier after it and stays available afterwards.
+    VkPipelineStageFlags2 writeStage = 0;
+    VkAccessFlags2 writeAccess = 0;
+    // Stages of the reads since the last write (merged, including covered reads), so a later
+    // writer waits for every reader.
+    VkPipelineStageFlags2 readStages = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    bool wrote = false; // the last use wrote, so its access mask must be in srcAccess
+    bool wrote = false; // the last use wrote
+    // Visible scope: dst scope of the last barrier plus reads merged since it.
+    VkPipelineStageFlags2 visStage = 0;
+    VkAccessFlags2 visAccess = 0;
+
+    // Stages a barrier must wait on: the last write and the reads since it.
+    VkPipelineStageFlags2 srcStage() const { return writeStage | readStages; }
 };
 
 } // namespace
@@ -120,6 +134,7 @@ struct RenderGraph::Impl {
         uint32_t cacheIndex = kNone; // transient only; kNone if no pass uses it this frame
         uint32_t storageIndex = kNone;
         uint32_t sampledIndex = kNone;
+        bool touched = false; // a pass has used it this frame (transients: first use must write)
         ResState state{};
     };
 
@@ -149,11 +164,13 @@ struct RenderGraph::Impl {
     struct CachedImage {
         std::string name;
         GraphImageDesc desc{};
-        VkImageUsageFlags usage = 0;
+        VkImageUsageFlags usage = 0; // only grows: a recreated image gets old | required
         Image image{};
         uint32_t storageIndex = kNone;
         uint32_t sampledIndex = kNone;
+        // State the next frame's first barrier is ordered after (see execute step 5).
         VkPipelineStageFlags2 lastStage = 0;
+        VkAccessFlags2 lastWriteAccess = 0; // 0 unless the last use of the last frame wrote
         bool usedThisFrame = false;
         uint32_t unusedFrames = 0;
     };
@@ -170,17 +187,22 @@ struct RenderGraph::Impl {
     DeletionQueue& deletions;
 
     uint64_t frameNumber = 0;
+    uint32_t generation = 1; // bumped by reset(); handles carry the generation they were made in
     std::vector<VImage> images;
     std::vector<VBuffer> buffers;
     std::vector<Pass> passes;
     std::vector<CachedImage> cache;
 
     const VImage& imageAt(ImageHandle h) const {
-        TV_ASSERT(h.valid() && h.index < images.size(), "invalid image handle");
+        TV_ASSERT(h.valid() && h.generation == generation && h.index < images.size(),
+                  "invalid or stale image handle (index %u, generation %u, current %u)", h.index,
+                  h.generation, generation);
         return images[h.index];
     }
     const VBuffer& bufferAt(BufferHandle h) const {
-        TV_ASSERT(h.valid() && h.index < buffers.size(), "invalid buffer handle");
+        TV_ASSERT(h.valid() && h.generation == generation && h.index < buffers.size(),
+                  "invalid or stale buffer handle (index %u, generation %u, current %u)", h.index,
+                  h.generation, generation);
         return buffers[h.index];
     }
 
@@ -218,30 +240,26 @@ struct RenderGraph::Impl {
 
 void PassBuilder::use(ImageHandle image, Access access) {
     RenderGraph::Impl& g = *m_graph.m_impl;
-    TV_ASSERT(image.valid() && image.index < g.images.size(), "pass '%s': invalid image handle",
-              g.passes[m_pass].name.c_str());
+    const RenderGraph::Impl::VImage& img = g.imageAt(image);
     TV_ASSERT(access != Access::None && access != Access::Present,
               "pass '%s': None/Present are only valid as import states", g.passes[m_pass].name.c_str());
     RenderGraph::Impl::Pass& pass = g.passes[m_pass];
     for (const RenderGraph::Impl::PassUse& use : pass.uses) {
         TV_ASSERT(!(use.isImage && use.index == image.index),
-                  "pass '%s': image '%s' used more than once", pass.name.c_str(),
-                  g.images[image.index].name.c_str());
+                  "pass '%s': image '%s' used more than once", pass.name.c_str(), img.name.c_str());
     }
     pass.uses.push_back(RenderGraph::Impl::PassUse{true, image.index, access});
 }
 
 void PassBuilder::use(BufferHandle buffer, Access access) {
     RenderGraph::Impl& g = *m_graph.m_impl;
-    TV_ASSERT(buffer.valid() && buffer.index < g.buffers.size(), "pass '%s': invalid buffer handle",
-              g.passes[m_pass].name.c_str());
+    const RenderGraph::Impl::VBuffer& buf = g.bufferAt(buffer);
     TV_ASSERT(isBufferAccess(access), "pass '%s': access not valid for a buffer",
               g.passes[m_pass].name.c_str());
     RenderGraph::Impl::Pass& pass = g.passes[m_pass];
     for (const RenderGraph::Impl::PassUse& use : pass.uses) {
         TV_ASSERT(!(!use.isImage && use.index == buffer.index),
-                  "pass '%s': buffer '%s' used more than once", pass.name.c_str(),
-                  g.buffers[buffer.index].name.c_str());
+                  "pass '%s': buffer '%s' used more than once", pass.name.c_str(), buf.name.c_str());
     }
     pass.uses.push_back(RenderGraph::Impl::PassUse{false, buffer.index, access});
 }
@@ -297,15 +315,16 @@ RenderGraph::~RenderGraph() {
 void RenderGraph::reset(uint64_t frameNumber) {
     Impl& g = *m_impl;
     g.frameNumber = frameNumber;
+    ++g.generation; // invalidates every handle handed out so far
     g.images.clear();
     g.buffers.clear();
     g.passes.clear();
-    m_lastBarrierCount = 0;
+    // m_lastBarrierCount is kept until the next execute() sets it.
 }
 
 ImageHandle RenderGraph::importImage(const char* name, VkImage image, VkImageView view,
                                      VkFormat format, VkExtent2D extent, Access initial,
-                                     Access finalAccess) {
+                                     Access finalAccess, VkPipelineStageFlags2 waitStage) {
     Impl& g = *m_impl;
     TV_ASSERT(image != VK_NULL_HANDLE, "importImage '%s': null image", name);
     TV_ASSERT(initial != Access::Present, "importImage '%s': Present is not a valid initial access",
@@ -322,9 +341,14 @@ ImageHandle RenderGraph::importImage(const char* name, VkImage image, VkImageVie
     v.initialAccess = initial;
     v.finalAccess = finalAccess;
     const AccessInfo start = accessInfo(initial);
-    v.state = ResState{start.stage, start.access, start.layout, start.write};
+    // Contents may be discarded: the first barrier is ordered after waitStage (the wait stage
+    // of the semaphore guarding the image) with no access to make available.
+    v.state.writeStage = initial == Access::None ? waitStage : start.stage;
+    v.state.writeAccess = start.access;
+    v.state.layout = start.layout;
+    v.state.wrote = start.write;
     g.images.push_back(std::move(v));
-    return ImageHandle{static_cast<uint32_t>(g.images.size() - 1)};
+    return ImageHandle{static_cast<uint32_t>(g.images.size() - 1), g.generation};
 }
 
 ImageHandle RenderGraph::createImage(const char* name, const GraphImageDesc& desc) {
@@ -343,7 +367,7 @@ ImageHandle RenderGraph::createImage(const char* name, const GraphImageDesc& des
     v.extent = VkExtent2D{desc.width, desc.height};
     v.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     g.images.push_back(std::move(v));
-    return ImageHandle{static_cast<uint32_t>(g.images.size() - 1)};
+    return ImageHandle{static_cast<uint32_t>(g.images.size() - 1), g.generation};
 }
 
 BufferHandle RenderGraph::importBuffer(const char* name, VkBuffer buffer, VkDeviceSize size,
@@ -364,9 +388,17 @@ BufferHandle RenderGraph::importBuffer(const char* name, VkBuffer buffer, VkDevi
     b.initialAccess = initial;
     b.finalAccess = finalAccess;
     const AccessInfo start = accessInfo(initial);
-    b.state = ResState{start.stage, start.access, VK_IMAGE_LAYOUT_UNDEFINED, start.write};
+    b.state.writeStage = start.stage;
+    b.state.writeAccess = start.access;
+    b.state.wrote = start.write;
+    if (initial == Access::None) {
+        // The caller has ordered any earlier writes: reads need no barrier, and a later writer
+        // waits for the reads (they are merged into readStages).
+        b.state.visStage = kAllStages;
+        b.state.visAccess = kAllAccesses;
+    }
     g.buffers.push_back(std::move(b));
-    return BufferHandle{static_cast<uint32_t>(g.buffers.size() - 1)};
+    return BufferHandle{static_cast<uint32_t>(g.buffers.size() - 1), g.generation};
 }
 
 void RenderGraph::addPass(const char* name, const std::function<void(PassBuilder&)>& setup,
@@ -396,13 +428,43 @@ void recordBarriers(VkCommandBuffer cmd, const std::vector<VkImageMemoryBarrier2
     vkCmdPipelineBarrier2(cmd, &info);
 }
 
+// Barrier rule (graph.hpp): a use needs a barrier when it writes, when the previous use wrote,
+// when the layout changes (images only), or when it is a read whose stage/access is not in the
+// visible scope.
+bool needsBarrier(const ResState& cur, const AccessInfo& next, bool usesLayout) {
+    if (next.write || cur.wrote) return true;
+    if (usesLayout && cur.layout != next.layout) return true;
+    return (next.stage & ~cur.visStage) != 0 || (next.access & ~cur.visAccess) != 0;
+}
+
+// A covered read: no barrier, but later writers must wait for it.
+void mergeRead(ResState& cur, const AccessInfo& next) {
+    cur.readStages |= next.stage;
+    cur.visStage |= next.stage;
+    cur.visAccess |= next.access;
+}
+
+// Advances the state past a use that was ordered by a barrier (the barrier's dst is `next`).
+void advance(ResState& cur, const AccessInfo& next) {
+    if (next.write) {
+        cur.writeStage = next.stage;
+        cur.writeAccess = next.access;
+        cur.readStages = 0;
+    } else {
+        cur.readStages = next.stage;
+    }
+    cur.layout = next.layout;
+    cur.wrote = next.write;
+    cur.visStage = next.stage;
+    cur.visAccess = next.access;
+}
+
 VkImageMemoryBarrier2 makeImageBarrier(VkImage image, VkImageAspectFlags aspect,
-                                       const ResState& cur,
-                                       const AccessInfo& next) {
+                                       const ResState& cur, const AccessInfo& next) {
     VkImageMemoryBarrier2 b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    b.srcStageMask = cur.stage;
-    b.srcAccessMask = cur.wrote ? cur.access : 0;
+    b.srcStageMask = cur.srcStage();
+    b.srcAccessMask = cur.writeAccess;
     b.dstStageMask = next.stage;
     b.dstAccessMask = next.access;
     b.oldLayout = cur.layout;
@@ -422,8 +484,8 @@ VkBufferMemoryBarrier2 makeBufferBarrier(VkBuffer buffer, const ResState& cur,
                                          const AccessInfo& next) {
     VkBufferMemoryBarrier2 b{};
     b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-    b.srcStageMask = cur.stage;
-    b.srcAccessMask = cur.wrote ? cur.access : 0;
+    b.srcStageMask = cur.srcStage();
+    b.srcAccessMask = cur.writeAccess;
     b.dstStageMask = next.stage;
     b.dstAccessMask = next.access;
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -432,13 +494,6 @@ VkBufferMemoryBarrier2 makeBufferBarrier(VkBuffer buffer, const ResState& cur,
     b.offset = 0;
     b.size = VK_WHOLE_SIZE;
     return b;
-}
-
-void advance(ResState& state, const AccessInfo& next) {
-    state.stage = next.stage;
-    state.access = next.access;
-    state.layout = next.layout;
-    state.wrote = next.write;
 }
 
 } // namespace
@@ -487,17 +542,21 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
         if (!entry.image || formatChanged || (entry.usage & required) != required) {
             if (entry.image) g.retireImage(entry);
 
+            // Usage only grows: the new image carries the old usage as well.
+            const VkImageUsageFlags newUsage = entry.usage | required;
+
             ImageDesc d{};
             d.type = VK_IMAGE_TYPE_2D;
             d.format = img.desc.format;
             d.extent = VkExtent3D{img.desc.width, img.desc.height, 1};
             d.mipLevels = 1;
             d.arrayLayers = 1;
-            d.usage = required;
+            d.usage = newUsage;
             d.name = img.name.c_str();
             entry.image = ::tv::createImage(g.context, g.allocator, d);
-            entry.usage = required;
-            entry.lastStage = 0; // NONE: a new image has no earlier use
+            entry.usage = newUsage;
+            entry.lastStage = 0;       // NONE: a new image has no earlier use
+            entry.lastWriteAccess = 0;
         }
         entry.desc = img.desc;
         entry.usedThisFrame = true;
@@ -523,10 +582,16 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
         img.sampledIndex = entry.sampledIndex;
     }
 
-    // 2. Per-frame state of transients: contents undefined, ordered after the last use.
+    // 2. Per-frame state: transients start with contents undefined, ordered after the last
+    //    use in an earlier frame (its stages, and its access if that use was a write).
     for (Impl::VImage& img : g.images) {
+        img.touched = false;
         if (img.imported || img.cacheIndex == kNone) continue;
-        img.state = ResState{g.cache[img.cacheIndex].lastStage, 0, VK_IMAGE_LAYOUT_UNDEFINED, false};
+        const Impl::CachedImage& entry = g.cache[img.cacheIndex];
+        img.state = ResState{};
+        img.state.writeStage = entry.lastStage;
+        img.state.writeAccess = entry.lastWriteAccess;
+        img.state.wrote = entry.lastWriteAccess != 0;
     }
 
     // 3. Passes in declaration order: barrier for each use, then the pass itself.
@@ -538,34 +603,34 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
             const AccessInfo next = accessInfo(use.access);
             if (use.isImage) {
                 Impl::VImage& img = g.images[use.index];
+                if (!img.imported && !img.touched) {
+                    TV_ASSERT(next.write,
+                              "transient image '%s': first use in pass '%s' is a read, but its "
+                              "contents are undefined until written",
+                              img.name.c_str(), pass.name.c_str());
+                }
+                img.touched = true;
                 ResState& cur = img.state;
-                // An UNDEFINED current layout is the first use of a transient or import.
-                const bool layoutChange =
-                    cur.layout != next.layout || cur.layout == VK_IMAGE_LAYOUT_UNDEFINED;
-                if (cur.wrote || next.write || layoutChange) {
+                if (needsBarrier(cur, next, true)) {
                     imageBarriers.push_back(makeImageBarrier(img.image, img.aspect, cur, next));
                     advance(cur, next);
                 } else {
-                    // Read after read in the same layout: no barrier; a later writer must wait
-                    // for every reader.
-                    cur.stage |= next.stage;
-                    cur.access |= next.access;
+                    mergeRead(cur, next);
                 }
             } else {
                 Impl::VBuffer& buf = g.buffers[use.index];
                 ResState& cur = buf.state;
-                if (cur.wrote || next.write) {
+                if (needsBarrier(cur, next, false)) {
                     bufferBarriers.push_back(makeBufferBarrier(buf.buffer, cur, next));
                     advance(cur, next);
                 } else {
-                    cur.stage |= next.stage;
-                    cur.access |= next.access;
+                    mergeRead(cur, next);
                 }
             }
         }
 
         recordBarriers(cmd, imageBarriers, bufferBarriers);
-        m_lastBarrierCount += static_cast<uint32_t>(imageBarriers.size());
+        m_lastBarrierCount += static_cast<uint32_t>(imageBarriers.size() + bufferBarriers.size());
 
         const uint32_t scope = g.profiler.beginScope(cmd, pass.name.c_str());
         if (pass.execute) {
@@ -575,7 +640,8 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
         g.profiler.endScope(cmd, scope);
     }
 
-    // 4. Imports: transition to the declared final access (one barrier).
+    // 4. Imports: transition to the declared final access (one barrier per resource that
+    //    changes layout or has an unavailable write).
     std::vector<VkImageMemoryBarrier2> finalImages;
     std::vector<VkBufferMemoryBarrier2> finalBuffers;
     for (Impl::VImage& img : g.images) {
@@ -595,12 +661,16 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
         advance(cur, next);
     }
     recordBarriers(cmd, finalImages, finalBuffers);
-    m_lastBarrierCount += static_cast<uint32_t>(finalImages.size());
+    m_lastBarrierCount += static_cast<uint32_t>(finalImages.size() + finalBuffers.size());
 
-    // 5. Remember each used transient's last stage for the next frame, and age the cache.
+    // 5. Remember each used transient's state for the next frame, and age the cache. The
+    //    write access is kept only if the last use wrote: an earlier write was made available
+    //    by the barrier that ordered the read after it.
     for (const Impl::VImage& img : g.images) {
         if (img.imported || img.cacheIndex == kNone) continue;
-        g.cache[img.cacheIndex].lastStage = img.state.stage;
+        Impl::CachedImage& entry = g.cache[img.cacheIndex];
+        entry.lastStage = img.state.srcStage();
+        entry.lastWriteAccess = img.state.wrote ? img.state.writeAccess : 0;
     }
     for (size_t c = 0; c < g.cache.size();) {
         Impl::CachedImage& entry = g.cache[c];

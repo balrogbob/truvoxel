@@ -41,17 +41,24 @@ inline void reportFailure(const char* file, int line, const std::string& message
     std::printf("    %s:%d: %s\n", file, line, message.c_str());
 }
 
+// Prints a value for a failed TV_CHECK_EQ: bools as true/false, enums as their underlying
+// integer, pointers as addresses, types without operator<< as "<?>".
 template <typename T>
 std::string formatValue(const T& value) {
     std::ostringstream out;
     if constexpr (std::is_same_v<T, bool>) {
         out << (value ? "true" : "false");
+    } else if constexpr (std::is_enum_v<T>) {
+        // Unary plus promotes char-sized underlying types so they print as numbers.
+        out << +static_cast<std::underlying_type_t<T>>(value);
     } else if constexpr (std::is_pointer_v<T>) {
         out << static_cast<const void*>(value);
     } else if constexpr (std::is_integral_v<T>) {
         out << +value; // unary plus promotes char types so they print as numbers
-    } else {
+    } else if constexpr (requires(std::ostringstream& o, const T& v) { o << v; }) {
         out << value;
+    } else {
+        out << "<?>";
     }
     return out.str();
 }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <initializer_list>
 #include <utility>
 
 #include "core/log.hpp"
@@ -34,46 +35,57 @@ const char* kindName(ResourceKind kind) {
     return kind == ResourceKind::Linear ? "linear" : "optimal";
 }
 
-// First allowed type (by index) that has all `required` flags and satisfies `preferred`.
-// If no allowed type satisfies both, the lowest allowed type with only `required` is returned.
-// Returns kNoType when nothing satisfies `required`.
-template <typename Preferred>
-uint32_t findType(const VkPhysicalDeviceMemoryProperties& props, uint32_t typeBits,
-                  VkMemoryPropertyFlags required, Preferred preferred) {
-    uint32_t fallback = kNoType;
-    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
-        if ((typeBits & (1u << i)) == 0) continue;
-        const VkMemoryPropertyFlags flags = props.memoryTypes[i].propertyFlags;
-        if ((flags & required) != required) continue;
-        if (preferred(flags)) return i;
-        if (fallback == kNoType) fallback = i;
+// A preference tier: a type matches when it has all `required` flags and none of `forbidden`.
+struct Tier {
+    VkMemoryPropertyFlags required;
+    VkMemoryPropertyFlags forbidden;
+};
+
+// Lowest allowed type index in the first tier (best first) that has a matching type.
+// Returns kNoType when no tier matches.
+uint32_t selectTier(const VkPhysicalDeviceMemoryProperties& props, uint32_t typeBits,
+                    std::initializer_list<Tier> tiers) {
+    for (const Tier& tier : tiers) {
+        for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+            if ((typeBits & (1u << i)) == 0) continue;
+            const VkMemoryPropertyFlags flags = props.memoryTypes[i].propertyFlags;
+            if ((flags & tier.required) == tier.required && (flags & tier.forbidden) == 0)
+                return i;
+        }
     }
-    return fallback;
+    return kNoType;
 }
 
+// Tiers are documented in memory.hpp.
 uint32_t selectMemoryType(const VkPhysicalDeviceMemoryProperties& props, uint32_t typeBits,
                           MemoryUsage usage) {
-    const VkMemoryPropertyFlags hostPair = static_cast<VkMemoryPropertyFlags>(
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    const auto anyType = [](VkMemoryPropertyFlags) { return true; };
-    const auto uncached = [](VkMemoryPropertyFlags f) {
-        return (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0;
-    };
-    const auto cached = [](VkMemoryPropertyFlags f) {
-        return (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
-    };
+    constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr VkMemoryPropertyFlags kHostPair =
+        static_cast<VkMemoryPropertyFlags>(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    constexpr VkMemoryPropertyFlags kDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr VkMemoryPropertyFlags kNone = 0;
 
     uint32_t type = kNoType;
     switch (usage) {
     case MemoryUsage::GpuOnly:
-        type = findType(props, typeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, anyType);
-        if (type == kNoType) type = findType(props, typeBits, 0, anyType);
+        type = selectTier(props, typeBits,
+                          {{kDeviceLocal, kHostVisible},
+                           {kDeviceLocal, kNone},
+                           {kNone, kNone}});
         break;
     case MemoryUsage::Upload:
-        type = findType(props, typeBits, hostPair, uncached);
+        type = selectTier(props, typeBits,
+                          {{kHostPair, kDeviceLocal | kCached},
+                           {kHostPair, kDeviceLocal},
+                           {kHostPair, 0}});
         break;
     case MemoryUsage::Readback:
-        type = findType(props, typeBits, hostPair, cached);
+        type = selectTier(props, typeBits,
+                          {{kHostPair | kCached, kDeviceLocal},
+                           {kHostPair | kCached, 0},
+                           {kHostPair, 0}});
         break;
     }
     if (type == kNoType)
@@ -117,15 +129,16 @@ VkDeviceMemory allocateDeviceMemory(const Context& context, uint32_t memoryType,
 DeviceAllocator::DeviceAllocator(const Context& context, VkDeviceSize blockSize)
     : m_context(context), m_blockSize(blockSize) {
     TV_ASSERT(blockSize > 0, "block size must be positive");
+    vkGetPhysicalDeviceMemoryProperties(m_context.physicalDevice(), &m_memoryProperties);
 }
 
 DeviceAllocator::~DeviceAllocator() {
-    // Dedicated allocations are not tracked per object, so they are counted here but freed
-    // only by their owners; vkFreeMemory is what releases them.
     if (m_stats.allocationCount != 0)
         TV_LOG_ERROR("DeviceAllocator: %u allocation(s) leaked, %" PRIu64 " bytes still in use",
                      m_stats.allocationCount, m_stats.usedBytes);
 
+    // Frees all memory, including dedicated allocations that were never freed. vkFreeMemory
+    // implicitly unmaps, so dedicated memory needs no vkUnmapMemory.
     const VkDevice device = m_context.device();
     for (const auto& pool : m_pools) {
         for (const auto& block : pool->blocks) {
@@ -134,6 +147,12 @@ DeviceAllocator::~DeviceAllocator() {
         }
     }
     m_pools.clear();
+    for (const VkDeviceMemory memory : m_dedicated) {
+        if (memory != VK_NULL_HANDLE)
+            vkFreeMemory(device, memory, nullptr);
+    }
+    m_dedicated.clear();
+    m_freeDedicatedSlots.clear();
 }
 
 MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requirements,
@@ -141,8 +160,7 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
     TV_ASSERT(requirements.size > 0, "zero-sized allocation");
     const VkDevice device = m_context.device();
 
-    VkPhysicalDeviceMemoryProperties props{};
-    vkGetPhysicalDeviceMemoryProperties(m_context.physicalDevice(), &props);
+    const VkPhysicalDeviceMemoryProperties& props = m_memoryProperties;
     const uint32_t type = selectMemoryType(props, requirements.memoryTypeBits, usage);
     const VkMemoryType& memType = props.memoryTypes[type];
     const bool hostVisible = (memType.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
@@ -155,11 +173,21 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
     if (dedicated || size > blockSize / 2) {
         const VkDeviceMemory memory = allocateDeviceMemory(m_context, type, size, m_stats);
         char name[96];
-        std::snprintf(name, sizeof name, "tv dedicated %u/%s/%u", type, kname, m_stats.dedicatedCount);
+        std::snprintf(name, sizeof name, "tv dedicated %u/%s/%u", type, kname, m_dedicatedSerial++);
         m_context.setDebugName(VK_OBJECT_TYPE_DEVICE_MEMORY, memory, name);
 
         void* mapped = nullptr;
         if (hostVisible) TV_VK_CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped));
+
+        uint32_t slot = 0;
+        if (!m_freeDedicatedSlots.empty()) {
+            slot = m_freeDedicatedSlots.back();
+            m_freeDedicatedSlots.pop_back();
+            m_dedicated[slot] = memory;
+        } else {
+            slot = static_cast<uint32_t>(m_dedicated.size());
+            m_dedicated.push_back(memory);
+        }
 
         m_stats.reservedBytes += size;
         m_stats.usedBytes += size;
@@ -171,6 +199,7 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
         result.offset = 0;
         result.size = size;
         result.mapped = exposePointer ? mapped : nullptr;
+        result.block = slot;
         result.dedicated = true;
         return result;
     }
@@ -245,7 +274,12 @@ void DeviceAllocator::free(MemoryAllocation& allocation) {
 
     if (allocation.dedicated) {
         // vkFreeMemory implicitly unmaps, so no vkUnmapMemory is needed here.
+        TV_ASSERT(allocation.block < m_dedicated.size() &&
+                      m_dedicated[allocation.block] == allocation.memory,
+                  "stale dedicated allocation slot %u", allocation.block);
         vkFreeMemory(m_context.device(), allocation.memory, nullptr);
+        m_dedicated[allocation.block] = VK_NULL_HANDLE;
+        m_freeDedicatedSlots.push_back(allocation.block);
         m_stats.reservedBytes -= allocation.size;
         m_stats.dedicatedCount -= 1;
     } else {

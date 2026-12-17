@@ -134,9 +134,9 @@ void buildOverlay(DebugText& text, const Context& context, VkExtent2D extent, do
                   double fps, const GpuProfiler& profiler, const MemoryStats& memory,
                   uint32_t barriers, const PipelineManager& pipelines) {
     constexpr double kMiB = 1024.0 * 1024.0;
-    constexpr uint32_t kLastRow = DebugText::kRows - 1;
 
     text.clear();
+    text.setBackground(true); // dark box behind every overlay cell, for readability over HDR
     uint32_t row = 0;
     text.print(1, row++, DebugText::Yellow, "TruVoxel M1 - GPU foundation");
     text.print(1, row++, DebugText::White, "device: %s", context.properties().deviceName);
@@ -146,7 +146,6 @@ void buildOverlay(DebugText& text, const Context& context, VkExtent2D extent, do
     if (profiler.supported()) {
         text.print(1, row++, DebugText::Green, "gpu total: %.3f ms", profiler.totalMs());
         for (const GpuTiming& timing : profiler.timings()) {
-            if (row + 4 >= kLastRow) break; // keep room for the footer lines
             text.print(3 + 2 * timing.depth, row++, DebugText::Cyan, "%s: %.3f ms",
                        timing.name.c_str(), timing.smoothedMs);
         }
@@ -168,7 +167,9 @@ void buildOverlay(DebugText& text, const Context& context, VkExtent2D extent, do
         text.print(1, row++, DebugText::Yellow, "reload status: %s",
                    pipelines.hotReloadStatus().c_str());
 
-    text.print(1, kLastRow, DebugText::Grey, "Esc: quit");
+    text.print(1, row++, DebugText::Grey, "Esc: quit");
+
+    text.setBackground(false);
 }
 
 } // namespace
@@ -242,15 +243,23 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
         frames.push_back(createFrameSync(device, context.queueFamily()));
 
     // Render-side objects. Declared after Swapchain so they are destroyed before it.
-    // Teardown order (reverse of this list): graph, debugText, profiler, pipelines, heap,
-    // deletions (flushed explicitly before the heap and allocator go), allocator.
+    // Construction order: allocator and heap first (everything below may allocate or hold indices
+    // from them), then the deletion queue (pushed to by the pipelines, the graph and the
+    // swapchain recreation), then the objects that hold references to any of those.
+    // Teardown is the reverse: graph, debugText, profiler, pipelines, deletions (already flushed
+    // explicitly at shutdown), heap, allocator.
     DeviceAllocator allocator(context);
-    DeletionQueue deletions;
     BindlessHeap heap(context);
+    DeletionQueue deletions;
     PipelineManager pipelines(context, heap);
     GpuProfiler profiler(context, kFramesInFlight);
     DebugText debugText(context, allocator, kFramesInFlight);
     RenderGraph graph(context, allocator, heap, profiler, deletions);
+
+    // Wait stage for the swapchain's acquire semaphore. The first use of the swapchain image is
+    // the present-pass colour attachment, so the layout transition only has to wait for colour
+    // output; the compute pass that precedes it may run before the image is acquired.
+    constexpr VkPipelineStageFlags2 kAcquireWaitStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
     ComputePipelineDesc testPatternDesc;
     testPatternDesc.shader = "test_pattern.comp";
@@ -348,7 +357,7 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
 
         const ImageHandle swap = graph.importImage(
             "swapchain", swapchain.image(imageIndex), swapchain.view(imageIndex), swapchain.format(),
-            extent, Access::None, Access::Present);
+            extent, Access::None, Access::Present, kAcquireWaitStage);
 
         GraphImageDesc hdrDesc;
         hdrDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -436,12 +445,12 @@ static void runScoped(const AppOptions& options, bool& validationActive) {
         cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
         cmdInfo.commandBuffer = frame.cmd;
 
-        // ALL_COMMANDS rather than COLOR_ATTACHMENT_OUTPUT: the graph's first barrier for the
-        // swapchain image may be issued before the colour stage (the compute pass runs first).
+        // Must match kAcquireWaitStage, which the graph uses to chain the swapchain image's first
+        // layout transition after this wait.
         VkSemaphoreSubmitInfo waitInfo{};
         waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         waitInfo.semaphore = frame.imageAvailable;
-        waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        waitInfo.stageMask = kAcquireWaitStage;
 
         VkSemaphoreSubmitInfo signalInfo{};
         signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;

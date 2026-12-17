@@ -2,7 +2,8 @@
 // Text overlay: a fixed grid of character cells written on the CPU each frame, uploaded to a
 // per-frame-slot host-visible buffer and drawn by shaders/common/debug_text.glsl, which
 // composites it in the present pass. Glyphs are 8x16 pixels from an embedded font covering
-// printable ASCII 32..126 (the font table lives in the GLSL include).
+// printable ASCII 32..126 (the font table lives in the GLSL include). Colours are specified
+// as sRGB display values and converted to linear in the shader (the swapchain is sRGB).
 // Cell encoding (uint32): bits 0-7 character code, bits 8-11 colour index
 // (0 white, 1 grey, 2 green, 3 yellow, 4 red, 5 cyan), bit 12 = draw dark background box.
 // A cell value of 0 is empty.
@@ -29,6 +30,8 @@ public:
     DebugText& operator=(const DebugText&) = delete;
 
     void clear();
+    // When enabled, subsequent print() calls set the background-box bit on their cells.
+    void setBackground(bool enabled) { m_background = enabled; }
     // printf-style; writes from (col,row) rightwards, clipping at kCols; '\n' moves to the
     // next row at the original column. Characters outside 32..126 print as '?'.
     void print(uint32_t col, uint32_t row, Color color, const char* fmt, ...)
@@ -45,6 +48,7 @@ private:
     const Context& m_context;
     DeviceAllocator& m_allocator;
     std::vector<uint32_t> m_cells;
+    bool m_background = false;
     std::vector<Buffer> m_buffers;
 };
 

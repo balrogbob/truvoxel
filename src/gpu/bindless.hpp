@@ -19,6 +19,7 @@ class Context;
 
 class BindlessHeap {
 public:
+    // Upper bounds; the real capacities are clamped to device limits (see *Capacity()).
     static constexpr uint32_t kMaxStorageImages = 4096;
     static constexpr uint32_t kMaxSampledImages = 16384;
     static constexpr uint32_t kPushConstantSize = 128;
@@ -49,6 +50,8 @@ public:
     VkDescriptorSetLayout setLayout() const { return m_setLayout; }
     VkPipelineLayout pipelineLayout() const { return m_pipelineLayout; }
     VkDescriptorSet set() const { return m_set; }
+    uint32_t storageCapacity() const { return m_storageCapacity; }
+    uint32_t sampledCapacity() const { return m_sampledCapacity; }
 
 private:
     const Context& m_context;
@@ -59,6 +62,8 @@ private:
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
     std::vector<uint32_t> m_freeStorage; // free indices (kept as a min-ordered stack or similar)
     std::vector<uint32_t> m_freeSampled;
+    uint32_t m_storageCapacity = 0; // min(kMaxStorageImages, device limits), set in the constructor
+    uint32_t m_sampledCapacity = 0;
     uint32_t m_nextStorage = 0;
     uint32_t m_nextSampled = 0;
 };

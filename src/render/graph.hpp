@@ -6,14 +6,25 @@
 // pass in a GpuProfiler scope named after the pass, and after the last pass transitions
 // imported resources to their declared final access.
 //
+// Barrier rule. Each resource tracks its state: the stages/accesses of the last write (or of
+// the reads since it), the layout, and the "visible" stages/accesses (the dst scope of the
+// last barrier plus reads merged since). A use needs a barrier when it writes, when the
+// previous use wrote, when the layout changes, or when it is a read whose stage/access is
+// not already covered by the visible scope (e.g. a fragment read after a barrier that only
+// made a compute write visible to compute). Read-after-read that is covered merges its
+// stages into the state so a later writer waits for every reader.
+//
 // Transient images are created by the graph, cached across frames keyed by name, and
-// recreated (old one destroyed through the DeletionQueue) when their description or
-// required usage changes. Their contents are undefined at their first use in a frame: the
-// first barrier uses oldLayout UNDEFINED, srcStage = the stage of the image's last use in
-// any earlier frame (NONE if never used), srcAccess 0 — this orders the write after the
-// previous frame's reads on the same queue. Transient images get bindless indices
-// automatically: a storage index if any pass uses them with ComputeRead/ComputeWrite, a
-// sampled index if any pass samples them. Indices are freed with the image.
+// recreated (old one destroyed through the DeletionQueue) when their size/format changes
+// or they need a usage bit they lack (the new image gets the union of old and new usage,
+// so usage only grows). Their contents are undefined at their first use in a frame, which
+// must therefore be a write (ComputeWrite, ColorAttachment or TransferDst; asserted): the
+// first barrier uses oldLayout UNDEFINED, srcStage = the stages of the image's last use in
+// any earlier frame (NONE if never used) and srcAccess = the access of that last use if it
+// was a write (else 0), ordering this frame's write after the previous frame's reads and
+// writes on the same queue. Transient images get bindless indices automatically: a storage
+// index if any pass uses them with ComputeRead/ComputeWrite, a sampled index if any pass
+// samples them. Indices are freed with the image.
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -48,19 +59,22 @@ enum class Access : uint8_t {
 //   ComputeSampled  COMPUTE_SHADER / SHADER_SAMPLED_READ                      / SHADER_READ_ONLY_OPTIMAL
 //   FragmentSampled FRAGMENT_SHADER / SHADER_SAMPLED_READ                     / SHADER_READ_ONLY_OPTIMAL
 //   ColorAttachment COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_READ|WRITE     / COLOR_ATTACHMENT_OPTIMAL
-//   TransferSrc     COPY|BLIT / TRANSFER_READ                                 / TRANSFER_SRC_OPTIMAL
-//   TransferDst     COPY|BLIT|CLEAR / TRANSFER_WRITE                          / TRANSFER_DST_OPTIMAL
-//   Present         NONE / 0                                                  / PRESENT_SRC_KHR
+//   TransferSrc     ALL_TRANSFER / TRANSFER_READ                              / TRANSFER_SRC_OPTIMAL
+//   TransferDst     ALL_TRANSFER / TRANSFER_WRITE                             / TRANSFER_DST_OPTIMAL
+//   Present         BOTTOM_OF_PIPE / 0                                        / PRESENT_SRC_KHR
 //   None            NONE / 0                                                  / UNDEFINED
-// Buffers ignore layouts. A barrier is needed when either use writes, or when the image
-// layout changes; read-after-read in the same layout needs none.
+// Buffers ignore layouts and accept only ComputeRead, ComputeWrite, TransferSrc, TransferDst.
 
+// Handles are valid only until the next reset(): `generation` is checked on every lookup
+// (fatal on a stale handle).
 struct ImageHandle {
     uint32_t index = ~0u;
+    uint32_t generation = 0;
     bool valid() const { return index != ~0u; }
 };
 struct BufferHandle {
     uint32_t index = ~0u;
+    uint32_t generation = 0;
     bool valid() const { return index != ~0u; }
 };
 
@@ -112,15 +126,23 @@ public:
     RenderGraph(const RenderGraph&) = delete;
     RenderGraph& operator=(const RenderGraph&) = delete;
 
-    // Starts a new frame's graph; frameNumber is used for deferred deletion.
+    // Starts a new frame's graph; frameNumber is used for deferred deletion. Invalidates all
+    // handles. Does not change lastBarrierCount().
     void reset(uint64_t frameNumber);
 
     // External image (e.g. swapchain). `initial` describes its state before the graph runs
     // (None = contents may be discarded); `final` the state required afterwards.
+    // `waitStage` is used as the first barrier's srcStage when initial is None: pass the
+    // stage at which the submission waits on the semaphore guarding the resource (for a
+    // swapchain image, the acquire semaphore's wait stage) so the layout transition is
+    // chained after that wait. ALL_COMMANDS is always correct but serialises more.
     ImageHandle importImage(const char* name, VkImage image, VkImageView view, VkFormat format,
-                            VkExtent2D extent, Access initial, Access final);
+                            VkExtent2D extent, Access initial, Access final,
+                            VkPipelineStageFlags2 waitStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     // Transient 2D image, single mip and layer, sized and formatted as desc.
     ImageHandle createImage(const char* name, const GraphImageDesc& desc);
+    // `initial` None means the caller has already ordered any earlier writes (e.g. by a
+    // fence or semaphore); the graph then emits no barrier before a first read.
     BufferHandle importBuffer(const char* name, VkBuffer buffer, VkDeviceSize size,
                               VkDeviceAddress address, Access initial, Access final);
 
@@ -132,7 +154,7 @@ public:
     // Creates/refreshes transient images, then records every pass into cmd.
     void execute(VkCommandBuffer cmd);
 
-    // Number of image barriers emitted by the last execute() (for tests/overlay).
+    // Number of image and buffer barriers emitted by the last execute() (for the overlay).
     uint32_t lastBarrierCount() const { return m_lastBarrierCount; }
 
 private:

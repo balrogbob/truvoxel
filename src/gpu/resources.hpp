@@ -38,7 +38,10 @@ struct ImageDesc {
 
 struct Image {
     VkImage handle = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE; // covers all mips and layers; 2D, 2D_ARRAY or 3D
+    // Covers all mips and layers and every aspect of the format; 2D, 2D_ARRAY or 3D. Not valid
+    // as a descriptor for combined depth-stencil formats (descriptors need a single aspect) or
+    // as an attachment when mipLevels > 1; create purpose-specific views for those.
+    VkImageView view = VK_NULL_HANDLE;
     MemoryAllocation memory{};
     ImageDesc desc{};                  // desc.name is reset to nullptr
     VkImageAspectFlags aspect = 0;     // COLOR, DEPTH and/or STENCIL from the format

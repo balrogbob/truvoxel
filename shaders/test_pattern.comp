@@ -40,7 +40,7 @@ void main() {
 
     // Bright sun disc that drifts left and right: HDR values well above 1.0.
     vec2 sunCentre = vec2(0.32 * sin(pc.time * 0.7), 0.22);
-    float sun = smoothstep(0.09, 0.05, length(q - sunCentre));
+    float sun = 1.0 - smoothstep(0.05, 0.09, length(q - sunCentre));
     col += vec3(8.0, 5.0, 1.8) * sun;
 
     // Checker band along the bottom: dim and HDR squares alternate.

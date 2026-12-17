@@ -58,7 +58,6 @@ ListIndex mapSearch(uint64_t size) {
 uint64_t alignUp(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
-
 // Lowest non-empty list at or above `start`; kNone when there is none.
 uint32_t findSuitable(const Heads& heads, uint64_t flBits, const SlBits& slBits, ListIndex start) {
     uint32_t fl = start.fl;
@@ -74,6 +73,20 @@ uint32_t findSuitable(const Heads& heads, uint64_t flBits, const SlBits& slBits,
     }
     const auto sl = static_cast<uint32_t>(std::countr_zero(slMask));
     return heads[fl][sl];
+}
+
+// First block in one list that still fits `blockSize` bytes once its start is aligned. Used as
+// a second chance when the good-fit search found nothing: the list may hold blocks smaller
+// than the good-fit bound that do fit after alignment padding.
+template <typename Nodes>
+uint32_t findFitInList(const Nodes& nodes, const Heads& heads, ListIndex l, uint64_t blockSize,
+                       uint64_t alignment) {
+    for (uint32_t n = heads[l.fl][l.sl]; n != kNone; n = nodes[n].nextFree) {
+        const uint64_t blockEnd = nodes[n].offset + nodes[n].size;
+        if (alignUp(nodes[n].offset, alignment) + blockSize <= blockEnd)
+            return n;
+    }
+    return kNone;
 }
 
 template <typename Nodes>
@@ -153,7 +166,9 @@ uint32_t splitAt(Nodes& nodes, std::vector<uint32_t>& unused, uint32_t idx, uint
 Tlsf::Tlsf(uint64_t capacity) : m_capacity(capacity) {
     static_assert(kSlBits == kSecondLevelBits && kFlCount == kFirstLevelCount,
                   "tlsf.cpp constants must match tlsf.hpp");
-    TV_ASSERT(capacity > 0, "tlsf capacity must be > 0");
+    TV_ASSERT(capacity > 0 && capacity % kMinBlockSize == 0,
+              "tlsf capacity must be a positive multiple of %llu",
+              static_cast<unsigned long long>(kMinBlockSize));
     for (auto& row : m_freeHeads)
         for (uint32_t& head : row)
             head = kInvalidNode;
@@ -172,13 +187,20 @@ Tlsf::Allocation Tlsf::allocate(uint64_t size, uint64_t alignment) {
     if (size > m_capacity)
         return result;
     const uint64_t blockSize = alignUp(size, kMinBlockSize);
-    // An aligned offset is less than offset + alignment, so a block of blockSize + alignment - 1
-    // bytes always contains room for the request wherever it starts. This is slightly
-    // conservative when alignment <= kMinBlockSize (offsets are then usually aligned already),
-    // but keeps the rule uniform.
-    const uint64_t searchSize = blockSize + (alignment - 1);
-    const uint32_t node = findSuitable(m_freeHeads, m_firstLevelBitmap, m_secondLevelBitmap,
-                                       mapSearch(searchSize));
+    // Every free block starts at a multiple of kMinBlockSize, so its front padding for `alignment`
+    // is at most alignment - kMinBlockSize (none when alignment <= kMinBlockSize). A block of
+    // blockSize + that many bytes therefore always holds the aligned request.
+    const uint64_t padMax = alignment > kMinBlockSize ? alignment - kMinBlockSize : 0;
+    const uint64_t searchSize = blockSize + padMax;
+    if (searchSize > m_capacity)
+        return result;
+    uint32_t node = findSuitable(m_freeHeads, m_firstLevelBitmap, m_secondLevelBitmap,
+                                 mapSearch(searchSize));
+    if (node == kInvalidNode && alignment > kMinBlockSize) {
+        // Second chance: blocks in the list that contains blockSize may be smaller than
+        // searchSize but still fit once their start is aligned.
+        node = findFitInList(m_nodes, m_freeHeads, mapInsert(blockSize), blockSize, alignment);
+    }
     if (node == kInvalidNode)
         return result;
     removeFree(m_nodes, m_freeHeads, m_firstLevelBitmap, m_secondLevelBitmap, node);
@@ -186,7 +208,7 @@ Tlsf::Allocation Tlsf::allocate(uint64_t size, uint64_t alignment) {
     uint32_t cur = node;
     const uint64_t blockOffset = m_nodes[cur].offset;
     const uint64_t alignedOffset = alignUp(blockOffset, alignment);
-    const uint64_t padding = alignedOffset - blockOffset;
+    const uint64_t padding = alignedOffset - blockOffset; // 0 or >= kMinBlockSize
     if (padding >= kMinBlockSize) {
         // Front padding becomes its own free block; the allocation starts at alignedOffset.
         const uint32_t rest = splitAt(m_nodes, m_unusedNodes, cur, padding);

@@ -23,10 +23,14 @@ struct GraphicsPipelineDesc {
     std::string vertexShader;   // e.g. "fullscreen.vert"
     std::string fragmentShader; // e.g. "present.frag"
     std::vector<VkFormat> colorFormats;            // dynamic rendering formats
-    VkFormat depthFormat = VK_FORMAT_UNDEFINED;     // UNDEFINED = no depth
+    // UNDEFINED = no depth. A combined depth-stencil format also sets the stencil attachment
+    // format. Depth test/write use reverse-Z (GREATER_OR_EQUAL).
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkCullModeFlags cullMode = VK_CULL_MODE_NONE;   // front face counter-clockwise
-    bool alphaBlend = false;                        // src-alpha / one-minus-src-alpha on all attachments
+    // Premultiplied-style alpha over on all attachments:
+    // color = src.rgb*src.a + dst.rgb*(1-src.a), alpha = src.a + dst.a*(1-src.a).
+    bool alphaBlend = false;
 };
 
 using PipelineHandle = uint32_t;
@@ -36,11 +40,15 @@ inline constexpr PipelineHandle kInvalidPipeline = ~0u;
 // source directory TV_SHADER_SOURCE_DIR (compile definition) at most every 250 ms. When the
 // mtime of any .vert/.frag/.comp/.glsl file there (recursively) changes, it recompiles every
 // shader source that has a .spv in shaderDirectory() with TV_GLSLANG_EXECUTABLE, using the
-// same flags as the build (-V --target-env vulkan1.3 -I<source dir>), capturing the
-// compiler output. If any compile fails it logs the output, keeps every current pipeline
-// and stops. Otherwise it rebuilds every pipeline; a pipeline whose rebuild fails keeps its
-// old VkPipeline. Replaced VkPipelines are destroyed through the DeletionQueue at
-// `currentFrame`. Without TV_SHADER_HOT_RELOAD, pollHotReload() returns 0 and does nothing.
+// same flags as the build (-V --target-env vulkan1.3 -I<source dir>), into temporary files,
+// capturing the compiler output. If any compile fails it logs the output, keeps every
+// current pipeline and stops. Otherwise it builds every pipeline from the temporary SPIR-V;
+// only if all of them build does it install the new .spv files (atomic replace: rename on
+// POSIX, MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows) and swap the pipelines in, so
+// the files on disk always match a set of pipelines that built. Replaced VkPipelines are
+// destroyed through the DeletionQueue at `currentFrame`. Compilation runs synchronously on
+// the calling thread (a frame hitch while reloading is accepted for now). Without
+// TV_SHADER_HOT_RELOAD (it is off in Release builds), pollHotReload() returns 0.
 class PipelineManager {
 public:
     PipelineManager(const Context& context, const BindlessHeap& heap);

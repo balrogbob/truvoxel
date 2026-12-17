@@ -143,6 +143,8 @@ void DeletionQueue::push(uint64_t lastUseFrame, std::function<void()> fn) {
 }
 
 void DeletionQueue::collect(uint64_t completedFrame) {
+    if (m_entries.empty())
+        return;
     // Split into due and pending while keeping both in push order; the due callbacks run
     // only after the queue is consistent, so a callback may safely push new entries.
     std::vector<std::function<void()>> due;
@@ -154,7 +156,9 @@ void DeletionQueue::collect(uint64_t completedFrame) {
             pending.push_back(std::move(entry));
     }
     m_entries = std::move(pending);
-    for (auto& fn : due) fn();
+    for (auto& fn : due) {
+        if (fn) fn();
+    }
 }
 
 void DeletionQueue::flush() {

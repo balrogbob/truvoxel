@@ -1,6 +1,9 @@
 #include "gpu/profiler.hpp"
 
+#include <algorithm>
 #include <array>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "core/log.hpp"
@@ -20,10 +23,10 @@ constexpr double kSmoothing = 0.1; // EMA alpha for GpuTiming::smoothedMs and to
 // was recorded into it. Results are read back in beginFrame, after the slot's fence wait.
 struct GpuProfiler::Slot {
     VkQueryPool pool = VK_NULL_HANDLE;
-    std::vector<std::string> names; // scope names in beginScope order
-    std::vector<uint32_t> depths;   // nesting depth of each scope
-    uint32_t count = 0;             // scopes recorded in this slot's pool
-    uint32_t openDepth = 0;         // current nesting while recording
+    std::vector<std::string> names;  // scope names in beginScope order
+    std::vector<uint32_t> depths;    // nesting depth of each scope
+    uint32_t count = 0;              // scopes recorded in this slot's pool
+    std::vector<uint32_t> openScopes; // scope indices begun but not ended, outermost first
 };
 
 GpuProfiler::GpuProfiler(const Context& context, uint32_t frameSlots) : m_context(context) {
@@ -66,6 +69,7 @@ void GpuProfiler::beginFrame(VkCommandBuffer cmd, uint32_t frameSlot) {
         return;
     TV_ASSERT(frameSlot < m_slots.size(), "profiler frame slot %u out of range", frameSlot);
     m_current = frameSlot;
+    m_frameBegun = true;
     Slot& slot = *m_slots[frameSlot];
 
     if (slot.count > 0) {
@@ -80,6 +84,7 @@ void GpuProfiler::beginFrame(VkCommandBuffer cmd, uint32_t frameSlot) {
             const bool hadPrevious = !m_timings.empty();
             std::vector<GpuTiming> timings;
             timings.reserve(slot.count);
+            std::unordered_map<std::string, uint32_t> occurrences; // per name, within this frame
             double topLevelMs = 0.0;
             for (uint32_t i = 0; i < slot.count; ++i) {
                 const uint64_t begin = results[2 * i] & m_validMask;
@@ -91,14 +96,16 @@ void GpuProfiler::beginFrame(VkCommandBuffer cmd, uint32_t frameSlot) {
                 timing.name = slot.names[i];
                 timing.depth = slot.depths[i];
                 timing.lastMs = static_cast<double>(ticks) * m_periodNs * 1e-6;
-                timing.smoothedMs = timing.lastMs;
-                for (const GpuTiming& previous : m_timings) {
-                    if (previous.name == timing.name) {
-                        timing.smoothedMs =
-                            previous.smoothedMs + kSmoothing * (timing.lastMs - previous.smoothedMs);
-                        break;
-                    }
-                }
+
+                // Smoothing history is per "<name>#<occurrence>", so it survives frames in which
+                // a scope is absent and repeated names do not share one average.
+                const uint32_t occurrence = occurrences[timing.name]++;
+                const std::string key = timing.name + "#" + std::to_string(occurrence);
+                const auto [smoothed, inserted] = m_smoothed.try_emplace(key, timing.lastMs);
+                if (!inserted)
+                    smoothed->second += kSmoothing * (timing.lastMs - smoothed->second);
+                timing.smoothedMs = smoothed->second;
+
                 if (timing.depth == 0)
                     topLevelMs += timing.lastMs;
                 timings.push_back(std::move(timing));
@@ -114,12 +121,18 @@ void GpuProfiler::beginFrame(VkCommandBuffer cmd, uint32_t frameSlot) {
     slot.names.clear();
     slot.depths.clear();
     slot.count = 0;
-    slot.openDepth = 0;
+    slot.openScopes.clear();
 }
 
 uint32_t GpuProfiler::beginScope(VkCommandBuffer cmd, const char* name) {
     if (!m_supported)
         return kNoScope;
+    if (!m_frameBegun) {
+#ifndef NDEBUG
+        TV_ASSERT(false, "GpuProfiler::beginScope called before beginFrame");
+#endif
+        return kNoScope;
+    }
     Slot& slot = *m_slots[m_current];
     if (slot.count >= kMaxScopes) {
         static bool warned = false;
@@ -132,8 +145,8 @@ uint32_t GpuProfiler::beginScope(VkCommandBuffer cmd, const char* name) {
     }
     const uint32_t index = slot.count++;
     slot.names.emplace_back(name != nullptr ? name : "");
-    slot.depths.push_back(slot.openDepth);
-    ++slot.openDepth;
+    slot.depths.push_back(static_cast<uint32_t>(slot.openScopes.size()));
+    slot.openScopes.push_back(index);
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.pool, 2 * index);
     return index;
 }
@@ -143,8 +156,28 @@ void GpuProfiler::endScope(VkCommandBuffer cmd, uint32_t scope) {
         return;
     Slot& slot = *m_slots[m_current];
     TV_ASSERT(scope < slot.count, "profiler scope %u was not begun this frame", scope);
-    TV_ASSERT(slot.openDepth > 0, "profiler endScope without beginScope");
-    --slot.openDepth;
+
+    const auto open = std::find(slot.openScopes.rbegin(), slot.openScopes.rend(), scope);
+    if (open == slot.openScopes.rend()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            TV_LOG_WARN("GPU profiler: endScope(%u) for a scope that is not open; ignored", scope);
+        }
+        return;
+    }
+    if (open != slot.openScopes.rbegin()) {
+        // Scopes opened after `scope` are still open. Pop down to `scope`: those inner scopes
+        // never get an end timestamp, so this frame's results are dropped as not ready.
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            TV_LOG_WARN("GPU profiler: scopes must end in LIFO order; closing scope %u dropped "
+                        "the scopes opened inside it",
+                        scope);
+        }
+    }
+    slot.openScopes.erase(open.base() - 1, slot.openScopes.end());
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.pool, 2 * scope + 1);
 }
 

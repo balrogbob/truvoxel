@@ -6,6 +6,7 @@
 // scaled by limits.timestampPeriod.
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu/vk.hpp"
@@ -17,7 +18,10 @@ class Context;
 struct GpuTiming {
     std::string name;
     double lastMs = 0.0;     // most recent resolved value
-    double smoothedMs = 0.0; // exponential moving average, alpha 0.1 (first sample seeds it)
+    // Exponential moving average, alpha 0.1, seeded by the first sample. Kept per key
+    // "<name>#<k>" where k is the occurrence of that name within the frame (0 for the first),
+    // so repeated names smooth independently and history survives frames where a scope is absent.
+    double smoothedMs = 0.0;
     uint32_t depth = 0;      // nesting depth (0 = top level)
 };
 
@@ -37,8 +41,10 @@ public:
     // Call right after the slot's fence wait, at the start of recording `cmd` for that
     // slot: resolves the slot's previous results into timings(), then vkCmdResetQueryPool.
     void beginFrame(VkCommandBuffer cmd, uint32_t frameSlot);
-    // Scopes may nest; returns a scope id for endScope. Beyond kMaxScopes, returns ~0u and
-    // endScope ignores it (logs a warning once).
+    // Scopes may nest and must end in LIFO order; returns a scope id for endScope. Returns ~0u
+    // (ignored by endScope) beyond kMaxScopes (warns once) or when beginFrame has not been
+    // called for the current recording (asserts in debug builds). A scope left open drops
+    // that frame's results (its end query never becomes available).
     uint32_t beginScope(VkCommandBuffer cmd, const char* name);
     void endScope(VkCommandBuffer cmd, uint32_t scope);
 
@@ -56,6 +62,8 @@ private:
     uint64_t m_validMask = 0;
     std::vector<Slot*> m_slots; // owned; implementation-defined
     uint32_t m_current = 0;
+    bool m_frameBegun = false; // set by beginFrame; scopes are only recorded after it
+    std::unordered_map<std::string, double> m_smoothed; // key "<name>#<occurrence>"
     std::vector<GpuTiming> m_timings;
     double m_totalMs = 0.0;
 };

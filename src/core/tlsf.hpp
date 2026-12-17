@@ -21,7 +21,10 @@ public:
         explicit operator bool() const { return node != kInvalidNode; }
     };
 
-    // capacity > 0. Capacities up to 2^48 must work.
+    // capacity > 0 and a multiple of kMinBlockSize (asserted). Capacities up to 2^48 must work.
+    // Because every block offset is then a multiple of kMinBlockSize, an allocation with
+    // alignment <= kMinBlockSize needs no padding, and larger alignments need at most
+    // alignment - kMinBlockSize bytes of padding: the good-fit search adds exactly that.
     explicit Tlsf(uint64_t capacity);
     Tlsf(const Tlsf&) = delete;
     Tlsf& operator=(const Tlsf&) = delete;
