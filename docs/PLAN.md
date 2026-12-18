@@ -72,11 +72,16 @@ struct VoxelAttr {       // 4 bytes per solid voxel
 - Memory estimate for 1 B stored surface voxels: ≈ 4 GB attributes + ≈ 0.6 GB nodes/leaves.
   Above VRAM, sectors stream (§6).
 
-### 2.3 Sectors
+### 2.3 Chunks and sectors (nested)
 
-The tree is split into **sectors** at L5 (2.56 m cubes). A sector is the unit of
-streaming, editing, BLAS ownership and LOD. A top-level hashed grid maps sector
-coordinates → sector root node. World coordinates are `int32` voxel units
+Two nested units, both aligned to tree levels (a level-L node is 4^L voxels per side, so
+sizes are powers of 4 voxels; 1 m = 400 voxels would straddle two levels):
+- **Chunk = L4 node (256³ voxels, 0.64 m).** The unit of editing. Each chunk keeps the
+  nodes and attributes below its root in its own block of the pools, so an edit rebuilds
+  one chunk (a few ms for surface terrain) and replaces only that block; its root node
+  lives in its parent's child run and is rewritten in place.
+- **Sector = L7 node (64³ chunks, 40.96 m).** The unit of streaming and of the world
+  grid. A top-level hashed grid maps sector coordinates → sector root node. World coordinates are `int32` voxel units
 (±5,300 km range); rendering is camera-relative to avoid float precision loss.
 
 ---
@@ -92,8 +97,8 @@ coordinates → sector root node. World coordinates are `int32` voxel units
    restart-from-ancestor scheme using the integer voxel position keeps register use low.
 2. **Hardware ray tracing (`VK_KHR_ray_tracing_pipeline` / `VK_KHR_ray_query`).**
    Each non-empty **L2 node (4 cm, 16³ voxels)** becomes a procedural AABB in its
-   sector's BLAS. The intersection shader runs the same DDA, but only over the 16³ interior.
-   TLAS = one instance per resident sector. HW handles the coarse levels; we handle the fine ones.
+   chunk's BLAS. The intersection shader runs the same DDA, but only over the 16³ interior.
+   TLAS = one instance per resident chunk and dynamic object. HW handles the coarse levels; we handle the fine ones.
 
 Both backends share the GLSL traversal code (`voxel_traverse.glsl`) so results are
 bit-identical, and the benchmark can compare them. Choosing which backend to use is a
@@ -160,7 +165,7 @@ that is revisited shows converged lighting immediately instead of restarting acc
   from where it happens (a shadow), so invalidation cannot be done by region alone. Each
   entry compares its fresh samples with its stored mean and variance; when they disagree
   beyond noise (shadow arrives or leaves, light switched), the entry's history is cut back
-  so it re-converges within a few frames. Edits (M9) additionally reset entries on and
+  so it re-converges within a few frames. Edits (M8) additionally reset entries on and
   next to edited voxels, and a sun or sky change resets everything.
 - **Trade-off.** After a lighting change, faces can show the old light for a few frames
   (ghosting) until detection catches it; the thresholds trade that lag against noise.
@@ -205,10 +210,16 @@ descriptor indexing); ray tracing extensions optional.
 
 - **CPU authoritative copy** of resident sectors in the same 64-tree format (so building a
   sector on CPU = memcpy to GPU).
-- **Edits** (place/remove sphere, box, brush): applied on a job thread → touched leaf bricks
-  rebuilt → masks updated to the sector root → delta packed into a staging ring → uploaded
-  in step 1 of the frame graph. Allocation is per-sector free lists, so a sector can be
-  compacted independently.
+- **Edits** (break/place a voxel, sphere, box, brush; M8): all edits of a frame are
+  gathered per chunk; each touched chunk is rebuilt once (its node block, attributes and
+  LOD data) on a job thread, its ancestors' masks and LOD entries are updated up to the
+  sector root, and only the changed blocks are uploaded through a staging ring in step 1 of
+  the frame graph. A per-frame rebuild budget queues the rest (an explosion spreads over a
+  few frames; a single break shows next frame). An edit on a chunk's border also refreshes
+  the LOD data of the neighbouring chunk (face weights see across it). An optional settle
+  window (default 0 ms; e.g. 300 ms, at most 2 extra edits) can delay a rebuild to batch
+  bursts, for comparison. Allocation is per-chunk blocks with free lists per sector, so a
+  sector can be compacted independently.
 - **Streaming**: sectors load/unload by distance and frustum; distant sectors keep only
   levels ≥ L3 (coarse LOD with prefiltered materials), dropping leaf and attribute data.
 - **Disk format**: per-sector compressed blobs (node arrays + attributes, LZ4/zstd optional later).
@@ -220,12 +231,43 @@ under TAA jitter, makes each pixel land on a different sub-pixel face every fram
 The traversal therefore stops at aligned cells of size 2^e (node cells and 2×2×2 groups of
 a node's children) once a cell is at most `bias` pixels across at its distance, and treats
 the cell as one solid or empty block: solid when at least half of its sub-cells are (judged
-the same way one level down), with the attribute of its first solid sub-cell. The decision
+the same way one level down). Its appearance is the blend of its voxels weighted by their
+faces open to air (albedo, emission, normal; a plain average for buried cells), so a
+distant cell looks like what was visible of it. The decision
 depends only on the cell and the camera, so primary, shadow, bounce and cache rays all see
 the same simplified scene. Per node a 32-byte `NodeLod` (collapsed child mask, surface child mask, group mask,
-representative attribute) is built bottom-up next to the node array. Hits carry the cell's
+record base) is built bottom-up next to the node array, with 16-byte `LodRecord`s for the
+node's cell and each solid group. Hits carry the cell's
 exponent e through the visibility buffer and the light-cache key. Specification:
 `src/voxel/lod.hpp`.
+
+### 6.2 Dynamic voxel objects (M8)
+
+Moving objects (debris, ships, placed structures) are small 64-trees of their own with a
+rigid transform. Traversal tests a ray against the world tree and against the objects
+whose bounds it crosses (an instance BVH rebuilt per frame), each in object space; the
+nearest hit wins, and hits carry an object id through the visibility buffer and the light
+cache key. The same instance layer is the TLAS of the hardware RT backend (M11).
+
+### 6.3 Rigid bodies and destruction (M9)
+
+Rigid-body solver based on qu3e (sequential impulses, box shapes): a body's collision
+shape is its voxels merged into a few boxes; contacts with the world come from queries on
+the world tree, not from world boxes. After an edit, voxel islands no longer connected to
+the ground become bodies; a body at rest is written back into the world. Placed
+structures fall when nothing supports them.
+
+### 6.4 Water (M10)
+
+Water is a heightfield layer outside the tree: a virtual-pipe shallow-water simulation
+(flux per edge, double-buffered, mass-conserving) on the GPU, at a coarser cell size than
+voxels (e.g. 2–4 cm) and quantized to voxel heights for display, so it looks voxel-built.
+The open ocean is analytic swell; a finer simulated tile follows the action. Traversal
+intersects the height columns next to the tree; the path tracer gets a water material
+(refraction, absorption). Hulls displace water (bow wave and wake emerge from the
+simulation), fast surface motion spawns voxel spray particles, and bodies get buoyancy
+from their boxes' depth. Breaking waves and water inside caves need a 3D simulation and
+are out of scope.
 
 ---
 
@@ -238,15 +280,18 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M0 | Repo scaffold: CMake, GLFW, volk, shader build, validation layers, CI building on Linux + Windows | Window clears to a colour; zero validation errors |
 | M1 | GPU foundation: memory allocator, buffers, bindless descriptors, render graph v1, timestamps, hot reload | Fullscreen compute pass writing to swapchain, timings overlay |
 | M2 | CPU 64-tree: build from dense array/generator, edit API, unit tests (insert/remove/query/ray) | Tests pass; CPU ray cast matches brute force on random scenes |
-| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural terrain renders in a 163.84 m (root level 8) tree — full-resolution content is a patch (5–10 m) until streaming (M9), since a populated 160 m × 160 m surface alone is ~10¹⁰ voxels; GPU traversal matches the CPU ray cast (`--verify`); ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
+| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural terrain renders in a 163.84 m (root level 8) tree — full-resolution content is a patch (5–10 m) until streaming (M12), since a populated 160 m × 160 m surface alone is ~10¹⁰ voxels; GPU traversal matches the CPU ray cast (`--verify`); ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
 | M4 | Path tracer v1: sun/sky, diffuse + emissive materials, NEE, 2 bounces, accumulation when camera is still | Converged image matches a CPU reference render within tolerance |
 | M5 | Denoiser + TAA: temporal reprojection keyed by voxel id (history kept wherever a pixel still sees the same voxel face, rejected on disocclusion), SVGF à-trous, TAA | Small camera moves keep accumulated samples on surfaces still in view; moving camera at 1 spp stable; target 60 fps at 1440p |
 | M6 | World-space light cache on voxel faces (§4.2): hashed per-face irradiance, read at primary hits and to end bounce paths, per-frame refresh budget, change detection | Revisited areas show converged light immediately; cached image converges to the M4 reference; a moving occluder's shadow updates within a few frames; equal-time noise lower than plain 2-bounce |
 | M7 | View-dependent voxel LOD (§6.1): per-node collapsed masks (majority, half up), traversal stops at cells smaller than `bias` pixels, cells keyed in the visibility buffer and light cache | LOD off is bit-identical to M6; GPU matches the CPU LOD ray cast (`--verify`); fewer traversal steps and less far-field flicker than LOD off with a small tile difference (`--lod-check`); still-camera TAA flicker guard (`--stability-check`) |
-| M8 | Hardware RT backend: sector BLAS of L2 AABBs, TLAS, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
-| M9 | Sectors, streaming, edit pipeline | 1 B-voxel world streamed; 10 k-voxel edits visible next frame |
-| M10 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
-| M11 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
+| M8 | Dynamic world (§6, §6.2): chunked edits with partial uploads and incremental LOD, dynamic voxel objects (instances) in the traversal | 1 k-voxel edit visible next frame with only touched chunks rebuilt; GPU matches the CPU ray cast with edits and moving instances (`--verify`) |
+| M9 | Rigid bodies and destruction (§6.3) | Detached islands fall and come to rest; stacks of debris are stable; bodies at rest bake back into the world |
+| M10 | Water (§6.4) | Mass conserved by the simulation; a moving hull leaves a wake; floating bodies settle at their buoyant depth |
+| M11 | Hardware RT backend: chunk BLAS of L2 AABBs, TLAS with instances, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
+| M12 | Sectors and streaming | 1 B-voxel world streamed |
+| M13 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
+| M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 
 M0–M3 is the critical path that proves the 4 M-voxel target; everything after builds on
 the same structure.
@@ -271,7 +316,7 @@ the same structure.
 | Pixel-scale voxels alias and shimmer | Prefiltered coarse-level materials + TAA; LOD stop level chosen from ray cone footprint |
 | BLAS rebuild cost on heavy edits | Per-sector BLAS, per-frame rebuild budget, compute backend as fallback for not-yet-rebuilt sectors |
 | VRAM limits at high voxel counts | Surface-only storage, coarse-only distant sectors, streaming |
-| "From scratch" scope creep | Strict dependency list in §1; tooling (UI, importers) kept minimal until M9 |
+| "From scratch" scope creep | Strict dependency list in §1; tooling (UI, importers) kept minimal until M13 |
 
 ---
 
@@ -281,10 +326,11 @@ Decided:
 - **Target hardware: both.** The compute traversal is the required baseline and must meet
   every §1 target on its own; hardware RT is an optional, faster backend chosen at runtime
   when `VK_KHR_ray_tracing_pipeline`/`VK_KHR_ray_query` are present. Build order stays
-  compute first (M3–M7), hardware RT second (M8), and both must render identical images.
+  compute first (M3–M10), hardware RT after (M11), and both must render identical images.
+- **Dynamic content: yes, early.** Edits, moving voxel objects, rigid bodies and water come
+  before hardware RT (M8–M10). Chunks are L4 nodes (0.64 m) nested in L7 sectors (40.96 m).
 
 Still open (defaults above apply until confirmed):
 1. **Shader language**: GLSL (default) or Slang.
 2. **Content**: procedural worlds, imported volumes, or voxelized meshes first? (Default: procedural.)
-3. **Dynamic content**: are moving voxel objects (separate trees as TLAS instances) needed early?
-4. **Platforms**: Linux + Windows (default); macOS via MoltenVK is out of scope for ray tracing.
+3. **Platforms**: Linux + Windows (default); macOS via MoltenVK is out of scope for ray tracing.
