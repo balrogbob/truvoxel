@@ -179,6 +179,26 @@ struct AppOptions {
     // --lod-check are mutually exclusive.
     uint32_t ptReference = 0;
     uint32_t ptReferenceSpp = 0;
+    // M8 chunked editing (voxel/world.hpp). The scene is a voxel::World, uploaded once and then
+    // updated in place per commit. Interactive edit tools: while the mouse is captured (a click
+    // captures it, Esc releases), the left mouse button erases a sphere of --brush-radius N
+    // (1..256 voxels, default 8) at the voxel under the screen centre, the right button places a
+    // sphere of stone that touches the hit face. A held button repeats every 100 ms. --edit-budget N
+    // (1..65536, default 64) caps the dirty chunks rebuilt per commit; --edit-settle MS (0..1000,
+    // default 0) is the settle window of world.hpp.
+    uint32_t brushRadius = 8;
+    uint32_t editBudget = 64;
+    uint32_t editSettleMs = 0;
+    uint32_t editWorkers = 0;    // --edit-workers N (0..256): chunk rebuild threads; 0 = automatic
+    // --edit-check: 4 warm-up frames, then 8 scripted sphere edits (radii 6..40, some straddling a
+    // chunk plane). Each edit is applied in one frame and the following frames run non-blocking
+    // commits until the world is clean (at most 200 frames); the GPU copy follows in place.
+    // Then a drain commit (wait) and the --verify check on the world (GPU visibility vs the CPU
+    // ray cast on world.view(), LOD on) plus world.validate(). Logged per edit: frames until
+    // integrated, integrate time, chunks rebuilt, bytes uploaded. Exit code 1 on failure. The
+    // frame count is set by the script (--frames is not allowed). Mutually exclusive with the
+    // other checks; the view is Shaded and the unique count is on.
+    bool editCheck = false;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };

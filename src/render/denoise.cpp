@@ -32,7 +32,7 @@ bool TemporalCheckResult::passed() const {
     return retainedFraction() >= 0.97 && resetFraction() >= 0.95 && visibleBefore * 2 >= hitPixels;
 }
 
-TemporalCheckResult checkTemporalReuse(const voxel::VoxelTree& tree, const FrameUniforms& prev,
+TemporalCheckResult checkTemporalReuse(voxel::TreeView tree, const FrameUniforms& prev,
                                        const FrameUniforms& cur, const VisibilityTexel* curTexels,
                                        const float* historyN) {
     TemporalCheckResult r;

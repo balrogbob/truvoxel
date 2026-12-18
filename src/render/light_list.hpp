@@ -6,10 +6,7 @@
 #include <vector>
 
 #include "render/gpu_types.hpp"
-
-namespace tv::voxel {
-class VoxelTree;
-}
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -30,7 +27,7 @@ struct LightList {
 // large; leftovers get prob 1 and alias = their own index. totalPower is the float of the
 // double sum. A tree with no emissive voxels gives an empty list and totalPower 0.
 // Coordinates must be < 65536 (asserted; true for rootLevel <= 8).
-LightList buildLightList(const voxel::VoxelTree& tree,
+LightList buildLightList(voxel::TreeView tree,
                          std::span<const GpuMaterial, kMaxMaterials> materials);
 
 } // namespace tv

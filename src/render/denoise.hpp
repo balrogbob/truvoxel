@@ -75,10 +75,7 @@
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
 #include "render/path_reference.hpp"
-
-namespace tv::voxel {
-class VoxelTree;
-}
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -111,7 +108,7 @@ struct TemporalCheckResult {
     // retainedFraction >= 0.97, resetFraction >= 0.95, visibleBefore >= hitPixels / 2.
     bool passed() const;
 };
-TemporalCheckResult checkTemporalReuse(const voxel::VoxelTree& tree, const FrameUniforms& prev,
+TemporalCheckResult checkTemporalReuse(voxel::TreeView tree, const FrameUniforms& prev,
                                        const FrameUniforms& cur, const VisibilityTexel* curTexels,
                                        const float* historyN);
 

@@ -6,9 +6,11 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include "core/math.hpp"
@@ -16,6 +18,7 @@
 #include "voxel/format.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace {
 
@@ -33,12 +36,17 @@ using tv::voxel::LodData;
 using tv::voxel::LodMaterial;
 using tv::voxel::LodRecord;
 using tv::voxel::LodView;
+using tv::voxel::levelSize;
+using tv::voxel::LodBorder;
+using tv::voxel::LodBuilder;
+using tv::voxel::LodSums;
 using tv::voxel::lodGroupRecord;
 using tv::voxel::lodIsLeaf;
 using tv::voxel::lodQuery;
 using tv::voxel::lodRecordAttr;
 using tv::voxel::lodScale;
 using tv::voxel::Node;
+using tv::voxel::TreeView;
 using tv::voxel::NodeLod;
 using tv::voxel::packLodAlbedo;
 using tv::voxel::packRgb9e5;
@@ -885,4 +893,455 @@ TV_TEST(LodBlendMatchesBruteForceTerrain64) {
     const std::vector<LodMaterial> mats = terrainMaterials();
     const LodData data = buildLod(tree, mats);
     checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+namespace {
+
+bool sameRecord(const LodRecord& a, const LodRecord& b) {
+    return a.albedo == b.albedo && a.emission == b.emission &&
+           a.normalMaterial == b.normalMaterial && a.reserved == b.reserved;
+}
+
+bool same3(const double* a, const double* b) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+bool sameSums(const LodSums& a, const LodSums& b) {
+    return a.weight == b.weight && a.count == b.count && same3(a.albedoW, b.albedoW) &&
+           same3(a.emissionW, b.emissionW) && same3(a.normalW, b.normalW) &&
+           same3(a.albedo, b.albedo) && same3(a.emission, b.emission) &&
+           same3(a.normal, b.normal) && a.material == b.material;
+}
+
+// Checks the subtree at (node, level) of `tree`: the lod entries of `got` (a LodBuilder run
+// into its own records) against `ref` (buildLod). Records are compared by content, since the
+// builder's record indices start at 0. Adds the number of records the subtree owns to count.
+void checkSubtreeLod(const VoxelTree& tree, const LodData& ref, std::span<const NodeLod> got,
+                     std::span<const LodRecord> gotRecords, uint32_t node, uint32_t level,
+                     size_t& count) {
+    const NodeLod& a = ref.nodes[node];
+    const NodeLod& b = got[node];
+    TV_CHECK_EQ(a.collapsed(), b.collapsed());
+    TV_CHECK_EQ(a.exposed(), b.exposed());
+    TV_CHECK_EQ(a.groups, b.groups);
+    TV_REQUIRE(b.recordBase < gotRecords.size());
+    TV_CHECK(sameRecord(ref.records[a.recordBase], gotRecords[b.recordBase]));
+    count += 1 + static_cast<size_t>(std::popcount(b.groups));
+    for (uint32_t g = 0; g < 8; ++g) {
+        if (((a.groups >> g) & 1u) != 0)
+            TV_CHECK(sameRecord(ref.records[lodGroupRecord(a, g)],
+                                gotRecords[lodGroupRecord(b, g)]));
+    }
+    if (level <= 1)
+        return;
+    const uint64_t mask = tree.nodes()[node].mask();
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((mask >> i) & 1u) != 0)
+            checkSubtreeLod(tree, ref, got, gotRecords, childSlot(tree, node, i), level - 1,
+                            count);
+    }
+}
+
+// Builds the whole tree through the incremental API, children first: subtree() on level-1
+// nodes, node() above them. Returns the sums of the node.
+LodSums buildUp(const LodBuilder& builder, TreeView view, uint32_t node, uint32_t level,
+                ivec3 origin, std::span<NodeLod> lod, std::vector<LodRecord>& records) {
+    if (level == 1)
+        return builder.subtree(view, node, 1, origin, lod, records);
+    const Node& n = view.nodes[node];
+    const uint64_t mask = n.mask();
+    const int32_t sc = levelSize(level - 1);
+    std::vector<LodSums> kids;
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((mask >> i) & 1u) == 0)
+            continue;
+        const uint32_t slot = n.childBase + rankBelow(mask, i);
+        kids.push_back(buildUp(builder, view, slot, level - 1, origin + childCoord(i) * sc, lod,
+                               records));
+    }
+    return builder.node(view, node, level, kids, lod, records);
+}
+
+// subtree() on each level-2 subtree of `tree` (rootLevel 3) and on the whole tree.
+void checkSubtreesMatchFullBuild(const VoxelTree& tree, std::span<const LodMaterial> mats) {
+    const LodData ref = buildLod(tree, mats);
+    const TreeView view(tree);
+    const LodBuilder builder(mats);
+    {
+        std::vector<NodeLod> lod(tree.nodes().size());
+        std::vector<LodRecord> records;
+        builder.subtree(view, 0, tree.rootLevel(), ivec3{0, 0, 0}, lod, records);
+        size_t count = 0;
+        checkSubtreeLod(tree, ref, lod, records, 0, tree.rootLevel(), count);
+        TV_CHECK_EQ(records.size(), count);
+    }
+    const Node& root = tree.nodes()[0];
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((root.mask() >> i) & 1u) == 0)
+            continue;
+        const uint32_t slot = childSlot(tree, 0, i);
+        std::vector<NodeLod> lod(tree.nodes().size());
+        std::vector<LodRecord> records;
+        builder.subtree(view, slot, 2, childCoord(i) * levelSize(2), lod, records);
+        size_t count = 0;
+        checkSubtreeLod(tree, ref, lod, records, slot, 2, count);
+        TV_CHECK_EQ(records.size(), count);
+    }
+}
+
+// node() on every node at level >= 2, children first, from subtree() sums of level-1 nodes;
+// the whole build and each level-2 node's sums are compared with the full build and subtree().
+void checkNodeMatchesFullBuild(const VoxelTree& tree, std::span<const LodMaterial> mats) {
+    const LodData ref = buildLod(tree, mats);
+    const TreeView view(tree);
+    const LodBuilder builder(mats);
+    std::vector<NodeLod> lod(tree.nodes().size());
+    std::vector<LodRecord> records;
+    buildUp(builder, view, 0, tree.rootLevel(), ivec3{0, 0, 0}, lod, records);
+    size_t count = 0;
+    checkSubtreeLod(tree, ref, lod, records, 0, tree.rootLevel(), count);
+    TV_CHECK_EQ(records.size(), count);
+
+    const Node& root = tree.nodes()[0];
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((root.mask() >> i) & 1u) == 0)
+            continue;
+        const uint32_t slot = childSlot(tree, 0, i);
+        const ivec3 origin = childCoord(i) * levelSize(2);
+        std::vector<NodeLod> lod2(tree.nodes().size());
+        std::vector<LodRecord> records2;
+        const LodSums viaSubtree = builder.subtree(view, slot, 2, origin, lod2, records2);
+        std::vector<NodeLod> lod3(tree.nodes().size());
+        std::vector<LodRecord> records3;
+        const LodSums viaNode = buildUp(builder, view, slot, 2, origin, lod3, records3);
+        TV_CHECK(sameSums(viaSubtree, viaNode));
+    }
+}
+
+} // namespace
+
+TV_TEST(TreeViewMatchesTreeGet) {
+    VoxelTree tree(3); // 64^3
+    std::mt19937 gen(0x7E17);
+    fillRandomScene(tree, gen, 64, 3000);
+    const TreeView view(tree);
+    TV_CHECK_EQ(view.rootLevel, tree.rootLevel());
+    TV_CHECK_EQ(view.extent(), tree.extent());
+    std::uniform_int_distribution<int32_t> pos(-8, 71); // includes points outside the tree
+    int solid = 0;
+    for (int k = 0; k < 20000; ++k) {
+        const ivec3 p{pos(gen), pos(gen), pos(gen)};
+        const auto want = tree.get(p);
+        TV_CHECK(view.get(p) == want);
+        TV_CHECK(view.contains(p) == tree.contains(p));
+        TV_CHECK(view.isSolid(p) == tree.isSolid(p));
+        if (want)
+            ++solid;
+    }
+    TV_CHECK(solid > 100);
+
+    // nodeAt(p, level): present iff the level-`level` cell of p holds a solid voxel (checked by
+    // brute force for levels 1 and 2), and the node is then a live node of that cell.
+    for (int k = 0; k < 1500; ++k) {
+        const ivec3 p{pos(gen), pos(gen), pos(gen)};
+        for (uint32_t level = 1; level <= 2; ++level) {
+            const int32_t s = levelSize(level);
+            const ivec3 lo{p.x & ~(s - 1), p.y & ~(s - 1), p.z & ~(s - 1)};
+            bool any = false;
+            for (int32_t z = lo.z; z < lo.z + s && !any; ++z)
+                for (int32_t y = lo.y; y < lo.y + s && !any; ++y)
+                    for (int32_t x = lo.x; x < lo.x + s && !any; ++x)
+                        any = tree.isSolid(ivec3{x, y, z});
+            const auto idx = view.nodeAt(p, level);
+            TV_CHECK(idx.has_value() == any);
+            if (idx)
+                TV_CHECK(*idx < tree.nodes().size() && tree.nodes()[*idx].mask() != 0);
+        }
+        TV_CHECK(view.nodeAt(p, tree.rootLevel()).has_value() ==
+                (tree.contains(p) && tree.stats().voxelCount > 0));
+    }
+    TV_CHECK(!view.nodeAt(ivec3{-1, 0, 0}, 1).has_value());
+    TV_CHECK(!view.nodeAt(ivec3{0, 0, 0}, 0).has_value());
+
+    const VoxelTree empty(3);
+    const TreeView emptyView(empty);
+    TV_CHECK(!emptyView.get(ivec3{5, 5, 5}).has_value());
+    TV_CHECK(!emptyView.nodeAt(ivec3{5, 5, 5}, 3).has_value());
+}
+
+TV_TEST(LodBuilderSubtreesMatchFullBuild) {
+    VoxelTree random(3); // 64^3
+    std::mt19937 gen(0x5B7E);
+    fillRandomScene(random, gen, 64, 3000);
+    checkSubtreesMatchFullBuild(random, randomMaterials(gen, 7));
+
+    VoxelTree terrain(3);
+    fillTerrain(terrain, 64);
+    checkSubtreesMatchFullBuild(terrain, terrainMaterials());
+}
+
+TV_TEST(LodBuilderNodeMatchesFullBuild) {
+    VoxelTree random(3); // 64^3
+    std::mt19937 gen(0x40DE);
+    fillRandomScene(random, gen, 64, 3000);
+    checkNodeMatchesFullBuild(random, randomMaterials(gen, 7));
+
+    VoxelTree terrain(3);
+    fillTerrain(terrain, 64);
+    checkNodeMatchesFullBuild(terrain, terrainMaterials());
+}
+
+namespace {
+
+// A 1024^3 world (rootLevel 5): a terrain slab of x, z in [0, 512) and y < 64 whose surface
+// crosses the chunk borders at x = 256 and z = 256, a sphere across the corner at (512, 256,
+// 512), a box across x = 256, and sparse random voxels over the whole world.
+void fillWorldScene(VoxelTree& world, std::mt19937& gen) {
+    const uint16_t up = encodeNormal(vec3{0.0f, 1.0f, 0.0f});
+    const auto height = [](int32_t x, int32_t z) {
+        return 24 + static_cast<int32_t>((x / 7 + z / 5 + (x * z) / 97) % 17);
+    };
+    world.buildRegion(ivec3{0, 0, 0}, ivec3{512, 64, 512},
+                      [&](ivec3 origin, uint64_t& mask, VoxelAttr* attrs) {
+                          mask = 0;
+                          int k = 0;
+                          for (uint32_t i = 0; i < 64; ++i) {
+                              const ivec3 p = origin + childCoord(i);
+                              if (p.y >= height(p.x, p.z))
+                                  continue;
+                              mask |= uint64_t(1) << i;
+                              attrs[k++] = p.y == height(p.x, p.z) - 1 ? VoxelAttr{1, up}
+                                                                       : VoxelAttr{2, 0};
+                          }
+                      });
+    world.fillSphere(vec3{512.0f, 256.0f, 512.0f}, 40.0f,
+                     VoxelAttr{4, encodeNormal(vec3{1, 0, 0})});
+    world.fillBox(ivec3{200, 100, 200}, ivec3{330, 140, 300}, VoxelAttr{3, 0});
+    std::uniform_int_distribution<int32_t> pos(0, 1023);
+    std::uniform_int_distribution<int> mat(3, 6);
+    for (int i = 0; i < 1500; ++i)
+        world.set(ivec3{pos(gen), pos(gen), pos(gen)},
+                  VoxelAttr{static_cast<uint16_t>(mat(gen)), 0});
+}
+
+// Materials 1..6 for fillWorldScene: grass, dirt and four random ones.
+std::vector<LodMaterial> worldMaterials(std::mt19937& gen) {
+    std::vector<LodMaterial> mats = randomMaterials(gen, 7);
+    mats[1].albedo = vec3{0.2f, 0.6f, 0.1f};
+    mats[2].albedo = vec3{0.45f, 0.3f, 0.15f};
+    return mats;
+}
+
+// Copies the level-1 nodes below `node` (level `level`, cell min `origin`) of `world` into
+// `chunk` at origin - chunkMin, one brick per level-1 node (only existing bricks are visited).
+void copyBricks(const VoxelTree& world, uint32_t node, uint32_t level, ivec3 origin,
+                ivec3 chunkMin, VoxelTree& chunk) {
+    const Node& n = world.nodes()[node];
+    const uint64_t mask = n.mask();
+    if (level == 1) {
+        chunk.writeBrick(origin - chunkMin, mask, world.attrs().data() + n.childBase);
+        return;
+    }
+    const int32_t sc = levelSize(level - 1);
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((mask >> i) & 1u) != 0)
+            copyBricks(world, childSlot(world, node, i), level - 1, origin + childCoord(i) * sc,
+                       chunkMin, chunk);
+    }
+}
+
+// The 256^3 chunk at chunkMin (a multiple of 256) of `world` as a VoxelTree of its own.
+std::unique_ptr<VoxelTree> copyChunk(const VoxelTree& world, ivec3 chunkMin) {
+    auto chunk = std::make_unique<VoxelTree>(4);
+    const std::optional<uint32_t> node = TreeView(world).nodeAt(chunkMin, 4);
+    if (node)
+        copyBricks(world, *node, 4, chunkMin, chunkMin, *chunk);
+    return chunk;
+}
+
+// Border of the chunk at chunkMin: the level-1 masks of the world around it.
+LodBorder worldBorder(const VoxelTree& world, ivec3 chunkMin) {
+    return LodBorder{[&world, chunkMin](ivec3 cellMin) -> uint64_t {
+        const std::optional<uint32_t> idx = TreeView(world).nodeAt(chunkMin + cellMin, 1);
+        return idx ? world.nodes()[*idx].mask() : 0;
+    }};
+}
+
+// Compares the chunk's subtree at (cn, level) with the world's full build at wn. Records are
+// compared by content; count adds the records the chunk's subtree owns.
+void checkChunkNode(const VoxelTree& world, const LodData& ref, const VoxelTree& chunk,
+                    std::span<const NodeLod> got, std::span<const LodRecord> gotRecords,
+                    uint32_t wn, uint32_t cn, uint32_t level, size_t& count) {
+    const NodeLod& a = ref.nodes[wn];
+    const NodeLod& b = got[cn];
+    TV_CHECK_EQ(a.collapsed(), b.collapsed());
+    TV_CHECK_EQ(a.exposed(), b.exposed());
+    TV_CHECK_EQ(a.groups, b.groups);
+    TV_REQUIRE(b.recordBase < gotRecords.size());
+    TV_CHECK(sameRecord(ref.records[a.recordBase], gotRecords[b.recordBase]));
+    count += 1 + static_cast<size_t>(std::popcount(b.groups));
+    for (uint32_t g = 0; g < 8; ++g) {
+        if (((a.groups >> g) & 1u) != 0)
+            TV_CHECK(sameRecord(ref.records[lodGroupRecord(a, g)],
+                                gotRecords[lodGroupRecord(b, g)]));
+    }
+    if (level <= 1)
+        return;
+    const uint64_t mask = world.nodes()[wn].mask();
+    TV_CHECK(mask == chunk.nodes()[cn].mask());
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((mask >> i) & 1u) != 0)
+            checkChunkNode(world, ref, chunk, got, gotRecords, childSlot(world, wn, i),
+                           childSlot(chunk, cn, i), level - 1, count);
+    }
+}
+
+// The chunks (chunkMin multiples of 256 in the 1024^3 world) that hold any voxel.
+std::vector<ivec3> nonEmptyChunks(const VoxelTree& world) {
+    std::vector<ivec3> out;
+    for (int32_t z = 0; z < 1024; z += 256)
+        for (int32_t y = 0; y < 1024; y += 256)
+            for (int32_t x = 0; x < 1024; x += 256) {
+                if (TreeView(world).nodeAt(ivec3{x, y, z}, 4))
+                    out.push_back(ivec3{x, y, z});
+            }
+    return out;
+}
+
+// A chunk's own build: subtree() of the chunk's root with the world border.
+struct ChunkBuild {
+    std::vector<NodeLod> lod;
+    std::vector<LodRecord> records;
+    LodSums sums;
+};
+
+ChunkBuild buildChunk(const LodBuilder& builder, const VoxelTree& chunk, const LodBorder* border) {
+    ChunkBuild out;
+    out.lod.resize(chunk.nodes().size());
+    out.sums = builder.subtree(TreeView(chunk), 0, chunk.rootLevel(), ivec3{0, 0, 0}, out.lod,
+                               out.records, border);
+    return out;
+}
+
+bool sameChunkBuild(const ChunkBuild& a, const ChunkBuild& b) {
+    if (a.lod.size() != b.lod.size() || a.records.size() != b.records.size())
+        return false;
+    if (!sameSums(a.sums, b.sums))
+        return false;
+    for (size_t i = 0; i < a.lod.size(); ++i) {
+        const NodeLod& x = a.lod[i];
+        const NodeLod& y = b.lod[i];
+        if (x.collapsed() != y.collapsed() || x.exposed() != y.exposed() ||
+            x.groups != y.groups || x.recordBase != y.recordBase)
+            return false;
+    }
+    for (size_t i = 0; i < a.records.size(); ++i) {
+        if (!sameRecord(a.records[i], b.records[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TV_TEST(LodBorderChunksMatchFullBuild) {
+    std::mt19937 gen(0xB0D3);
+    VoxelTree world(5); // 1024^3
+    fillWorldScene(world, gen);
+    const std::vector<LodMaterial> mats = worldMaterials(gen);
+    const LodData ref = buildLod(world, mats);
+    const LodBuilder builder(mats);
+
+    const std::vector<ivec3> chunks = nonEmptyChunks(world);
+    TV_REQUIRE(chunks.size() >= 8);
+    int checkedChunks = 0;
+    int borderMatters = 0;
+    for (const ivec3 chunkMin : chunks) {
+        const std::unique_ptr<VoxelTree> chunk = copyChunk(world, chunkMin);
+        const LodBorder border = worldBorder(world, chunkMin);
+        const ChunkBuild got = buildChunk(builder, *chunk, &border);
+
+        const uint32_t wn = *TreeView(world).nodeAt(chunkMin, 4);
+        size_t count = 0;
+        checkChunkNode(world, ref, *chunk, got.lod, got.records, wn, 0, 4, count);
+        TV_CHECK_EQ(got.records.size(), count);
+        ++checkedChunks;
+
+        // Without the border the chunk's boundary exposure differs from the world's.
+        const ChunkBuild noBorder = buildChunk(builder, *chunk, nullptr);
+        if (!sameChunkBuild(got, noBorder))
+            ++borderMatters;
+    }
+    TV_CHECK_EQ(checkedChunks, static_cast<int>(chunks.size()));
+    TV_CHECK(borderMatters > 0);
+}
+
+TV_TEST(LodBorderNullIsEmptyAtWorldEdge) {
+    // A chunk that is a whole world (its neighbours all outside): nullptr is the same as a
+    // border that returns 0, and both equal the plain full build.
+    std::mt19937 gen(0xED6E);
+    VoxelTree tree(4);
+    fillRandomScene(tree, gen, 256, 4000);
+    const std::vector<LodMaterial> mats = randomMaterials(gen, 7);
+    const LodBuilder builder(mats);
+    const LodBorder zero{[](ivec3) -> uint64_t { return 0; }};
+    const ChunkBuild none = buildChunk(builder, tree, nullptr);
+    const ChunkBuild zeroed = buildChunk(builder, tree, &zero);
+    TV_CHECK(sameChunkBuild(none, zeroed));
+    const LodData full = buildLod(tree, mats);
+    TV_CHECK_EQ(full.nodes.size(), none.lod.size());
+    size_t count = 0;
+    checkChunkNode(tree, full, tree, none.lod, none.records, 0, 0, 4, count);
+    TV_CHECK_EQ(none.records.size(), count);
+
+    // Edge chunks of a 1024^3 world: with nullptr they equal a border returning 0.
+    VoxelTree world(5);
+    fillWorldScene(world, gen);
+    const LodBuilder worldBuilder(mats);
+    for (const ivec3 chunkMin : nonEmptyChunks(world)) {
+        const bool onEdge = chunkMin.x == 0 || chunkMin.x == 768 || chunkMin.y == 0 ||
+                            chunkMin.y == 768 || chunkMin.z == 0 || chunkMin.z == 768;
+        if (!onEdge)
+            continue;
+        const std::unique_ptr<VoxelTree> chunk = copyChunk(world, chunkMin);
+        const LodBorder zeroWorld{[](ivec3) -> uint64_t { return 0; }};
+        TV_CHECK(sameChunkBuild(buildChunk(worldBuilder, *chunk, nullptr),
+                                buildChunk(worldBuilder, *chunk, &zeroWorld)));
+    }
+}
+
+TV_TEST(LodBuilderConcurrentChunks) {
+    std::mt19937 gen(0xC0C0);
+    VoxelTree world(5);
+    fillWorldScene(world, gen);
+    const std::vector<LodMaterial> mats = worldMaterials(gen);
+    const LodBuilder builder(mats);
+
+    // Eight chunks (the first eight non-empty ones), built serially and on four threads.
+    std::vector<ivec3> chunks = nonEmptyChunks(world);
+    TV_REQUIRE(chunks.size() >= 8);
+    chunks.resize(8);
+    std::vector<std::unique_ptr<VoxelTree>> copies;
+    std::vector<LodBorder> borders;
+    for (const ivec3 c : chunks) {
+        copies.push_back(copyChunk(world, c));
+        borders.push_back(worldBorder(world, c));
+    }
+    std::vector<ChunkBuild> serial;
+    for (size_t k = 0; k < chunks.size(); ++k)
+        serial.push_back(buildChunk(builder, *copies[k], &borders[k]));
+
+    std::vector<ChunkBuild> parallel(chunks.size());
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            for (size_t k = t; k < chunks.size(); k += 4)
+                parallel[k] = buildChunk(builder, *copies[k], &borders[k]);
+        });
+    }
+    for (std::thread& th : threads)
+        th.join();
+
+    for (size_t k = 0; k < chunks.size(); ++k)
+        TV_CHECK(sameChunkBuild(serial[k], parallel[k]));
 }

@@ -7,12 +7,9 @@
 
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv {
-
-namespace voxel {
-class VoxelTree;
-}
 
 struct TraversalCheckResult {
     uint64_t checked = 0;        // pixels compared
@@ -67,7 +64,7 @@ struct TraversalCheckResult {
 // beyond tol and is reported as a mismatch (tests use 5e-4). Near a tangent corner the later
 // hit's t can move further than (b) allows and is also reported; it needs direction error
 // near 1e-5, far above what bit-identical rays produce.
-TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUniforms& frame,
+TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
                                     const voxel::LodData* lod = nullptr);
 

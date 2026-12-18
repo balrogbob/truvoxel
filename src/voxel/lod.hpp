@@ -92,15 +92,15 @@
 // operations, never one tree query per voxel (a solid 2048^2 terrain must not take seconds).
 // Uploads rebuild it whole (M7). Records: about 4.5 per node on terrain (2048: 2.4 M, 38 MB).
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
 #include "core/math.hpp"
 #include "voxel/format.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
-
-class VoxelTree;
 
 // 32 bytes, scalar compatible: uvec4(collapsedLo, collapsedHi, exposedLo, exposedHi),
 // uvec4(groups, recordBase, 0, 0).
@@ -184,7 +184,58 @@ struct LodData {
 // Builds the LOD data of `tree` with the given material colours.
 // With no materials (tests of shape only) every albedo and emission is 0; normals and
 // dominant materials are still blended.
-LodData buildLod(const VoxelTree& tree, std::span<const LodMaterial> materials = {});
+LodData buildLod(TreeView tree, std::span<const LodMaterial> materials = {});
+
+// Incremental build (M8, voxel/world.hpp rebuilds one chunk's subtree after an edit and then
+// the nodes above it). buildLod is LodBuilder(materials).subtree over the root.
+// LodSums: what a parent needs of a child cell without revisiting its voxels: the blend sums
+// of "Appearance" (accumulated in double) and the cell's dominant material.
+struct LodSums {
+    double weight = 0.0;          // W: sum of face weights w_v
+    double count = 0.0;           // solid voxels
+    double albedoW[3] = {};       // sum w_v * albedo
+    double emissionW[3] = {};     // sum w_v * emission
+    double normalW[3] = {};       // sum w_v * decodeNormal(n_v) over n_v != 0
+    double albedo[3] = {};        // unweighted sums (fallback when weight == 0)
+    double emission[3] = {};
+    double normal[3] = {};
+    uint16_t material = 0;        // the cell's dominant material (its record's)
+};
+// Level-1 occupancy outside the view, for building a chunk on a worker thread from a copy of
+// the chunk alone (voxel/world.hpp): mask(cellMin) returns the 64-bit mask of the level-1
+// cell at cellMin (a multiple of 4, in the view's coordinates, outside [0, view extent)^3 on
+// at least one axis), 0 if it is empty or outside the world. Only cells sharing a face with
+// the view's cube are asked. Without a border (nullptr) outside the view counts as empty.
+struct LodBorder {
+    std::function<uint64_t(ivec3 cellMin)> mask;
+};
+class LodBuilder {
+public:
+    explicit LodBuilder(std::span<const LodMaterial> materials);
+    // Writes lod[i] for every node i of the subtree rooted at node `root` (at `level` >= 1,
+    // cell min corner `rootMin`) of `view`, appends the subtree's records to `records`
+    // (recordBase values index `records`; order within the subtree is deterministic but
+    // unspecified) and returns the root cell's sums. lod.size() == view.nodes.size().
+    // Exposure of voxels on the subtree's border reads the neighbouring cells from `view`,
+    // so the result equals the full build's for these nodes (records compared by content).
+    // `border` (optional) supplies the level-1 masks outside the view (see LodBorder); with
+    // it, building a chunk's own tree (rootLevel kChunkLevel, root 0, rootMin 0) gives the
+    // same entries and records as building that chunk's subtree inside the whole world.
+    // Thread-safe: concurrent calls on distinct outputs are fine.
+    LodSums subtree(TreeView view, uint32_t root, uint32_t level, ivec3 rootMin,
+                    std::span<NodeLod> lod, std::vector<LodRecord>& records,
+                    const LodBorder* border = nullptr) const;
+    // Rebuilds lod[node] alone for a node at `level` >= 2 whose children's lod entries are
+    // current, given the children's sums in rank (bit) order (childSums.size() ==
+    // popcount(mask)); appends its records (its own cell, then its set groups) and returns
+    // its sums. Equal to what subtree() would produce for this node.
+    LodSums node(TreeView view, uint32_t node, uint32_t level,
+                 std::span<const LodSums> childSums, std::span<NodeLod> lod,
+                 std::vector<LodRecord>& records) const;
+
+private:
+    std::span<const LodMaterial> m_materials;
+};
 
 // The camera-dependent part. Disabled (plain traversal) when nodes is empty or scale <= 0.
 // When enabled, nodes.size() must equal tree.nodes().size() of the tree it is used with
@@ -223,6 +274,6 @@ struct LodCell {
 };
 // The cell of the descent above that contains voxel v (0 <= v < extent). With view disabled
 // (or nullptr) it is the plain tree's answer.
-LodCell lodQuery(const VoxelTree& tree, const LodView* view, ivec3 v);
+LodCell lodQuery(TreeView tree, const LodView* view, ivec3 v);
 
 } // namespace tv::voxel

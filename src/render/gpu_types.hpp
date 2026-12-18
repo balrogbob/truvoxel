@@ -202,6 +202,10 @@ inline constexpr uint32_t kPtJitter = 32u;      // TAA sub-pixel jitter is on th
                                                 // whenever TAA is on, even on a frame whose
                                                 // jitter happens to be (0, 0)): shown cache
                                                 // pixels accumulate (light_cache.hpp)
+// M8: the scene was edited in place since the previous frame: cap every pixel's gathered
+// history n to kEditHistoryCap before adding this frame's sample.
+inline constexpr uint32_t kPtEdited = 64u;
+inline constexpr float kEditHistoryCap = 16.0f;
 
 // Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
 // remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.

@@ -11,7 +11,7 @@
 #include "core/log.hpp"
 #include "core/math.hpp"
 #include "voxel/format.hpp"
-#include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
 namespace {
@@ -66,7 +66,7 @@ int32_t voxelCoord(float p, int32_t hi) {
 
 // Clips the ray against the half-open box [0, extent)^3. A point with a coordinate exactly at
 // `extent` is outside; one at exactly 0 is inside.
-Entry enterTree(const VoxelTree& tree, const Setup& s, float tMax) {
+Entry enterTree(TreeView tree, const Setup& s, float tMax) {
     Entry e;
     if (!s.ok)
         return e;
@@ -121,7 +121,7 @@ Entry enterTree(const VoxelTree& tree, const Setup& s, float tMax) {
 // Maximum iterations either traversal can take before it stops with a miss. A correct
 // traversal needs at most 3 * extent (every step moves some axis forward and no axis ever
 // moves back), so this cap is only a guard.
-uint32_t iterationCap(const VoxelTree& tree) {
+uint32_t iterationCap(TreeView tree) {
     return 3u * static_cast<uint32_t>(tree.extent()) + 8u;
 }
 
@@ -134,10 +134,10 @@ bool sameCell(ivec3 a, ivec3 b, uint32_t level) {
 
 // A LodView that is in use must have been built from this tree (lod.hpp): a stale array would
 // read out of bounds. Checked once per call.
-void checkView(const VoxelTree& tree, const LodView& view) {
-    TV_ASSERT(view.nodes.size() == tree.nodes().size(),
+void checkView(TreeView tree, const LodView& view) {
+    TV_ASSERT(view.nodes.size() == tree.nodes.size(),
               "stale LodView: %zu entries for a tree of %zu nodes", view.nodes.size(),
-              tree.nodes().size());
+              tree.nodes.size());
 }
 
 // The attribute of a LOD hit on `record` (lodRecordAttr; {} when the view has no records).
@@ -151,7 +151,7 @@ VoxelAttr lodAttr(const LodView& view, uint32_t record) {
 
 } // namespace
 
-RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
+RayHit raycastReference(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
     RayHit r;
     const Setup s = setup(ray);
     const Entry e = enterTree(tree, s, tMax);
@@ -225,15 +225,15 @@ RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax, const
     return r; // cap reached: miss
 }
 
-RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
+RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
     RayHit r;
     const Setup s = setup(ray);
     const Entry e = enterTree(tree, s, tMax);
     if (!e.valid)
         return r;
-    const std::vector<Node>& nodes = tree.nodes();
-    const std::vector<VoxelAttr>& attrs = tree.attrs();
-    const uint32_t root = tree.rootLevel();
+    const std::span<const Node> nodes = tree.nodes;
+    const std::span<const VoxelAttr> attrs = tree.attrs;
+    const uint32_t root = tree.rootLevel;
     const int32_t extent = tree.extent();
     const uint32_t cap = iterationCap(tree);
     const bool useLod = lod != nullptr && lod->enabled();
@@ -386,7 +386,7 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView*
     return r; // cap reached: miss
 }
 
-bool occluded(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
+bool occluded(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
     return raycast(tree, ray, tMax, lod).hit;
 }
 

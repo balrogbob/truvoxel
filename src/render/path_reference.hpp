@@ -9,10 +9,7 @@
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
-
-namespace tv::voxel {
-class VoxelTree;
-}
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -32,7 +29,7 @@ struct PtImage {
 // Every trace uses the LodView {lod->nodes, frame.cameraPosition, frame.lodScale,
 // lod->records} (M7; disabled when lod is null or empty or frame.lodScale is 0, which is
 // bit-identical to M4). Hit surfaces come from pt::surfaceOf(materials, lod records, ...).
-vec3 tracePathSample(const voxel::VoxelTree& tree,
+vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
                      uint32_t py, uint32_t sampleIndex,
@@ -43,7 +40,7 @@ vec3 tracePathSample(const voxel::VoxelTree& tree,
 // independent estimate). Rows are split over `threads` std::threads (0 =
 // std::thread::hardware_concurrency(), at least 1); the result does not depend on the thread
 // count. Sums are accumulated in double per pixel.
-PtImage renderReference(const voxel::VoxelTree& tree,
+PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
                         uint32_t threads = 0, const voxel::LodData* lod = nullptr);

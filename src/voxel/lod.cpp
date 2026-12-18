@@ -9,19 +9,19 @@
 #include <vector>
 
 #include "core/log.hpp"
-#include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
 namespace {
 
 // Mask of the level-1 node whose cell starts at `origin` (a multiple of 4 on each axis), or 0
 // when there is no such node: outside the tree, or on a path through an empty child.
-uint64_t level1Mask(const VoxelTree& tree, ivec3 origin) {
-    if (!tree.contains(origin))
+uint64_t level1Mask(TreeView tree, ivec3 origin) {
+    if (!tree.contains(origin) || tree.nodes.empty())
         return 0;
-    const std::vector<Node>& nodes = tree.nodes();
+    const std::span<const Node> nodes = tree.nodes;
     uint32_t node = 0;
-    for (uint32_t level = tree.rootLevel(); level > 1; --level) {
+    for (uint32_t level = tree.rootLevel; level > 1; --level) {
         const Node& n = nodes[node];
         const uint64_t mask = n.mask();
         const int shift = 2 * (static_cast<int>(level) - 1);
@@ -35,13 +35,23 @@ uint64_t level1Mask(const VoxelTree& tree, ivec3 origin) {
     return nodes[node].mask();
 }
 
+// Mask of the level-1 node at `origin` for the exposure tests: the view's node when the cell
+// lies inside the view's extent, else the border's (LodBorder, lod.hpp) when one is given,
+// else 0 (outside the tree counts as empty).
+uint64_t neighbourMask(TreeView tree, const LodBorder* border, ivec3 origin) {
+    if (tree.contains(origin))
+        return level1Mask(tree, origin);
+    return border != nullptr ? border->mask(origin) : 0;
+}
+
 // Empty-neighbour masks of the solid voxels of the level-1 node at `origin` with solid voxel
 // mask m (lod.hpp, "exposed" and "Appearance"): faces[d] for d = +x, -x, +y, -y, +z, -z has bit
 // j iff voxel j is solid and its neighbour in direction d is empty (outside the tree counts as
 // empty). Neighbours inside the node are bit shifts of m. A face voxel's neighbour lies in the
 // adjacent level-1 node: that node's mask is fetched once per face and shifted so that its
 // facing layer lines up with this node's boundary layer.
-void emptyFaces(const VoxelTree& tree, ivec3 origin, uint64_t m, std::array<uint64_t, 6>& faces) {
+void emptyFaces(TreeView tree, const LodBorder* border, ivec3 origin, uint64_t m,
+                std::array<uint64_t, 6>& faces) {
     constexpr uint64_t kXHi = 0x8888888888888888ull; // x == 3
     constexpr uint64_t kXLo = 0x1111111111111111ull; // x == 0
     constexpr uint64_t kYHi = 0xF000F000F000F000ull; // y == 3
@@ -64,27 +74,27 @@ void emptyFaces(const VoxelTree& tree, ivec3 origin, uint64_t m, std::array<uint
     // (same y and z). For +x, voxel j (x == 3) faces neighbour voxel j - 3 (x == 0), so the
     // neighbour mask is shifted left by 3; -x shifts right by 3, and y and z use 12 and 48.
     if ((m & kXHi) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{4, 0, 0});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{4, 0, 0});
         faces[0] |= m & kXHi & ~(nb << 3);
     }
     if ((m & kXLo) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{-4, 0, 0});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{-4, 0, 0});
         faces[1] |= m & kXLo & ~(nb >> 3);
     }
     if ((m & kYHi) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{0, 4, 0});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{0, 4, 0});
         faces[2] |= m & kYHi & ~(nb << 12);
     }
     if ((m & kYLo) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{0, -4, 0});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{0, -4, 0});
         faces[3] |= m & kYLo & ~(nb >> 12);
     }
     if ((m & kZHi) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{0, 0, 4});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{0, 0, 4});
         faces[4] |= m & kZHi & ~(nb << 48);
     }
     if ((m & kZLo) != 0) {
-        const uint64_t nb = level1Mask(tree, origin + ivec3{0, 0, -4});
+        const uint64_t nb = neighbourMask(tree, border, origin + ivec3{0, 0, -4});
         faces[5] |= m & kZLo & ~(nb >> 48);
     }
 }
@@ -191,25 +201,96 @@ LodRecord recordOf(const Blend& b) {
     return r;
 }
 
-// What the bottom-up build keeps of a child node for its parent's dominance choice.
+// The sums of a child, as the parent's dominance choice needs them.
 struct ChildSum {
     double w = 0.0;
     double n = 0.0;
     uint32_t material = 0;
 };
 
-// The LOD build of one tree (lod.hpp). Nodes are built in post-order: a node's children first,
-// then its own groups, cell and records. Each call returns the node cell's blend.
+void store(const Sum3& v, double (&a)[3]) {
+    a[0] = v.x;
+    a[1] = v.y;
+    a[2] = v.z;
+}
+Sum3 load(const double (&a)[3]) {
+    return Sum3{a[0], a[1], a[2]};
+}
+
+LodSums toSums(const Blend& b) {
+    LodSums s;
+    s.weight = b.w;
+    s.count = b.n;
+    store(b.wAlbedo, s.albedoW);
+    store(b.wEmission, s.emissionW);
+    store(b.wNormal, s.normalW);
+    store(b.uAlbedo, s.albedo);
+    store(b.uEmission, s.emission);
+    store(b.uNormal, s.normal);
+    s.material = static_cast<uint16_t>(b.material);
+    return s;
+}
+
+Blend fromSums(const LodSums& s) {
+    Blend b;
+    b.w = s.weight;
+    b.n = s.count;
+    b.wAlbedo = load(s.albedoW);
+    b.wEmission = load(s.emissionW);
+    b.wNormal = load(s.normalW);
+    b.uAlbedo = load(s.albedo);
+    b.uEmission = load(s.emission);
+    b.uNormal = load(s.normal);
+    b.material = s.material;
+    return b;
+}
+
+// Bit i of collapsed / exposed for child i of a level >= 2 node, from the child's lod entry.
+void addChildBits(const NodeLod& child, uint32_t i, uint64_t& collapsed, uint64_t& exposed) {
+    if (std::popcount(child.groups) >= 4)
+        collapsed |= uint64_t(1) << i;
+    if (child.exposed() != 0)
+        exposed |= uint64_t(1) << i;
+}
+
+// Dominant child of each group of a level >= 2 node: the largest U (U = W when the group's
+// W > 0), ties to the lowest index. kid[i] is set for every set bit i of mask.
+void chooseDominantChildren(uint64_t mask, const std::array<ChildSum, 64>& kid,
+                            std::array<Blend, 8>& groupBlend) {
+    for (uint32_t g = 0; g < 8; ++g) {
+        Blend& gb = groupBlend[g];
+        if (gb.n == 0.0)
+            continue;
+        const bool weighted = gb.w > 0.0;
+        Dominant dom;
+        for (uint32_t i = 0; i < 64; ++i) {
+            if (((mask >> i) & 1u) == 0 || childGroup(i) != g)
+                continue;
+            dom.offer(weighted ? kid[i].w : kid[i].n, kid[i].material);
+        }
+        gb.material = dom.material;
+    }
+}
+
+// The bottom-up LOD build over one view (lod.hpp). Nodes are built in post-order: a node's
+// children first, then its own groups, cell and records. Each call returns the node cell's
+// blend.
 struct Builder {
-    const VoxelTree& tree;
+    TreeView tree;
     std::span<const LodMaterial> materials;
-    LodData& out;
+    std::span<NodeLod> lod;
+    std::vector<LodRecord>& records;
+    const LodBorder* border = nullptr;
 
     Blend build(uint32_t node, uint32_t level, ivec3 origin);
+    // Sets lod[node] from its collapsed and exposed bits and its group blends (whose materials
+    // are already chosen), appends its records and returns its cell blend.
+    Blend finish(uint32_t node, uint64_t collapsed, uint64_t exposed,
+                 const std::array<Blend, 8>& groupBlend);
 };
 
 Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
-    const Node& n = tree.nodes()[node];
+    const Node& n = tree.nodes[node];
     const uint64_t mask = n.mask();
     uint64_t collapsed = 0;
     uint64_t exposed = 0;
@@ -217,7 +298,7 @@ Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
 
     if (level == 1) {
         std::array<uint64_t, 6> faces{};
-        emptyFaces(tree, origin, mask, faces);
+        emptyFaces(tree, border, origin, mask, faces);
         collapsed = mask; // a voxel is solid as itself
         uint8_t w[64] = {};
         for (const uint64_t f : faces) {
@@ -228,7 +309,7 @@ Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
         for (uint32_t i = 0; i < 64; ++i) {
             if (((mask >> i) & 1u) == 0)
                 continue;
-            const VoxelAttr a = tree.attrs()[n.childBase + rankBelow(mask, i)];
+            const VoxelAttr a = tree.attrs[n.childBase + rankBelow(mask, i)];
             groupBlend[childGroup(i)] += voxelBlend(materials, a, w[i]);
         }
         // Dominant voxel of each group: the largest u_v (u_v = w_v when the group's W > 0).
@@ -241,7 +322,7 @@ Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
             for (uint32_t i = 0; i < 64; ++i) {
                 if (((mask >> i) & 1u) == 0 || childGroup(i) != g)
                     continue;
-                const VoxelAttr a = tree.attrs()[n.childBase + rankBelow(mask, i)];
+                const VoxelAttr a = tree.attrs[n.childBase + rankBelow(mask, i)];
                 dom.offer(weighted ? w[i] : 1.0, a.material);
             }
             gb.material = dom.material;
@@ -255,29 +336,16 @@ Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
             const uint32_t slot = n.childBase + rankBelow(mask, i);
             const Blend c = build(slot, level - 1, origin + childCoord(i) * sc);
             kid[i] = ChildSum{c.w, c.n, c.material};
-            const NodeLod& child = out.nodes[slot];
-            if (std::popcount(child.groups) >= 4)
-                collapsed |= uint64_t(1) << i;
-            if (child.exposed() != 0)
-                exposed |= uint64_t(1) << i;
+            addChildBits(lod[slot], i, collapsed, exposed);
             groupBlend[childGroup(i)] += c;
         }
-        // Dominant child of each group: the largest U (U = W when the group's W > 0).
-        for (uint32_t g = 0; g < 8; ++g) {
-            Blend& gb = groupBlend[g];
-            if (gb.n == 0.0)
-                continue;
-            const bool weighted = gb.w > 0.0;
-            Dominant dom;
-            for (uint32_t i = 0; i < 64; ++i) {
-                if (((mask >> i) & 1u) == 0 || childGroup(i) != g)
-                    continue;
-                dom.offer(weighted ? kid[i].w : kid[i].n, kid[i].material);
-            }
-            gb.material = dom.material;
-        }
+        chooseDominantChildren(mask, kid, groupBlend);
     }
+    return finish(node, collapsed, exposed, groupBlend);
+}
 
+Blend Builder::finish(uint32_t node, uint64_t collapsed, uint64_t exposed,
+                      const std::array<Blend, 8>& groupBlend) {
     uint32_t groups = 0;
     for (uint32_t g = 0; g < 8; ++g) {
         if (std::popcount(collapsed & groupChildMask(g)) >= 4)
@@ -298,15 +366,15 @@ Blend Builder::build(uint32_t node, uint32_t level, ivec3 origin) {
     }
 
     // Records (lod.hpp, "Records"): this node's cell, then one per set group bit, in order.
-    NodeLod& ln = out.nodes[node];
+    NodeLod& ln = lod[node];
     ln.setCollapsed(collapsed);
     ln.setExposed(exposed);
     ln.groups = groups;
-    ln.recordBase = static_cast<uint32_t>(out.records.size());
-    out.records.push_back(recordOf(cell));
+    ln.recordBase = static_cast<uint32_t>(records.size());
+    records.push_back(recordOf(cell));
     for (uint32_t g = 0; g < 8; ++g) {
         if (((groups >> g) & 1u) != 0)
-            out.records.push_back(recordOf(groupBlend[g]));
+            records.push_back(recordOf(groupBlend[g]));
     }
     return cell;
 }
@@ -358,13 +426,57 @@ vec3 unpackRgb9e5(uint32_t p) {
                 static_cast<float>((p >> 18) & 511u) * s};
 }
 
-LodData buildLod(const VoxelTree& tree, std::span<const LodMaterial> materials) {
-    LodData data;
-    data.nodes.resize(tree.nodes().size());
-    if (!data.nodes.empty()) {
-        Builder builder{tree, materials, data};
-        builder.build(0, tree.rootLevel(), ivec3{0, 0, 0});
+LodBuilder::LodBuilder(std::span<const LodMaterial> materials) : m_materials(materials) {}
+
+LodSums LodBuilder::subtree(TreeView view, uint32_t root, uint32_t level, ivec3 rootMin,
+                            std::span<NodeLod> lod, std::vector<LodRecord>& records,
+                            const LodBorder* border) const {
+    TV_ASSERT(root < view.nodes.size(), "subtree root %u of %zu nodes", root,
+              view.nodes.size());
+    TV_ASSERT(lod.size() == view.nodes.size(), "lod has %zu entries for %zu nodes", lod.size(),
+              view.nodes.size());
+    TV_ASSERT(level >= 1, "subtree level 0");
+    Builder builder{view, m_materials, lod, records, border};
+    return toSums(builder.build(root, level, rootMin));
+}
+
+LodSums LodBuilder::node(TreeView view, uint32_t nodeIndex, uint32_t level,
+                         std::span<const LodSums> childSums, std::span<NodeLod> lod,
+                         std::vector<LodRecord>& records) const {
+    TV_ASSERT(level >= 2, "LodBuilder::node at level %u (leaves: use subtree)", level);
+    TV_ASSERT(nodeIndex < view.nodes.size(), "node %u of %zu nodes", nodeIndex,
+              view.nodes.size());
+    TV_ASSERT(lod.size() == view.nodes.size(), "lod has %zu entries for %zu nodes", lod.size(),
+              view.nodes.size());
+    const Node& n = view.nodes[nodeIndex];
+    const uint64_t mask = n.mask();
+    TV_ASSERT(childSums.size() == static_cast<size_t>(std::popcount(mask)),
+              "%zu child sums for %d children", childSums.size(), std::popcount(mask));
+    std::array<ChildSum, 64> kid{};
+    std::array<Blend, 8> groupBlend{};
+    uint64_t collapsed = 0;
+    uint64_t exposed = 0;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((mask >> i) & 1u) == 0)
+            continue;
+        const uint32_t slot = n.childBase + rankBelow(mask, i);
+        const Blend c = fromSums(childSums[k++]);
+        kid[i] = ChildSum{c.w, c.n, c.material};
+        addChildBits(lod[slot], i, collapsed, exposed);
+        groupBlend[childGroup(i)] += c;
     }
+    chooseDominantChildren(mask, kid, groupBlend);
+    Builder builder{view, m_materials, lod, records};
+    return toSums(builder.finish(nodeIndex, collapsed, exposed, groupBlend));
+}
+
+LodData buildLod(TreeView tree, std::span<const LodMaterial> materials) {
+    LodData data;
+    data.nodes.resize(tree.nodes.size());
+    if (!data.nodes.empty())
+        LodBuilder(materials).subtree(tree, 0, tree.rootLevel, ivec3{0, 0, 0}, data.nodes,
+                                      data.records);
     if (data.records.empty())
         data.records.push_back(LodRecord{});
     return data;
@@ -399,14 +511,14 @@ bool lodIsLeaf(const LodView& view, ivec3 cellMin, int32_t size) {
     return dist2 * (view.scale * view.scale) >= s * s;
 }
 
-LodCell lodQuery(const VoxelTree& tree, const LodView* view, ivec3 v) {
+LodCell lodQuery(TreeView tree, const LodView* view, ivec3 v) {
     const bool on = view != nullptr && view->enabled();
     if (on)
-        TV_ASSERT(view->nodes.size() == tree.nodes().size(),
+        TV_ASSERT(view->nodes.size() == tree.nodes.size(),
                   "stale LodView: %zu entries for a tree of %zu nodes", view->nodes.size(),
-                  tree.nodes().size());
-    const std::vector<Node>& nodes = tree.nodes();
-    const std::vector<VoxelAttr>& attrs = tree.attrs();
+                  tree.nodes.size());
+    const std::span<const Node> nodes = tree.nodes;
+    const std::span<const VoxelAttr> attrs = tree.attrs;
 
     // The attribute of a LOD cell on `record` (lodRecordAttr; {} without records).
     auto recordAttr = [view](uint32_t record) {
@@ -419,7 +531,7 @@ LodCell lodQuery(const VoxelTree& tree, const LodView* view, ivec3 v) {
 
     LodCell out;
     uint32_t node = 0;
-    uint32_t level = tree.rootLevel();
+    uint32_t level = tree.rootLevel;
     for (;;) {
         const Node& n = nodes[node];
         const uint64_t mask = n.mask();

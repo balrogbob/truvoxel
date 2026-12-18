@@ -54,6 +54,12 @@
 //   kPtSameCamera: cameraPosition/Right/Up/Forward, tanHalfFovY, aspect, width, height equal
 //     the previous frame's (jitter may differ).
 //   A camera change alone is never a reset: history follows the surfaces (reprojection.hpp).
+//   kPtEdited (M8): set on the first path-traced frame after sceneEdited() (an incremental
+//     world update, not a reset): every pixel's gathered history n is capped to
+//     kEditHistoryCap before this frame's sample is added, so light that an edit changed
+//     away from the edit (a new shadow, a hole letting light in) shows within a few frames
+//     while surfaces keep their accumulated image. The light cache is not reset (its
+//     refresh drops entries whose cell is gone, and change detection cuts the rest).
 //   kPtTraceSample: unless maxSamples > 0 and the camera has been still (kPtSameCamera) for
 //     maxSamples traced frames since the last reset or camera change.
 //   sampleIndex = frames traced since the last reset. frameUniforms().seed is
@@ -202,6 +208,9 @@ public:
     // previous frame copied back into lastStats() if it counted; otherwise marks lastStats()
     // invalid (so toggling counting never shows stale numbers).
     void beginFrame(uint32_t slot, uint64_t frameNumber);
+    // The scene buffers were updated in place (GpuVoxelScene::recordUpdate) since the last
+    // addPasses: the next path-traced frame sets kPtEdited (see top of file).
+    void sceneEdited();
 
     // Declares this frame's passes (see top of file) into `graph`, writing the shaded image
     // into `hdr` (which must be renderExtent-sized, R16G16B16A16_SFLOAT). `scene` must be
@@ -275,6 +284,7 @@ private:
     uint32_t m_accumWidth = 0, m_accumHeight = 0;
     uint32_t m_accumSamples = 0;   // frames traced since the last history reset
     uint32_t m_stillSamples = 0;   // frames traced since the last reset or camera change
+    bool m_sceneEdited = false;    // sceneEdited() since the last path-traced frame (kPtEdited)
     bool m_lastPathTraced = false;
     bool m_taaValid = false;
     FrameUniforms m_accumKey{};    // uniforms of the last path traced frame (reset detection)

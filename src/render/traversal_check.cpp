@@ -17,7 +17,7 @@
 #include "render/camera.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
-#include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -136,7 +136,7 @@ uint32_t cpuSurface(const voxel::RayHit& cpu) {
 // The tree's solid cell at p (lodQuery: the plain voxel when the view is disabled) has min
 // corner p, exponent `level` and surface id `surface` (the record index at level > 0, the
 // packed attribute at level 0).
-bool cellMatches(const voxel::VoxelTree& tree, const voxel::LodView* view, ivec3 p,
+bool cellMatches(voxel::TreeView tree, const voxel::LodView* view, ivec3 p,
                  uint32_t level, uint32_t surface) {
     if (!tree.contains(p))
         return false;
@@ -242,7 +242,7 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
 
 } // namespace
 
-TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUniforms& frame,
+TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
                                     const voxel::LodData* lod) {
     TV_ASSERT(stride >= 1, "stride=%u", stride);

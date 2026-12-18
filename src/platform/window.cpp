@@ -70,9 +70,9 @@ Key keyFromGlfw(int code) {
     return Key::Count;
 }
 
-// Cursor capture for right-drag look. Raw motion is only switched on while the cursor is
-// disabled, and switched off before the cursor is shown again.
-void setLookCapture(GLFWwindow* window, bool capture) {
+// Cursor capture for mouse look. Raw motion is only switched on while the cursor is disabled,
+// and switched off before the cursor is shown again.
+void setCursorCapture(GLFWwindow* window, bool capture) {
     if (capture) {
         glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
         if (glfwRawMouseMotionSupported() == GLFW_TRUE)
@@ -107,17 +107,43 @@ Window::Window(const WindowDesc& desc) {
             self->m_resized = true;
     });
 
-    // Escape requests a clean shutdown, same as closing the window. Presses of the keys the app
-    // reads are latched here, so a press between two frames is not lost.
+    // Escape releases the mouse capture when captured, else requests a clean shutdown, same as
+    // closing the window. Presses of the keys the app reads are latched here, so a press between
+    // two frames is not lost.
     glfwSetKeyCallback(m_window, [](GLFWwindow* window, int key, int, int action, int) {
-        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
-            glfwSetWindowShouldClose(window, GLFW_TRUE);
         auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window));
+        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+            if (self && self->m_captured)
+                self->setCapture(false);
+            else
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
         if (!self || action != GLFW_PRESS)
             return;
         const Key mapped = keyFromGlfw(key);
         if (mapped != Key::Count)
             self->m_pressLatch[static_cast<size_t>(mapped)] = true;
+    });
+
+    // A left or right click while the cursor is free captures it. That click is consumed: the
+    // button reads as up until it is released (mouseDown). Releasing any button clears that.
+    glfwSetMouseButtonCallback(m_window, [](GLFWwindow* window, int button, int action, int) {
+        auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window));
+        if (!self)
+            return;
+        size_t index = 0;
+        if (button == GLFW_MOUSE_BUTTON_LEFT)
+            index = static_cast<size_t>(MouseButton::Left);
+        else if (button == GLFW_MOUSE_BUTTON_RIGHT)
+            index = static_cast<size_t>(MouseButton::Right);
+        else
+            return;
+        if (action == GLFW_RELEASE) {
+            self->m_consumed[index] = false;
+        } else if (action == GLFW_PRESS && !self->m_captured) {
+            self->m_consumed[index] = true;
+            self->setCapture(true);
+        }
     });
 
     // Losing focus releases the mouse capture, so the cursor is never stuck hidden.
@@ -127,13 +153,27 @@ Window::Window(const WindowDesc& desc) {
         auto* self = static_cast<Window*>(glfwGetWindowUserPointer(window));
         if (!self)
             return;
-        if (self->m_looking) {
-            self->m_looking = false;
-            setLookCapture(window, false);
-        }
+        self->setCapture(false);
         self->m_accumDx = 0.0f;
         self->m_accumDy = 0.0f;
+        // A release may be missed while unfocused; the next click starts clean.
+        self->m_consumed[0] = false;
+        self->m_consumed[1] = false;
     });
+}
+
+void Window::setCapture(bool capture) {
+    if (capture == m_captured)
+        return;
+    m_captured = capture;
+    setCursorCapture(m_window, capture);
+    // The reference position is taken at the next pollEvents (some platforms still report
+    // the pre-capture position right after the mode switch), so the first delta is no jump.
+    m_resyncCursor = capture;
+}
+
+bool Window::mouseCaptured() const {
+    return m_captured;
 }
 
 Window::~Window() {
@@ -159,23 +199,16 @@ void Window::pollEvents() {
         m_keyDown[i] = down;
     }
 
-    // Right button drag: the cursor is hidden and captured while it is held (only while the
-    // window has focus), and the movement is accumulated until beginFrameInput().
-    const bool rightDown = glfwGetMouseButton(m_window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-    const bool focused = glfwGetWindowAttrib(m_window, GLFW_FOCUSED) == GLFW_TRUE;
-    if (rightDown && focused && !m_looking) {
-        m_looking = true;
-        setLookCapture(m_window, true);
-        glfwGetCursorPos(m_window, &m_lastCursorX, &m_lastCursorY);
-    } else if ((!rightDown || !focused) && m_looking) {
-        m_looking = false;
-        setLookCapture(m_window, false);
-    }
-
-    if (m_looking) {
+    // While captured, cursor movement is mouse look, accumulated until beginFrameInput().
+    if (m_captured) {
         double x = 0.0;
         double y = 0.0;
         glfwGetCursorPos(m_window, &x, &y);
+        if (m_resyncCursor) {
+            m_resyncCursor = false;
+            m_lastCursorX = x;
+            m_lastCursorY = y;
+        }
         m_accumDx += static_cast<float>(x - m_lastCursorX);
         m_accumDy += static_cast<float>(y - m_lastCursorY);
         m_lastCursorX = x;
@@ -200,6 +233,13 @@ bool Window::keyDown(Key key) const {
 
 bool Window::keyPressed(Key key) const {
     return m_keyPressed[static_cast<size_t>(key)];
+}
+
+bool Window::mouseDown(MouseButton button) const {
+    if (m_consumed[static_cast<size_t>(button)])
+        return false;
+    const int code = button == MouseButton::Left ? GLFW_MOUSE_BUTTON_LEFT : GLFW_MOUSE_BUTTON_RIGHT;
+    return glfwGetMouseButton(m_window, code) == GLFW_PRESS;
 }
 
 void Window::mouseDelta(float& dx, float& dy) const {

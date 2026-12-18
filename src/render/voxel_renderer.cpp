@@ -390,6 +390,13 @@ VoxelRenderer::~VoxelRenderer() {
     }
 }
 
+void VoxelRenderer::sceneEdited() {
+    m_sceneEdited = true;
+    // With maxSamples the edited view must converge again: the still count restarts (the history
+    // itself is kept, see addPasses).
+    m_stillSamples = 0;
+}
+
 void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
     m_slot = slot;
     m_frameNumber = frameNumber;
@@ -574,6 +581,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     bool sameCamera = false;   // kPtSameCamera
     bool trace = false;        // kPtTraceSample
     bool taaHavePrev = false;  // kTaaHavePrev
+    bool edited = false;       // kPtEdited
     uint32_t sampleIndex = 0;
     uint32_t readIdx = m_cur;  // previous frame's history, visibility and TAA buffers
     uint32_t writeIdx = m_cur; // this frame's; flipped below, so m_cur is always the last written
@@ -615,6 +623,8 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         // The still count (for maxSamples) restarts on a reset or a camera change; the history
         // itself does not (a camera change reprojects it).
         if (reset || !sameCamera) m_stillSamples = 0;
+        edited = m_sceneEdited;
+        m_sceneEdited = false;
         trace = pt.maxSamples == 0 || m_stillSamples < pt.maxSamples;
         sampleIndex = m_accumSamples;
         if (trace) {
@@ -890,7 +900,8 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const VkDeviceAddress lightsAddr = scene.lights();
     const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetHistory : 0u) |
                            (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u) |
-                           (cacheActive ? kPtLightCache : 0u) | (taa ? kPtJitter : 0u);
+                           (cacheActive ? kPtLightCache : 0u) | (taa ? kPtJitter : 0u) |
+                           (edited ? kPtEdited : 0u);
     const float historyCap = static_cast<float>(std::max<uint32_t>(pt.historyCap, 1u));
     const VkDeviceAddress cacheParamsAddr = frameAddr + kCacheParamsOffset;
     const VkDeviceAddress cacheRebuildAddr = frameAddr + kCacheRebuildOffset;

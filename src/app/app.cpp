@@ -45,6 +45,8 @@
 #include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
+#include "voxel/world.hpp"
+#include "world/generators.hpp"
 #include "world/scenes.hpp"
 
 namespace tv {
@@ -142,6 +144,24 @@ constexpr double kMinMeanLum = 0.01;           // mean luminance floor of a chec
                                                 // empty render must not pass as stable)
 
 // The keys of the debug views, in view order: 1..9 then 0 (view 9 = cache).
+// M8 editing (--brush-radius, --edit-budget, --edit-settle, --edit-check; app.hpp).
+constexpr double kEditRepeatSeconds = 0.1;     // a held mouse button repeats its edit this often
+constexpr uint32_t kEditCheckWarmup = 4;       // --edit-check: frames before the first edit
+constexpr uint32_t kEditCheckEdits = 8;        // one edit per frame
+constexpr uint32_t kEditCheckMaxSettle = 200;  // frames an edit may take to integrate
+constexpr uint32_t kEditCheckMaxFrames = kEditCheckWarmup + kEditCheckEdits * (kEditCheckMaxSettle + 1) + 1;
+constexpr uint32_t kEditCheckRadius[kEditCheckEdits] = {6, 12, 40, 9, 24, 16, 32, 7};
+// Screen point of each edit's ray in [-1, 1]^2 (0, 0 = screen centre). Odd edits place stone.
+constexpr float kEditCheckScreen[kEditCheckEdits][2] = {
+    {0.0f, 0.0f}, {0.05f, 0.02f}, {-0.04f, 0.06f}, {0.1f, -0.05f},
+    {-0.08f, -0.03f}, {0.02f, 0.1f}, {0.0f, -0.09f}, {0.12f, 0.08f}};
+// Border edits: the centre must lie within half the radius of a chunk plane (a grid search over
+// the screen finds such a surface point when the first aim does not).
+constexpr bool kEditCheckBorder[kEditCheckEdits] = {false, false, true, false, false, true, false, false};
+constexpr float kEditSearchStep = 0.01f;
+constexpr float kEditCheckBackOff = 96.0f;     // voxels the --edit-check camera backs off along its view
+constexpr int kEditSearchSteps = 30;           // the search covers [-0.3, 0.3]^2
+
 constexpr std::array<Key, kDebugViewCount> kViewKeys = {
     Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
     Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0};
@@ -288,11 +308,20 @@ void printUsage(std::FILE* out) {
                  "  --lod-check F      LOD off, then on, F frames each (16..256), still camera; steps ratio,\n"
                  "                     flicker of the top third and tile difference of the last frames; --frames\n"
                  "                     is 2 F\n"
+                 "  --brush-radius N   interactive edit tools: sphere radius in voxels (1..256, default 8);\n"
+                 "                     while the mouse is captured (click to capture, Esc releases), left\n"
+                 "                     button erases, right button places stone at the screen centre\n"
+                 "                     (mouse look: moving the captured mouse turns the camera)\n"
+                 "  --edit-budget N    dirty chunks rebuilt per commit (1..65536, default 64)\n"
+                 "  --edit-settle MS   settle window before a dirty chunk is rebuilt (0..1000, default 0)\n"
+                 "  --edit-workers N   chunk rebuild threads (0..256, default 0 = automatic)\n"
+                 "  --edit-check       8 scripted edits, each settled (non-blocking commits) and updated in\n"
+                 "                     place; then the --verify check on the world and validate()\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
-                 "                     --cache-* checks, --stability-check and --lod-check are mutually\n"
-                 "                     exclusive\n"
+                 "                     --cache-* checks, --stability-check, --lod-check and --edit-check are\n"
+                 "                     mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
@@ -413,6 +442,17 @@ FrameSync createFrameSync(VkDevice device, uint32_t queueFamily) {
 }
 
 // Everything the overlay shows that is not in DebugText's own layout.
+// M8: what one frame's world commit and GPU update did (overlay, --edit-check).
+struct CommitRecord {
+    bool valid = false;
+    uint32_t chunksRebuilt = 0;
+    uint32_t chunksPending = 0;
+    double commitMs = 0.0;   // World::commit
+    double updateMs = 0.0;   // GpuVoxelScene::recordUpdate (or the whole upload)
+    uint64_t bytes = 0;      // bytes of the ranges written
+    bool inPlace = true;     // false: the whole world was uploaded (a grown array or staging overflow)
+};
+
 struct OverlayInfo {
     const Context& context;
     VkExtent2D window;
@@ -441,6 +481,11 @@ struct OverlayInfo {
     bool cacheDetect;        // --cache-detect
     bool lodOn;              // level of detail is used for this frame
     float lodBias;           // --lod-bias
+    bool editing;            // the interactive edit tools are on (not in a scripted check)
+    uint32_t brushRadius;    // --brush-radius
+    const CommitRecord& lastCommit; // the last commit that changed the scene
+    uint32_t chunksInFlight;  // worker jobs running (the last commit)
+    uint32_t chunksPending;   // dirty chunks not yet submitted (the last commit)
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -470,6 +515,23 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                "stored voxels: %llu  live nodes: %llu  GPU scene: %.1f MiB",
                static_cast<unsigned long long>(o.voxels), static_cast<unsigned long long>(o.nodes),
                static_cast<double>(o.gpuSceneBytes) / kMiB);
+
+    if (o.editing) {
+        text.print(1, row++, DebugText::White,
+                   "edit: brush radius %u voxels (LMB erase, RMB place, --brush-radius)", o.brushRadius);
+        text.print(1, row++, DebugText::White, "chunks in flight %u  pending %u", o.chunksInFlight,
+                   o.chunksPending);
+        if (o.lastCommit.valid) {
+            text.print(1, row++, DebugText::Cyan,
+                       "last edit: %u chunks rebuilt (%u pending)  commit %.2f ms  update %.2f ms  "
+                       "%.1f KiB %s", o.lastCommit.chunksRebuilt, o.lastCommit.chunksPending,
+                       o.lastCommit.commitMs, o.lastCommit.updateMs,
+                       static_cast<double>(o.lastCommit.bytes) / 1024.0,
+                       o.lastCommit.inPlace ? "in place" : "whole upload");
+        } else {
+            text.print(1, row++, DebugText::Grey, "last edit: none yet");
+        }
+    }
 
     if (!o.counting) {
         text.print(1, row++, DebugText::Grey, "unique visible voxels: off (Tab)");
@@ -547,15 +609,181 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
         text.print(1, row++, DebugText::Green, "lod: on (bias %.2f, F8)", static_cast<double>(o.lodBias));
     else
         text.print(1, row++, DebugText::Grey, "lod: off (F8)");
-    text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  right-drag look");
-    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  Esc quit");
+    text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  click to capture mouse (look, edit)");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  Esc release mouse / quit");
 
     text.setBackground(false);
 }
 
+// M8 editing helpers.
+// --edit-check edit k: what was applied and how its frame's commit went.
+struct EditCheckRecord {
+    CommitRecord commit;     // summed over the frames until the world was clean
+    uint32_t frames = 0;     // frames from the edit to a clean world (inclusive)
+    double integrateMs = 0.0; // main-thread integrate time of those commits
+    bool settled = false;    // the world became clean within kEditCheckMaxSettle frames
+    bool hit = false;        // the aim ray met a surface
+    bool place = false;
+    uint32_t radius = 0;
+    vec3 centre{};
+};
+
+// The ray through the screen point (nx, ny) in [-1, 1]^2 (0, 0 = screen centre) of the camera.
+voxel::Ray screenRay(const Camera& camera, float nx, float ny, float aspect) {
+    const float tanHalf = std::tan(camera.verticalFov * 0.5f);
+    const vec3 dir = camera.forward() + camera.right() * (nx * tanHalf * aspect) +
+                     camera.up() * (ny * tanHalf);
+    return voxel::Ray{camera.position, normalize(dir)};
+}
+
+// First solid voxel the ray meets in the committed world (no LOD).
+voxel::RayHit pickVoxel(const voxel::World& target, const voxel::Ray& ray) {
+    return voxel::raycast(target.view(), ray, std::numeric_limits<float>::infinity());
+}
+
+// Brush centre for a hit: the hit point (erase), or one radius off the hit face (place).
+vec3 brushCentre(const voxel::Ray& ray, const voxel::RayHit& hit, bool place, float radius) {
+    const vec3 point = ray.origin + ray.direction * hit.t;
+    if (!place) return point;
+    const vec3 normal(static_cast<float>(hit.normal.x), static_cast<float>(hit.normal.y),
+                      static_cast<float>(hit.normal.z));
+    return point + normal * radius;
+}
+
+void brushEdit(voxel::World& target, vec3 centre, float radius, bool place) {
+    if (place) {
+        voxel::VoxelAttr stone{};
+        stone.material = world::kStone;
+        target.fillSphere(centre, radius, stone);
+    } else {
+        target.eraseSphere(centre, radius);
+    }
+}
+
+// Distance from c to the nearest chunk plane (a multiple of voxel::kChunkSize on some axis).
+float chunkPlaneDistance(vec3 c) {
+    auto distance = [](float v) {
+        const float size = static_cast<float>(voxel::kChunkSize);
+        return std::abs(v - std::round(v / size) * size);
+    };
+    return std::min({distance(c.x), distance(c.y), distance(c.z)});
+}
+
+// Interactive brush: erase (left) or place (right) at the voxel under the screen centre.
+void brushAtCentre(voxel::World& target, const Camera& camera, uint32_t radius, bool place) {
+    const voxel::Ray ray = screenRay(camera, 0.0f, 0.0f, 1.0f);
+    const voxel::RayHit hit = pickVoxel(target, ray);
+    if (!hit.hit) return;
+    const float r = static_cast<float>(radius);
+    brushEdit(target, brushCentre(ray, hit, place, r), r, place);
+}
+
+// --edit-check edit k, applied before the frame's commit. Its aim is the screen point of the edit;
+// when that misses, the screen is searched for a surface. A border edit then searches for a
+// surface point whose sphere lies near a chunk plane (the first aim is kept if none is found).
+EditCheckRecord scriptedEdit(voxel::World& target, const Camera& camera, float aspect, uint32_t k) {
+    EditCheckRecord record;
+    record.place = (k % 2) == 1;
+    record.radius = kEditCheckRadius[k];
+    const float radius = static_cast<float>(record.radius);
+    auto aim = [&](float nx, float ny, vec3& centre) {
+        const voxel::Ray ray = screenRay(camera, nx, ny, aspect);
+        const voxel::RayHit hit = pickVoxel(target, ray);
+        if (!hit.hit) return false;
+        centre = brushCentre(ray, hit, record.place, radius);
+        return true;
+    };
+    // The first grid point (in order) whose aim is accepted by `accept`; sets centre.
+    auto search = [&](vec3& centre, auto accept) {
+        for (int j = -kEditSearchSteps; j <= kEditSearchSteps; ++j) {
+            for (int i = -kEditSearchSteps; i <= kEditSearchSteps; ++i) {
+                vec3 candidate{};
+                if (aim(static_cast<float>(i) * kEditSearchStep, static_cast<float>(j) * kEditSearchStep,
+                        candidate) &&
+                    accept(candidate)) {
+                    centre = candidate;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    vec3 centre{};
+    record.hit = aim(kEditCheckScreen[k][0], kEditCheckScreen[k][1], centre);
+    if (!record.hit) {
+        record.hit = search(centre, [](vec3) { return true; });
+        if (!record.hit) TV_LOG_WARN("edit-check: no surface found for edit %u", k);
+    } else if (kEditCheckBorder[k] && chunkPlaneDistance(centre) >= radius * 0.5f) {
+        if (!search(centre, [&](vec3 c) { return chunkPlaneDistance(c) < radius * 0.5f; }))
+            TV_LOG_WARN("edit-check: no border surface found for edit %u", k);
+    }
+    record.centre = centre;
+    if (record.hit) brushEdit(target, centre, radius, record.place);
+    return record;
+}
+
+// Bytes a commit writes to the GPU (its ranges of the four scene arrays).
+uint64_t rangeBytes(const std::vector<voxel::ElementRange>& ranges, uint64_t elementBytes) {
+    uint64_t total = 0;
+    for (const voxel::ElementRange& r : ranges) total += static_cast<uint64_t>(r.count) * elementBytes;
+    return total;
+}
+uint64_t commitBytes(const voxel::CommitResult& commit) {
+    return rangeBytes(commit.nodes, sizeof(voxel::Node)) + rangeBytes(commit.attrs, sizeof(voxel::VoxelAttr)) +
+           rangeBytes(commit.lodNodes, sizeof(voxel::NodeLod)) +
+           rangeBytes(commit.lodRecords, sizeof(voxel::LodRecord));
+}
+
+// The world's LOD data as LodData (the arrays the GPU reads), for the traversal check.
+voxel::LodData worldLodData(const voxel::World& target) {
+    voxel::LodData lod;
+    lod.nodes.assign(target.lodNodes().begin(), target.lodNodes().end());
+    lod.records.assign(target.lodRecords().begin(), target.lodRecords().end());
+    return lod;
+}
+
+// --edit-check: every edit hit a surface, a border edit rebuilt chunks on both sides of a plane
+// (two or more chunks), the world has no uncommitted edits and it validates. Logs each edit.
+bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>& records,
+                  bool lastFrameRecorded) {
+    bool passed = lastFrameRecorded;
+    if (!lastFrameRecorded) TV_LOG_ERROR("edit-check: the last frame was not rendered");
+    double commitTotal = 0.0;
+    uint64_t bytesTotal = 0;
+    uint32_t crossing = 0;
+    for (uint32_t k = 0; k < records.size(); ++k) {
+        const EditCheckRecord& r = records[k];
+        TV_LOG_INFO("edit-check: edit %u %s radius %u at (%.1f, %.1f, %.1f): %s; settled in %u frames "
+                    "(%s); integrate %.3f ms, commit %.3f ms, update %.3f ms (%s), chunks rebuilt %u, "
+                    "%.1f KiB",
+                    k, r.place ? "place" : "erase", r.radius, static_cast<double>(r.centre.x),
+                    static_cast<double>(r.centre.y), static_cast<double>(r.centre.z),
+                    r.hit ? "hit" : "MISS", r.frames, r.settled ? "clean" : "NOT clean", r.integrateMs,
+                    r.commit.commitMs, r.commit.updateMs, r.commit.inPlace ? "in place" : "whole upload",
+                    r.commit.chunksRebuilt, static_cast<double>(r.commit.bytes) / 1024.0);
+        if (!r.hit || !r.settled) passed = false;
+        if (r.commit.chunksRebuilt >= 2) ++crossing;
+        commitTotal += r.commit.commitMs;
+        bytesTotal += r.commit.bytes;
+    }
+    if (crossing == 0) {
+        TV_LOG_ERROR("edit-check: no edit rebuilt chunks on both sides of a chunk plane");
+        passed = false;
+    }
+    if (target.dirty()) {
+        TV_LOG_ERROR("edit-check: the world still has uncommitted (dirty) chunks");
+        passed = false;
+    }
+    if (!target.validate()) passed = false;
+    TV_LOG_INFO("edit-check: %zu edits, %u across a chunk plane, commit %.3f ms in total, %.1f KiB uploaded",
+                records.size(), crossing, commitTotal, static_cast<double>(bytesTotal) / 1024.0);
+    TV_LOG_INFO("edit-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 // Compares the GPU visibility buffer of the last frame with the CPU ray cast, and (for stride 1)
 // the GPU unique-voxel count with the CPU count of the same texels. Returns true when it passed.
-bool verifyLastFrame(const voxel::VoxelTree& tree, const VoxelRenderer& renderer,
+bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
                      const ImageReadback& readback, const AppOptions& options,
                      bool countedLastFrame, const voxel::LodData* lod) {
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
@@ -1394,6 +1622,16 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.stabilityCheck = true;
         } else if (std::strcmp(arg, "--lod-check") == 0) {
             opts.lodCheck = parseUnsigned(arg, takeValue(argc, argv, i), kLodCheckMinFrames, kLodCheckMaxFrames);
+        } else if (std::strcmp(arg, "--brush-radius") == 0) {
+            opts.brushRadius = parseUnsigned(arg, takeValue(argc, argv, i), 1, 256);
+        } else if (std::strcmp(arg, "--edit-budget") == 0) {
+            opts.editBudget = parseUnsigned(arg, takeValue(argc, argv, i), 1, 65536);
+        } else if (std::strcmp(arg, "--edit-settle") == 0) {
+            opts.editSettleMs = parseUnsigned(arg, takeValue(argc, argv, i), 0, 1000);
+        } else if (std::strcmp(arg, "--edit-workers") == 0) {
+            opts.editWorkers = parseUnsigned(arg, takeValue(argc, argv, i), 0, 256);
+        } else if (std::strcmp(arg, "--edit-check") == 0) {
+            opts.editCheck = true;
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -1406,10 +1644,10 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.taaCheck ? 1 : 0) + (opts.cacheReference != 0 ? 1 : 0) +
                       (opts.cacheRevisitCheck ? 1 : 0) + (opts.cacheShadowCheck ? 1 : 0) +
                       (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
-                      (opts.lodCheck != 0 ? 1 : 0);
+                      (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
-                   "--cache-* checks, --stability-check and --lod-check are mutually exclusive");
+                   "--cache-* checks, --stability-check, --lod-check and --edit-check are mutually exclusive");
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
     if (tileGiven && opts.cacheReference == 0)
@@ -1540,6 +1778,12 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.view = static_cast<uint32_t>(DebugView::PathTraced);
         opts.countUnique = true; // the phases' stats (averageSteps)
     }
+    if (opts.editCheck) {
+        if (framesGiven) usageError("--edit-check runs its script to the end; --frames is not allowed");
+        opts.frames = kEditCheckMaxFrames; // a cap: the script ends the run when every edit has settled
+        opts.view = static_cast<uint32_t>(DebugView::Shaded); // the traversal check does not need the path view
+        opts.countUnique = true;  // the unique count is compared on the last frame
+    }
 
     const bool needsLastFrame = opts.verify || !opts.screenshot.empty();
     if (needsLastFrame && framesGiven && opts.frames == 0)
@@ -1638,8 +1882,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
     std::array<GpuMaterial, kMaxMaterials> materials{};
     defaultMaterials(materials);
-    const LightList lights = buildLightList(tree, materials);
-    gpuScene.upload(tree, materials, lights, uploader, deletions, 0);
+    // M8: the scene is a voxel::World built from the tree (the same voxels, LOD and lights). Edits
+    // change the world; the GPU copy is updated in place per commit. The tree stays for the checks
+    // that read it.
+    voxel::World voxelWorld = voxel::World::fromTree(tree, lodMaterials(materials), options.editWorkers);
+    LightList lights = buildLightList(voxelWorld.view(), materials);
+    gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
     TV_LOG_INFO("GPU scene: %.2f MiB (%llu voxels, %llu live nodes)",
                 static_cast<double>(gpuScene.bytes()) / kMiB,
                 static_cast<unsigned long long>(gpuScene.voxelCount()),
@@ -1703,6 +1951,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         camera.yaw = static_cast<float>(std::atan2(dir.x, dir.z));
         camera.pitch = std::clamp(std::asin(std::clamp(dir.y, -1.0f, 1.0f)), -1.55f, 1.55f);
     }
+    // --edit-check: the camera backs off along its view, so the scripted edits (up to 40 voxels
+    // across) do not carve out the space around the camera.
+    if (options.editCheck) camera.position = camera.position - camera.forward() * kEditCheckBackOff;
     const float flySpeed = static_cast<float>(options.sceneSize) * 0.25f; // voxels per second
     const float exposure = options.exposure;
     uint32_t view = options.view;
@@ -1729,16 +1980,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool stabilityChecking = options.stabilityCheck;
     const bool lodChecking = options.lodCheck != 0;
     const uint32_t hdrPeriod = lodChecking ? options.lodCheck : (stabilityChecking ? kStabilityFrames : 0);
+    // M8: --edit-check runs its own edits (the interactive edit tools are off in every scripted mode).
+    const bool editChecking = options.editCheck;
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
-                          cacheChecking || stabilityChecking || lodChecking;
+                          cacheChecking || stabilityChecking || lodChecking || editChecking;
     const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking ||
                                stabilityChecking || lodChecking;
     const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking ||
                            cacheChecking || stabilityChecking || lodChecking;
     const bool verifying = options.verify;
-    // --verify: the LOD data of the tree (the same tree the scene was uploaded from).
-    const voxel::LodData verifyLod =
-        verifying ? voxel::buildLod(tree, lodMaterials(materials)) : voxel::LodData{};
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
     bool lastFrameCounted = false;
@@ -1762,8 +2012,22 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     double fps = 0.0;
     bool haveFrameSample = false;
     bool needRebuild = false;
+    // M8 editing: the interactive brush's repeat clocks (seconds since startTime; 0 = a press
+    // acts at once), the last commit that changed the scene (overlay), and --edit-check's records.
+    const bool editing = !scripted;
+    double nextEraseAt = 0.0;
+    double nextPlaceAt = 0.0;
+    CommitRecord lastCommit;
+    uint32_t hudInFlight = 0;
+    uint32_t hudPending = 0;
+    std::vector<EditCheckRecord> editRecords(kEditCheckEdits);
+    uint32_t editIndex = 0;        // --edit-check: the next (or current) edit
+    bool editWaiting = false;      // an edit was applied and its frames are still settling
+    uint64_t editStartFrame = 0;
+    bool editFinalNow = false;     // this frame settled the last edit: it is the script's last frame
 
-    while (!window.shouldClose() && (options.frames == 0 || frameNumber < options.frames)) {
+    while (!window.shouldClose() && (options.frames == 0 || frameNumber < options.frames) &&
+           !editFinalNow) {
         window.pollEvents();
         int minWidth = 0;
         int minHeight = 0;
@@ -1848,6 +2112,31 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                               camera.right() * static_cast<float>(kTemporalMoveFraction * options.sceneSize);
             camera.yaw += static_cast<float>(kTemporalYawDeg * kDegToRad);
         }
+        // M8 edit tools (interactive): the left button erases and the right button places stone at
+        // the voxel under the screen centre, repeated while held. --edit-check: its scripted edit
+        // for this frame (committed below, in this frame).
+        if (editing) {
+            const double tNow = std::chrono::duration<double>(now - startTime).count();
+            // The edit buttons only act while the mouse is captured (a capturing click is consumed).
+            const bool captured = window.mouseCaptured();
+            if (!captured || !window.mouseDown(MouseButton::Left)) nextEraseAt = 0.0;
+            if (!captured || !window.mouseDown(MouseButton::Right)) nextPlaceAt = 0.0;
+            if (captured && window.mouseDown(MouseButton::Left) && tNow >= nextEraseAt) {
+                brushAtCentre(voxelWorld, camera, options.brushRadius, false);
+                nextEraseAt = tNow + kEditRepeatSeconds;
+            }
+            if (captured && window.mouseDown(MouseButton::Right) && tNow >= nextPlaceAt) {
+                brushAtCentre(voxelWorld, camera, options.brushRadius, true);
+                nextPlaceAt = tNow + kEditRepeatSeconds;
+            }
+        }
+        if (editChecking && !editWaiting && editIndex < kEditCheckEdits && frameNumber >= kEditCheckWarmup) {
+            const VkExtent2D shown = swapchain.extent();
+            const float aspect = static_cast<float>(shown.width) / static_cast<float>(shown.height);
+            editRecords[editIndex] = scriptedEdit(voxelWorld, camera, aspect, editIndex);
+            editWaiting = true;
+            editStartFrame = frameNumber;
+        }
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
             if (!scripted && window.keyPressed(kViewKeys[i])) view = i;
         }
@@ -1869,6 +2158,65 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
         // The slot's previous frame has completed, so its stats readback can be read now.
         renderer.beginFrame(slot, frameNumber);
+
+        // M8: commit the world's edits and update the GPU scene in place, recorded before any pass
+        // of this frame. Commits never wait for the chunk workers (--edit-check settles each edit
+        // over the following frames). An update that cannot be done in place (a grown array, or
+        // more than the staging buffer holds) uploads the whole world, after the device is idle.
+        {
+            voxel::CommitOptions commitOptions;
+            commitOptions.maxChunks = options.editBudget;
+            commitOptions.now = std::chrono::duration<double>(now - startTime).count();
+            commitOptions.settleSeconds = options.editSettleMs * 0.001;
+            const auto commitStart = std::chrono::steady_clock::now();
+            const voxel::CommitResult commit = voxelWorld.commit(commitOptions);
+            const auto updateStart = std::chrono::steady_clock::now();
+            CommitRecord record;
+            record.valid = commit.changed() || commit.lightsChanged;
+            record.chunksRebuilt = commit.chunksRebuilt;
+            record.chunksPending = commit.chunksPending;
+            record.commitMs = std::chrono::duration<double, std::milli>(updateStart - commitStart).count();
+            hudInFlight = commit.chunksInFlight;
+            hudPending = commit.chunksPending;
+            bool inPlace = true;
+            if (record.valid) {
+                if (commit.lightsChanged) lights = buildLightList(voxelWorld.view(), materials);
+                inPlace = gpuScene.recordUpdate(voxelWorld, commit, frame.cmd, slot,
+                                                commit.lightsChanged ? &lights : nullptr, deletions,
+                                                frameNumber);
+                if (!inPlace) {
+                    context.waitIdle();
+                    gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, frameNumber);
+                }
+                renderer.sceneEdited();
+                record.bytes = commitBytes(commit);
+                record.inPlace = inPlace;
+                record.updateMs = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - updateStart).count();
+                lastCommit = record;
+            }
+            // --edit-check: the frames of the current edit accumulate; the edit settles when the
+            // world is clean (or after kEditCheckMaxSettle frames, which fails the check).
+            if (editChecking && editWaiting) {
+                EditCheckRecord& edit = editRecords[editIndex];
+                edit.commit.commitMs += record.commitMs;
+                edit.commit.updateMs += record.updateMs;
+                edit.commit.chunksRebuilt += record.chunksRebuilt;
+                edit.commit.bytes += record.bytes;
+                edit.commit.chunksPending = record.chunksPending;
+                edit.commit.inPlace = edit.commit.inPlace && inPlace;
+                edit.integrateMs += commit.integrateSeconds * 1000.0;
+                edit.frames = static_cast<uint32_t>(frameNumber - editStartFrame + 1);
+                const bool clean = !voxelWorld.dirty();
+                if (clean || edit.frames >= kEditCheckMaxSettle) {
+                    edit.settled = clean;
+                    editWaiting = false;
+                    ++editIndex;
+                    if (editIndex == kEditCheckEdits) editFinalNow = true;
+                }
+            }
+        }
+
         profiler.beginFrame(frame.cmd, slot);
         graph.reset(frameNumber);
 
@@ -1925,11 +2273,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         const ImageHandle visibility = renderer.addPasses(graph, gpuScene, hdr, params);
 
         // Readbacks for --verify and --screenshot happen on the last frame, before present.
-        const bool lastFrame = options.frames != 0 && frameNumber + 1 == options.frames;
+        const bool lastFrame = editFinalNow || (options.frames != 0 && frameNumber + 1 == options.frames);
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
-            if (verifying || cacheChecking)
+            if (verifying || cacheChecking || editChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
             if (screenshotting)
@@ -1986,7 +2334,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    params.pathTrace.lightCache,
                                    options.cacheDetect,
                                    params.lod.enabled,
-                                   options.lodBias};
+                                   options.lodBias,
+                                   editing,
+                                   options.brushRadius,
+                                   lastCommit,
+                                   hudInFlight,
+                                   hudPending};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -2148,14 +2501,31 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             TV_LOG_INFO("gpu: %*s%s %.3f ms", static_cast<int>(2 * timing.depth), "", timing.name.c_str(),
                         timing.smoothedMs);
     }
-    if (verifying || screenshotting) {
+    if (editChecking && lastFrameRecorded) {
+        // The drain: every dirty chunk rebuilt and integrated (the device is idle, so none is in flight).
+        voxel::CommitOptions drain;
+        drain.wait = true;
+        const voxel::CommitResult drained = voxelWorld.commit(drain);
+        if (drained.changed() || drained.lightsChanged) {
+            TV_LOG_ERROR("edit-check: the drain integrated changes after the last frame (not uploaded)");
+            runFailed = true;
+        }
+    }
+    if (verifying || editChecking || screenshotting) {
         if (!lastFrameRecorded) {
             TV_LOG_ERROR("verify/screenshot: the last frame was not rendered");
             runFailed = true;
         } else {
-            if (verifying &&
-                !verifyLastFrame(tree, renderer, verifyReadback, options, lastFrameCounted, &verifyLod))
-                runFailed = true;
+            if (verifying || editChecking) {
+                // The world's own LOD (the arrays the GPU reads) and its committed voxels.
+                const voxel::LodData worldLod = worldLodData(voxelWorld);
+                if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options,
+                                     lastFrameCounted, &worldLod))
+                    runFailed = true;
+                // The world's LOD against a full rebuild, so the check above is not only
+                // comparing the world with itself (--edit-check validates in runEditCheck).
+                if (verifying && !voxelWorld.validate()) runFailed = true;
+            }
             if (screenshotting) {
                 const VkExtent2D shotExtent = screenshotReadback.extent();
                 if (writeHdrScreenshotPpm(options.screenshot.c_str(), screenshotReadback.data(),
@@ -2201,6 +2571,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (!runStabilityCheck(pair, lightCacheOn)) runFailed = true;
     }
     if (lodChecking && !runLodCheck(options, lodPhases))
+        runFailed = true;
+    if (editChecking && !runEditCheck(voxelWorld, editRecords, lastFrameRecorded))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the

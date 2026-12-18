@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/log.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
 namespace {
@@ -563,17 +564,7 @@ bool VoxelTree::erase(ivec3 p) {
 }
 
 std::optional<VoxelAttr> VoxelTree::get(ivec3 p) const {
-    if (!contains(p))
-        return std::nullopt;
-    TreePath path{};
-    const uint32_t leaf = findLeaf(m_nodes, m_rootLevel, p, path);
-    if (leaf == kNone)
-        return std::nullopt;
-    const uint32_t i = childAt(p, 1);
-    const uint64_t m = m_nodes[leaf].mask();
-    if (!hasBit(m, i))
-        return std::nullopt;
-    return m_attrs[m_nodes[leaf].childBase + rankBelow(m, i)];
+    return TreeView(*this).get(p);
 }
 
 void VoxelTree::writeBrick(ivec3 brickOrigin, uint64_t mask, const VoxelAttr* attrs) {

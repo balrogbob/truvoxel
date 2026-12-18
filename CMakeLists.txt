@@ -76,6 +76,8 @@ add_library(tv_voxel STATIC
     src/voxel/tree.cpp
     src/voxel/raycast.cpp
     src/voxel/lod.cpp
+    src/voxel/tree_view.cpp
+    src/voxel/world.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -192,6 +194,7 @@ if(BUILD_TESTING)
         tests/denoise_test.cpp
         tests/light_cache_test.cpp
         tests/lod_test.cpp
+        tests/world_test.cpp
         tests/stability_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
@@ -310,6 +313,9 @@ if(BUILD_TESTING)
                          gpu_cache_noise gpu_cache_closeup gpu_cache_shadow_gather PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_stability_terrain gpu_stability_terrain_cache gpu_lod_check_terrain
                          PROPERTIES LABELS gpu TIMEOUT 300)
+    add_test(NAME gpu_edit_check_terrain COMMAND truvoxel --render-size 240x135 --validation
+             --scene terrain --scene-size 512 --edit-check)
+    set_tests_properties(gpu_edit_check_terrain PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_temporal_terrain gpu_temporal_box gpu_denoise_box
                          gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
                          gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)

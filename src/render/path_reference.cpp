@@ -11,7 +11,7 @@
 #include "render/light_list.hpp"
 #include "render/pt_common.hpp"
 #include "voxel/raycast.hpp"
-#include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -56,7 +56,7 @@ pt::Surface surfaceOfHit(std::span<const GpuMaterial, kMaxMaterials> materials,
 }
 
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
-vec3 traceUnchecked(const voxel::VoxelTree& tree,
+vec3 traceUnchecked(voxel::TreeView tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
                     uint32_t py, uint32_t sampleIndex, const voxel::LodView& view) {
@@ -180,7 +180,7 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
 
 } // namespace
 
-vec3 tracePathSample(const voxel::VoxelTree& tree,
+vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
                      uint32_t py, uint32_t sampleIndex, const voxel::LodData* lod) {
@@ -189,7 +189,7 @@ vec3 tracePathSample(const voxel::VoxelTree& tree,
     return finiteNonNegative(L) ? L : vec3{};
 }
 
-PtImage renderReference(const voxel::VoxelTree& tree,
+PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
                         uint32_t threads, const voxel::LodData* lod) {

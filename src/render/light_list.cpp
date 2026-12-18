@@ -1,13 +1,14 @@
 #include "render/light_list.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "core/log.hpp"
 #include "core/math.hpp"
 #include "render/pt_common.hpp"
 #include "voxel/format.hpp"
-#include "voxel/tree.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv {
 
@@ -22,7 +23,7 @@ struct Frame {
 };
 
 // True if one of the six face neighbours of voxel v is empty or outside the tree.
-bool hasExposedFace(const voxel::VoxelTree& tree, ivec3 v) {
+bool hasExposedFace(voxel::TreeView tree, ivec3 v) {
     static constexpr ivec3 kDirs[6] = {{1, 0, 0},  {-1, 0, 0}, {0, 1, 0},
                                        {0, -1, 0}, {0, 0, 1},  {0, 0, -1}};
     for (const ivec3& d : kDirs) {
@@ -78,7 +79,7 @@ void buildAliasTable(const std::vector<double>& weights, std::vector<double>& pr
 
 } // namespace
 
-LightList buildLightList(const voxel::VoxelTree& tree,
+LightList buildLightList(voxel::TreeView tree,
                          std::span<const GpuMaterial, kMaxMaterials> materials) {
     LightList out;
     std::vector<double> weights;
@@ -86,10 +87,10 @@ LightList buildLightList(const voxel::VoxelTree& tree,
 
     // Depth-first walk with an explicit stack. Children are pushed in reverse bit order so
     // they pop in bit order, which gives the pre-order of VoxelTree::compact.
-    const std::vector<voxel::Node>& nodes = tree.nodes();
-    const std::vector<voxel::VoxelAttr>& attrs = tree.attrs();
+    const std::span<const voxel::Node> nodes = tree.nodes;
+    const std::span<const voxel::VoxelAttr> attrs = tree.attrs;
     std::vector<Frame> stack;
-    stack.push_back(Frame{0, tree.rootLevel(), ivec3{0, 0, 0}});
+    stack.push_back(Frame{0, tree.rootLevel, ivec3{0, 0, 0}});
 
     while (!stack.empty()) {
         const Frame f = stack.back();

@@ -7,7 +7,7 @@
 // line to GLSL: floats only, no recursion, a fixed-size node stack, one reciprocal of the
 // direction per ray (no division per step), branch-light step selection. It descends while
 // the child bit is set and otherwise skips the whole empty child cell at the coarsest empty
-// level. raycastReference() steps voxel by voxel (Amanatides & Woo) using VoxelTree::get();
+// level. raycastReference() steps voxel by voxel (Amanatides & Woo) using TreeView::get();
 // it is slow and exists to test raycast().
 //
 // Conventions shared by both:
@@ -55,10 +55,10 @@
 #include "core/math.hpp"
 #include "voxel/format.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
 
-class VoxelTree;
 
 struct Ray {
     vec3 origin;
@@ -77,10 +77,10 @@ struct RayHit {
                             // attr is then lodRecordAttr of it ({} if the view has no records)
 };
 
-RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
-RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax,
+RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
+RayHit raycastReference(TreeView tree, const Ray& ray, float tMax,
                         const LodView* lod = nullptr);
 // Any-hit query for shadow rays: true if any solid voxel (cell) is hit with t in [0, tMax].
-bool occluded(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
+bool occluded(TreeView tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
 
 } // namespace tv::voxel

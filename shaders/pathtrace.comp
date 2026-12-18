@@ -194,6 +194,7 @@ void main() {
                         h = TvHistory(vec3(0.0), 0.0, 0.0);
                         if ((pc.flags & TV_PT_RESET_HISTORY) == 0u && (pc.flags & TV_PT_HAVE_PREV) != 0u) {
                             h = gatherHistory(pixel, f, vis);
+                            if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
                         }
                         if (h.n == 0.0) {
                             h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
@@ -220,6 +221,8 @@ void main() {
     TvHistory h = TvHistory(vec3(0.0), 0.0, 0.0);
     if (haveHistory) {
         h = gatherHistory(pixel, f, vis);
+        // M8: after an in-place scene edit, history weight is capped so the view re-converges.
+        if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
     }
     // A gather pixel with no history of its own starts from the face's value with the weight of
     // kCacheSeedSamples samples (per-pixel detail then fades in over a few frames).

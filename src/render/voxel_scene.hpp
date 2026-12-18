@@ -1,7 +1,8 @@
 #pragma once
-// GPU copy of a VoxelTree: node buffer, attribute buffer and material table, reached by
-// device address (STORAGE_BUFFER | TRANSFER_DST, GpuOnly). Full re-upload on change (M3);
-// incremental deltas arrive with M9.
+// GPU copy of a VoxelTree or a voxel::World: node buffer, attribute buffer, LOD buffers,
+// material table and light list, reached by device address (STORAGE_BUFFER | TRANSFER_DST,
+// GpuOnly). Full upload (upload) or, for a World, incremental per-frame updates of only the
+// ranges a commit wrote (recordUpdate, M8).
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -20,6 +21,8 @@ class Uploader;
 
 namespace voxel {
 class VoxelTree;
+class World;
+struct CommitResult;
 }
 
 // Linear albedos for the world::Material ids (grass, dirt, stone, sand, snow, water, lamp,
@@ -49,6 +52,30 @@ public:
     void upload(const voxel::VoxelTree& tree, std::span<const GpuMaterial, kMaxMaterials> materials,
                 const LightList& lights, Uploader& uploader, DeletionQueue& deletions,
                 uint64_t lastUseFrame);
+
+    // Full upload of a World: buffers sized to the world's capacities (nodeCapacity() nodes
+    // and NodeLods, attrCapacity() attributes, lodRecordCapacity() records), filled with the
+    // committed arrays (the rest zero), so later commits fit until a *Grown flag. LOD comes
+    // from world.lodNodes()/lodRecords() (not rebuilt here). Increments generation().
+    void upload(const voxel::World& world, std::span<const GpuMaterial, kMaxMaterials> materials,
+                const LightList& lights, Uploader& uploader, DeletionQueue& deletions,
+                uint64_t lastUseFrame);
+    // Incremental update after world.commit() returned `result` (M8). Records into `cmd`
+    // (the frame's command buffer, before any pass of the frame reads the scene):
+    //   barrier COMPUTE_SHADER read -> TRANSFER write on the four buffers (earlier frames on
+    //   the queue may still read them), copies of every range of `result` from this frame
+    //   slot's staging buffer (host-visible, kUpdateStagingBytes, one per slot, owned here;
+    //   the slot's previous use has completed when the caller reuses the slot), then barrier
+    //   TRANSFER write -> COMPUTE_SHADER read.
+    // If `lights` is non-null (result.lightsChanged), the light list goes into a new buffer
+    // (the old one released through `deletions` at lastUseFrame) and lightCount /
+    // lightTotalPower change. Does not change generation() (an edit is not a new scene).
+    // Returns false and records nothing when an array grew or the ranges exceed the staging
+    // buffer: the caller then calls upload(world, ...) (full upload, new buffers).
+    static constexpr VkDeviceSize kUpdateStagingBytes = 16ull << 20;
+    bool recordUpdate(const voxel::World& world, const voxel::CommitResult& result,
+                      VkCommandBuffer cmd, uint32_t slot, const LightList* lights,
+                      DeletionQueue& deletions, uint64_t lastUseFrame);
 
     bool valid() const { return static_cast<bool>(m_nodes); }
     VkDeviceAddress nodes() const { return m_nodes.address; }
@@ -81,6 +108,8 @@ private:
     uint32_t m_rootLevel = 0;
     uint64_t m_voxelCount = 0;
     uint64_t m_nodeCount = 0;
+    // recordUpdate's staging buffers, one per frame slot (created on first use, see recordUpdate).
+    std::vector<Buffer> m_updateStaging;
 };
 
 } // namespace tv
