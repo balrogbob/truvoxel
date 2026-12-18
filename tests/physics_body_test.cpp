@@ -220,3 +220,17 @@ TV_TEST(PhysicsBodyCollisionCellSelection) {
     TV_CHECK_EQ(b.cellSize, uint32_t(16));
     TV_CHECK_EQ(b.samples.size(), size_t(6 * 16 - 12 * 4 + 8));
 }
+
+TV_TEST(PhysicsBodyCollisionSparseDiagonalLine) {
+    // A diagonal line of 4000 voxels in a 4096 box: its bounding box is 4000^3, so cell sizes 4
+    // and 8 (about 1e9 and 1.25e8 cells) are skipped without a grid; cell 16 (250^3 cells) is
+    // built. Each diagonal cell is a surface cell, so 250 samples.
+    VoxelTree t(6);
+    for (int32_t i = 0; i < 4000; ++i)
+        t.set(ivec3{i, i, i}, solidAttr());
+    const CollisionShape cs = tv::physics::buildCollisionShape(t);
+    TV_CHECK_EQ(cs.cellSize, uint32_t(16));
+    TV_CHECK(!cs.samples.empty());
+    TV_CHECK(cs.samples.size() <= tv::physics::kMaxSamples);
+    TV_CHECK_EQ(cs.samples.size(), size_t(250));
+}

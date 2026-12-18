@@ -220,13 +220,16 @@ struct AppOptions {
     // drops a crate 2 m ahead of the camera with a small forward velocity. The overlay shows the
     // awake and total bodies, the contacts and the last step's time.
     bool physics = false;
-    // --physics-check N (60..3600; needs --physics; N frames, --frames is set to N): a scripted
-    // run, one step per frame, path view not required. Setup after load: a stone pillar on the
-    // terrain at the view centre, a horizontal 8-voxel cut through it 40 voxels above its base
-    // (the part above detaches), and three crates in a column beside it. Passes when at least one
-    // island detached, no body or baked voxel is below groundY - 1, every body is asleep, at least
-    // one body baked, no body state is non-finite, the world validates and the --verify traversal
-    // check of the last frame passes. Mutually exclusive with the other checks.
+    // --physics-check N (60..3600; needs --physics, --scene terrain and --scene-size 256 or more;
+    // N frames, --frames is set to N): a scripted run, one step per frame, path view not required.
+    // Setup after load: a stone pillar on the terrain at the view centre, a horizontal 8-voxel cut
+    // through it 40 voxels above its base (the part above detaches), and three crates in a row
+    // beside it, side by side along z. Passes when at least one island detached, the pillar top
+    // (the cut's largest island) was baked, every setup body is baked or asleep (none removed by
+    // the kill plane), no body or baked voxel is below groundY - 1, no body state is non-finite,
+    // the world's voxel count equals the setup's count plus the bodies' voxels (2% tolerance), the
+    // world validates and the --verify traversal check of the last frame passes. Mutually
+    // exclusive with the other checks.
     uint32_t physicsCheck = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).

@@ -291,8 +291,12 @@ bool Detacher::extract(const std::vector<ivec3>& touched, uint64_t count, ivec3 
 
 std::vector<Island> Detacher::run(ivec3 lo, ivec3 hi) {
     // Seeds: solid voxels of the edited box grown by one, clipped to the world.
-    const ivec3 seedLo = max(lo - ivec3{1, 1, 1}, ivec3{0});
-    const ivec3 seedHi = min(hi + ivec3{1, 1, 1}, ivec3{m_extent});
+    // lo, hi are clamped to [-1, extent + 1] first so that lo - 1 and hi + 1 cannot overflow;
+    // the clipped result is the same (any box edge beyond the world gives an empty or full seed box).
+    const ivec3 loC = max(min(lo, ivec3{m_extent + 1, m_extent + 1, m_extent + 1}), ivec3{-1, -1, -1});
+    const ivec3 hiC = max(min(hi, ivec3{m_extent, m_extent, m_extent}), ivec3{-1, -1, -1});
+    const ivec3 seedLo = max(loC - ivec3{1, 1, 1}, ivec3{0});
+    const ivec3 seedHi = min(hiC + ivec3{1, 1, 1}, ivec3{m_extent});
     std::vector<Found> found;
     if (seedLo.x >= seedHi.x || seedLo.y >= seedHi.y || seedLo.z >= seedHi.z)
         return {};

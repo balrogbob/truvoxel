@@ -2,6 +2,7 @@
 // blobs, size limits, seed order, erasure) and against a brute-force component labelling.
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <unordered_set>
@@ -246,4 +247,17 @@ TV_TEST(PhysicsIslandsAnchorBox) {
         TV_CHECK(islands[0].origin == (ivec3{230, 121, 230}));
         TV_CHECK(w.get(ivec3{231, 110, 231}).has_value()); // the foot stays
     }
+}
+
+TV_TEST(PhysicsIslandsExtremeBoxesNoOverflow) {
+    // Box corners near the int range: the seed box is clipped to the world, so an empty box
+    // gives nothing, and boxes open to either end of the range (clipped to small boxes at the
+    // world's corners; one meets the grounded slab) detach nothing.
+    World w = groundWorld();
+    const int32_t lo0 = std::numeric_limits<int32_t>::min();
+    const int32_t hi0 = std::numeric_limits<int32_t>::max();
+    const DetachSettings settings{};
+    TV_CHECK(detachIslands(w, ivec3{lo0, lo0, lo0}, ivec3{lo0 + 5, lo0 + 5, lo0 + 5}, settings).empty());
+    TV_CHECK(detachIslands(w, ivec3{lo0, lo0, lo0}, ivec3{120, 8, 120}, settings).empty());
+    TV_CHECK(detachIslands(w, ivec3{1000, 1000, 1000}, ivec3{hi0, hi0, hi0}, settings).empty());
 }

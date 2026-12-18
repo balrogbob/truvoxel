@@ -354,8 +354,9 @@ if(BUILD_TESTING)
                          PROPERTIES LABELS gpu TIMEOUT 300)
 
     # M9 rigid bodies: a pillar on the terrain cut in two (the top detaches and falls), crates
-    # beside it; 600 scripted physics frames, then the sleep, bake, validate and traversal checks.
+    # beside it, side by side; 240 scripted physics frames (the bakes settle by about frame 150), then
+    # the sleep, bake, voxel count, validate and traversal checks.
     add_test(NAME gpu_physics_check COMMAND truvoxel --render-size 96x54 --validation
-             --scene terrain --scene-size 256 --physics --physics-check 180)
+             --scene terrain --scene-size 256 --physics --physics-check 240)
     set_tests_properties(gpu_physics_check PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

@@ -1,6 +1,7 @@
 // Tests of physics/collide.hpp (M9): the sphere-vs-cells rule (through collideWorld with
 // single-sample bodies), WorldCells against a brute-force reference, cube contacts on a floor
 // and between stacked cubes, and reduceContacts.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -314,4 +315,115 @@ TV_TEST(PhysicsCollide_ReduceKeepsDeepestAndSpreads) {
     TV_CHECK_EQ(tv::physics::reduceContacts(few, 8), 3u);
     std::vector<Contact> none;
     TV_CHECK_EQ(tv::physics::reduceContacts(none, 4), 0u);
+}
+
+TV_TEST(PhysicsCollide_SphereOnFloorTopFace) {
+    // Centre exactly on the top face (y = 4) of the floor cell: separation -r, normal +y.
+    World w(5, materials, 1);
+    addFloor(w);
+    WorldCells cells(w);
+    const RigidBody b = makeSphereBody(vec3{32.5f, 4.0f, 32.5f});
+    std::vector<Contact> out;
+    TV_CHECK_EQ(tv::physics::collideWorld(b, cells, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -2.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{0.0f, 1.0f, 0.0f}));
+    TV_CHECK(nearVec(out[0].point, vec3{32.5f, 4.0f, 32.5f}));
+}
+
+TV_TEST(PhysicsCollide_SphereOnSideFaces) {
+    // Wall x in [8, 12): centre on its high face x = 12 (empty side at x in [12, 16)): normal +x.
+    World w(5, materials, 1);
+    w.fillBox(ivec3{8, 0, 0}, ivec3{12, 64, 64}, solidAttr());
+    WorldCells cells(w);
+    const RigidBody b = makeSphereBody(vec3{12.0f, 30.5f, 32.5f});
+    std::vector<Contact> out;
+    TV_CHECK_EQ(tv::physics::collideWorld(b, cells, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -2.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{1.0f, 0.0f, 0.0f}));
+    TV_CHECK(nearVec(out[0].point, vec3{12.0f, 30.5f, 32.5f}));
+
+    // Wall x in [12, 16): the same centre is on its low face, empty side at x in [8, 12): -x.
+    World w2(5, materials, 1);
+    w2.fillBox(ivec3{12, 0, 0}, ivec3{16, 64, 64}, solidAttr());
+    WorldCells cells2(w2);
+    out.clear();
+    TV_CHECK_EQ(tv::physics::collideWorld(b, cells2, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -2.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{-1.0f, 0.0f, 0.0f}));
+}
+
+TV_TEST(PhysicsCollide_SphereOnSolidBoundaryIsDeep) {
+    // Block x, y in [0, 16), z in [0, 64): the centre x = 8 lies on the face between two solid
+    // cells, so it is deep (separation -(r + c / 2)); the gradient points up (y = 16 is empty).
+    World w(5, materials, 1);
+    w.fillBox(ivec3{0, 0, 0}, ivec3{16, 16, 64}, solidAttr());
+    WorldCells cells(w);
+    const RigidBody b = makeSphereBody(vec3{8.0f, 14.0f, 32.5f});
+    std::vector<Contact> out;
+    TV_CHECK_EQ(tv::physics::collideWorld(b, cells, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -4.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{0.0f, 1.0f, 0.0f}));
+}
+
+TV_TEST(PhysicsCollide_NonFiniteAndHugeCentresSkipped) {
+    World w(5, materials, 1);
+    addFloor(w);
+    WorldCells cells(w);
+    std::vector<Contact> out;
+    const float nan = std::nanf("");
+    TV_CHECK_EQ(tv::physics::collideWorld(makeSphereBody(vec3{nan, 5.0f, 32.5f}), cells, 2.0f, out), 0u);
+    TV_CHECK_EQ(tv::physics::collideWorld(makeSphereBody(vec3{32.5f, 3e9f, 32.5f}), cells, 2.0f, out), 0u);
+    TV_CHECK_EQ(tv::physics::collideWorld(makeSphereBody(vec3{32.5f, 4.0f, -3e9f}), cells, 2.0f, out), 0u);
+    TV_CHECK(out.empty());
+}
+
+TV_TEST(PhysicsCollide_BodiesTopAndSideFaces) {
+    // Cube at (20, 20, 20): world [16, 24)^3 (its local cube [0, 8)^3, centre of mass (4, 4, 4)).
+    const RigidBody cube = makeCube(vec3{20.0f, 20.0f, 20.0f});
+    std::vector<Contact> out;
+
+    // A sphere centred on the top face y = 24: normal from the cube towards it (+y), -r.
+    const RigidBody top = makeSphereBody(vec3{20.0f, 24.0f, 20.0f});
+    TV_CHECK_EQ(tv::physics::collideBodies(top, cube, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -2.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{0.0f, 1.0f, 0.0f}));
+    TV_CHECK(nearVec(out[0].point, vec3{20.0f, 24.0f, 20.0f}));
+
+    // Centred on the side face x = 24: normal +x.
+    out.clear();
+    const RigidBody side = makeSphereBody(vec3{24.0f, 20.0f, 20.0f});
+    TV_CHECK_EQ(tv::physics::collideBodies(side, cube, 2.0f, out), 1u);
+    TV_REQUIRE(out.size() == 1);
+    TV_CHECK(near(out[0].separation, -2.0f));
+    TV_CHECK(nearVec(out[0].normal, vec3{1.0f, 0.0f, 0.0f}));
+
+    // Far away (beyond the bodies' bounding spheres plus the margin): no contact.
+    out.clear();
+    const RigidBody far = makeSphereBody(vec3{60.0f, 20.0f, 20.0f});
+    TV_CHECK_EQ(tv::physics::collideBodies(far, cube, 2.0f, out), 0u);
+    TV_CHECK(out.empty());
+}
+
+TV_TEST(PhysicsCollide_ReducePermutesAll) {
+    // Whatever is kept, the output is a permutation of the input.
+    std::vector<Contact> v;
+    for (int i = 0; i < 25; ++i) {
+        Contact c;
+        c.point = vec3{float((i * 7) % 5), float(i / 5), float((i * 3) % 4)};
+        c.separation = float((i * 11) % 9) - 4.0f;
+        c.feature = uint32_t(i);
+        v.push_back(c);
+    }
+    TV_CHECK_EQ(tv::physics::reduceContacts(v, 6), 6u);
+    std::vector<uint32_t> features;
+    for (const Contact& c : v)
+        features.push_back(c.feature);
+    std::sort(features.begin(), features.end());
+    for (uint32_t i = 0; i < 25; ++i)
+        TV_CHECK_EQ(features[i], i);
 }

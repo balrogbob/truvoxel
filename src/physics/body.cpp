@@ -73,6 +73,19 @@ struct CellGrid {
     }
 };
 
+// Dense grid size cap: a cell size whose bounding-box cell count exceeds this is skipped
+// (kMaxCellSize is always built).
+constexpr uint64_t kMaxGridCells = uint64_t(1) << 24;
+
+// Number of cells of size c over the tight bounds [bLo, bHi) (0 for an empty box).
+uint64_t gridCellCount(ivec3 bLo, ivec3 bHi, uint32_t c) {
+    if (!(bLo.x < bHi.x && bLo.y < bHi.y && bLo.z < bHi.z))
+        return 0;
+    const ivec3 lo = cellOf(bLo, c);
+    const ivec3 hi = cellOf(bHi - ivec3{1, 1, 1}, c) + ivec3{1, 1, 1};
+    return uint64_t(hi.x - lo.x) * uint64_t(hi.y - lo.y) * uint64_t(hi.z - lo.z);
+}
+
 CellGrid buildGrid(TreeView shape, ivec3 bLo, ivec3 bHi, uint32_t c) {
     CellGrid g;
     if (bLo.x < bHi.x && bLo.y < bHi.y && bLo.z < bHi.z) {
@@ -260,12 +273,15 @@ CollisionShape buildCollisionShape(TreeView shape, uint32_t minCell) {
 
     // Smallest power of two >= minCell with at most kMaxSamples surface cells; kMaxCellSize
     // if none qualifies.
+    // A size whose grid would hold more than kMaxGridCells cells is skipped (no allocation).
     uint32_t c = std::bit_ceil(minCell);
     CellGrid grid;
     for (;;) {
-        grid = buildGrid(shape, bLo, bHi, c);
-        if (collectSurface(grid, c, nullptr) <= kMaxSamples || c >= kMaxCellSize)
-            break;
+        if (c >= kMaxCellSize || gridCellCount(bLo, bHi, c) <= kMaxGridCells) {
+            grid = buildGrid(shape, bLo, bHi, c);
+            if (c >= kMaxCellSize || collectSurface(grid, c, nullptr) <= kMaxSamples)
+                break;
+        }
         c *= 2;
     }
 

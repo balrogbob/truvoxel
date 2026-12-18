@@ -190,12 +190,72 @@ TV_TEST(PhysicsScene_slotReuseDelayed) {
     const uint32_t b = scene.addBody(makeCube(), vec3{300.0f, 300.0f, 300.0f});
     scene.removeBody(a);
     scene.step(world);
+    scene.markFrame();
     TV_CHECK(scene.addBody(makeCube(), vec3{500.0f, 300.0f, 500.0f}) != a);
     scene.step(world);
+    scene.markFrame();
     const uint32_t c = scene.addBody(makeCube(), vec3{700.0f, 300.0f, 700.0f});
     TV_CHECK_EQ(c, a);
     TV_CHECK(scene.body(b) != nullptr);
     TV_CHECK_EQ(scene.bodyCount(), 3u);
+}
+
+TV_TEST(PhysicsScene_slotReuseNeedsFrames) {
+    // Several steps without markFrame (an app running several steps per frame) do not free
+    // the slot; the reuse needs two further frames as well.
+    World world(5, testMaterials(), 1);
+    PhysicsScene scene;
+    const uint32_t a = scene.addBody(makeCube(), vec3{100.0f, 300.0f, 100.0f});
+    scene.addBody(makeCube(), vec3{300.0f, 300.0f, 300.0f});
+    scene.removeBody(a);
+    for (int s = 0; s < 5; ++s)
+        scene.step(world);
+    TV_CHECK(scene.addBody(makeCube(), vec3{500.0f, 300.0f, 500.0f}) != a);
+    scene.markFrame();
+    TV_CHECK(scene.addBody(makeCube(), vec3{700.0f, 300.0f, 700.0f}) != a);
+    scene.markFrame();
+    TV_CHECK_EQ(scene.addBody(makeCube(), vec3{900.0f, 300.0f, 900.0f}), a);
+}
+
+TV_TEST(PhysicsScene_killPlaneRemovesFallers) {
+    World world(5, testMaterials(), 1);
+    PhysicsSettings settings;
+    settings.killY = 100.0f;
+    PhysicsScene scene(settings);
+    const uint32_t low = scene.addBody(makeCube(), vec3{500.0f, 150.0f, 500.0f});
+    const uint32_t high = scene.addBody(makeCube(), vec3{300.0f, 600.0f, 300.0f});
+    std::vector<uint32_t> killed;
+    for (int s = 0; s < 20; ++s) {
+        const StepStats stats = scene.step(world);
+        killed.insert(killed.end(), stats.killed.begin(), stats.killed.end());
+    }
+    // The low body falls below y = 100 after about 10 steps; the high one is still above.
+    TV_REQUIRE(killed.size() == 1);
+    TV_CHECK_EQ(killed[0], low);
+    TV_CHECK(scene.body(low) == nullptr);
+    TV_REQUIRE(scene.body(high) != nullptr);
+    TV_CHECK(scene.body(high)->position.y > 100.0f);
+    TV_CHECK_EQ(scene.bodyCount(), 1u);
+    auto retired = scene.takeRetiredShapes();
+    TV_CHECK_EQ(retired.size(), size_t(1));
+}
+
+TV_TEST(PhysicsScene_spinIsCapped) {
+    // A spin far above the reach cap is cut to |w| * R <= maxCellsPerSubstep * cellSize / h,
+    // R = the cube's centre of mass to a corner of its bounds (8 sqrt 3 voxels).
+    World world(5, testMaterials(), 1);
+    PhysicsScene scene;
+    const uint32_t id = scene.addBody(makeCube(), vec3{512.0f, 512.0f, 512.0f}, vec3{},
+                                      vec3{1.0e4f, 0.0f, 0.0f});
+    scene.step(world);
+    const tv::physics::RigidBody* b = scene.body(id);
+    TV_REQUIRE(b != nullptr);
+    const double h = double(scene.settings().dt) / scene.settings().substeps;
+    const double cap = double(scene.settings().maxCellsPerSubstep) * b->collision.cellSize / h;
+    const double R = std::sqrt(3.0) * 8.0;
+    const double spin = tv::length(b->angularVelocity);
+    TV_CHECK(spin > 0.0);
+    TV_CHECK(spin * R <= cap * 1.001);
 }
 
 TV_TEST(PhysicsScene_deterministic) {
@@ -227,3 +287,25 @@ TV_TEST(PhysicsScene_deterministic) {
     }
 }
 
+
+TV_TEST(PhysicsScene_bakeSnapsSmallTilt) {
+    // A crate tilted by 0.02 rad (within the 0.05 rad bake snap) and resting on the floor
+    // bakes into exactly its 16^3 voxels: the snap makes its voxel centres map onto whole voxels.
+    World world(5, testMaterials(), 1);
+    addFloor(world, 8);
+    PhysicsScene scene;
+    const uint32_t id = scene.addBody(makeCube(), vec3{512.0f, 58.0f, 512.0f});
+    scene.body(id)->orientation = tv::voxel::quatFromAxisAngle(vec3{0.0f, 1.0f, 0.0f}, 0.02f);
+    const uint64_t before = world.voxelCount();
+    uint64_t bakedVoxels = 0;
+    bool baked = false;
+    for (int s = 0; s < 240 && !baked; ++s) {
+        const StepStats stats = scene.step(world);
+        for (uint32_t baken : stats.baked)
+            baked = baked || baken == id;
+        if (baked)
+            bakedVoxels = world.voxelCount() - before;
+    }
+    TV_CHECK(baked);
+    TV_CHECK_EQ(bakedVoxels, uint64_t(16 * 16 * 16));
+}

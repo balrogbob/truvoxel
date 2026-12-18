@@ -48,7 +48,9 @@ MassProperties computeMassProperties(voxel::TreeView shape, float density = 1.0f
 // solid; a surface cell is a solid cell with at least one of its 6 face neighbours empty.
 // Each surface cell gives a sample sphere: centre = cell centre (c * (i + 0.5)), radius
 // c / 2. c = the smallest power of two >= minCell with at most kMaxSamples surface cells
-// (kMaxCellSize if none qualifies: then the count may exceed kMaxSamples). Samples are in
+// (kMaxCellSize if none qualifies: then the count may exceed kMaxSamples). A size whose
+// bounding box holds more than 1 << 24 cells is skipped without building its grid (sparse,
+// long shapes); kMaxCellSize is always built. Samples are in
 // cell order z, then y, then x (x fastest). `occupancy` is a dense bitset of solid cells
 // over [cellLo, cellHi) (cell indices, x fastest, then y, then z; bit i of word i / 64).
 struct CollisionShape {
@@ -66,6 +68,9 @@ struct RigidBody {
     std::unique_ptr<voxel::VoxelTree> shape; // body-local voxels (rootLevel <= kMaxObjectRootLevel)
     MassProperties massProps;
     CollisionShape collision;
+    // Tight local voxel bounds [min, max) of the shape (voxel::shapeBounds), cached by
+    // PhysicsScene::addBody so that world bounds need no tree walk per substep.
+    voxel::Aabb localBounds{};
     float invMass = 0.0f;
     mat3 invInertiaLocal{};        // inverse(massProps.inertia)
     // State.

@@ -331,8 +331,9 @@ void printUsage(std::FILE* out) {
                  "                     bodies step at 60 Hz, at most 4 steps a frame, bake when at rest).\n"
                  "                     With --objects N the demo shapes start as a pile above the view\n"
                  "                     centre. Window: O drops a crate ahead, P pauses the bodies\n"
-                 "  --physics-check N  N scripted physics frames (N = 60..3600, needs --physics): a pillar cut\n"
-                 "                     in two, crates beside it; detach, rest, bake, validate and --verify\n"
+                 "  --physics-check N  N scripted physics frames (N = 60..3600, needs --physics, --scene terrain\n"
+                 "                     and --scene-size 256 or more): a pillar cut in two, crates beside it;\n"
+                 "                     detach, rest, bake, validate, voxel count and --verify\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
@@ -1705,7 +1706,12 @@ constexpr int32_t kPillarHeight = 400;
 constexpr int32_t kPillarBury = 4;                 // base: this far below the lowest terrain top of the footprint
 constexpr int32_t kPillarCutHeight = 40;           // the cut's bottom sits this far above the base
 constexpr int32_t kPillarCutThickness = 8;
-constexpr uint32_t kPhysicsCheckCrates = 3;
+constexpr int32_t kPillarGap = 8;                  // voxels between the pillar and the crates (x)
+constexpr uint32_t kPhysicsCheckCrates = 3;       // a row along z, kCrateSize + kCrateGap apart
+constexpr int32_t kCrateGap = 16;
+constexpr float kPhysicsCheckDrop = 40.0f;        // voxels between a crate and the terrain under it
+constexpr float kPhysicsKillDepth = 4096.0f;      // bodies centred this far below groundY are removed
+constexpr uint32_t kNoBody = std::numeric_limits<uint32_t>::max();
 
 // The lowest voxel y of a scene's content (scenes.cpp): the ground for detachIslands and the checks.
 int32_t sceneGroundY(world::SceneKind kind, uint32_t size) {
@@ -1742,15 +1748,26 @@ SurfacePoint viewCentreSurface(const voxel::World& target, const Camera& camera,
     return p;
 }
 
+// A body added by detachToBodies: its id and its solid voxel count.
+struct DetachedBody {
+    uint32_t id = 0;
+    uint64_t voxels = 0;
+};
+
 // Detaches the world pieces disconnected by the edit in [lo, hi) and adds each as a body; then
-// wakes the bodies touching the edit. Returns the number of islands.
-uint32_t detachToBodies(voxel::World& target, physics::PhysicsScene& scene, ivec3 lo, ivec3 hi,
-                        const physics::DetachSettings& detach) {
+// wakes the bodies touching the edit. Returns the bodies added, in island order.
+std::vector<DetachedBody> detachToBodies(voxel::World& target, physics::PhysicsScene& scene, ivec3 lo,
+                                         ivec3 hi, const physics::DetachSettings& detach) {
     std::vector<physics::Island> islands = physics::detachIslands(target, lo, hi, detach);
-    for (physics::Island& island : islands)
-        scene.addBody(std::move(island.shape), vec3(island.origin));
+    std::vector<DetachedBody> bodies;
+    bodies.reserve(islands.size());
+    for (physics::Island& island : islands) {
+        const uint64_t voxels = island.voxels;
+        const uint32_t id = scene.addBody(std::move(island.shape), vec3(island.origin));
+        bodies.push_back({id, voxels});
+    }
     scene.wakeInBox(lo, hi);
-    return static_cast<uint32_t>(islands.size());
+    return bodies;
 }
 
 // --physics --objects N: the N demo shapes as a pile above the view centre. Columns of kPileColumn
@@ -1769,8 +1786,8 @@ void buildPhysicsPile(physics::PhysicsScene& scene, const SurfacePoint& centre, 
 }
 
 // A crate dropped at `origin` (its min corner) with the given velocity (O key).
-void addCrate(physics::PhysicsScene& scene, vec3 origin, vec3 velocity) {
-    scene.addBody(makeDemoShape(0), origin, velocity);
+uint32_t addCrate(physics::PhysicsScene& scene, vec3 origin, vec3 velocity) {
+    return scene.addBody(makeDemoShape(0), origin, velocity);
 }
 
 // Lowest world y of any solid voxel of a body (the lowest corner of its voxels, rotated).
@@ -1831,23 +1848,31 @@ uint64_t countSolidBelow(const voxel::World& target, ivec3 lo, ivec3 hi, int32_t
     return count;
 }
 
-// Totals of a --physics-check run, filled by the frame loop.
+// Totals of a --physics-check run, filled by the setup and the frame loop.
 struct PhysicsCheckRecord {
     int32_t groundY = 0;
-    uint32_t islands = 0;      // detached by the setup cut
-    uint32_t crates = 0;       // dropped by the setup
-    uint64_t bakedBodies = 0;  // bodies baked over the run
-    uint64_t bakedBelow = 0;   // solid voxels below groundY - 1 inside the bake boxes
+    uint32_t islands = 0;                  // detached by the setup cut
+    uint32_t crates = 0;                   // dropped by the setup
+    uint32_t topIsland = kNoBody;          // the pillar top: the cut's largest island
+    std::vector<uint32_t> setupBodies;     // the setup's bodies: the cut's islands, then the crates
+    std::vector<uint32_t> bakedIds;        // ids of the bodies baked over the run (StepStats::baked)
+    uint64_t setupVoxelCount = 0;          // world voxels right after the setup's edits
+    uint64_t bodyVoxels = 0;               // solid voxels of the setup's bodies
+    uint64_t bakedBodies = 0;              // bodies baked over the run
+    uint64_t bakedBelow = 0;               // solid voxels below groundY - 1 inside the bake boxes
+    uint64_t killed = 0;                   // bodies removed by the kill plane
     uint64_t steps = 0;
     double stepMsTotal = 0.0;
 };
 
 // --physics-check setup (before the first frame): a stone pillar on the terrain at the view centre
 // (its footprint's lowest top, buried kPillarBury), a horizontal cut through it kPillarCutHeight
-// above its base (the part above detaches), and kPhysicsCheckCrates crates in a column beside it.
-uint32_t setupPhysicsCheck(voxel::World& target, physics::PhysicsScene& scene,
-                           const physics::DetachSettings& detach, const SurfacePoint& centre,
-                           uint32_t sceneSize) {
+// above its base (the part above detaches), and kPhysicsCheckCrates crates in a row along z on the
+// far side of the pillar (kPillarGap clear of it, kCrateGap apart), each kPhysicsCheckDrop above the
+// highest terrain top under its footprint. Fills the record's setup fields.
+void setupPhysicsCheck(voxel::World& target, physics::PhysicsScene& scene,
+                       const physics::DetachSettings& detach, const SurfacePoint& centre,
+                       uint32_t sceneSize, PhysicsCheckRecord& record) {
     const int32_t cx = static_cast<int32_t>(std::floor(centre.x));
     const int32_t cz = static_cast<int32_t>(std::floor(centre.z));
     float lowestTop = std::numeric_limits<float>::infinity();
@@ -1865,18 +1890,40 @@ uint32_t setupPhysicsCheck(voxel::World& target, physics::PhysicsScene& scene,
     const ivec3 cutLo(cx - kPillarHalf, base + kPillarCutHeight, cz - kPillarHalf);
     const ivec3 cutHi(cx + kPillarHalf, base + kPillarCutHeight + kPillarCutThickness, cz + kPillarHalf);
     target.eraseBox(cutLo, cutHi);
-    const uint32_t islands = detachToBodies(target, scene, cutLo, cutHi, detach);
-
-    // The crates beside the pillar (8 voxels clear of it), a column of drops above the terrain.
-    for (uint32_t i = 0; i < kPhysicsCheckCrates; ++i) {
-        const vec3 origin(static_cast<float>(cx + kPillarHalf + 8), static_cast<float>(base + 100 + 110 * static_cast<int32_t>(i)),
-                          static_cast<float>(cz - 24));
-        addCrate(scene, origin, vec3(0.0f));
+    const std::vector<DetachedBody> islands = detachToBodies(target, scene, cutLo, cutHi, detach);
+    record.islands = static_cast<uint32_t>(islands.size());
+    uint64_t largest = 0;
+    for (const DetachedBody& island : islands) {
+        record.setupBodies.push_back(island.id);
+        record.bodyVoxels += island.voxels;
+        if (island.voxels > largest) {
+            largest = island.voxels;
+            record.topIsland = island.id;
+        }
     }
+    record.setupVoxelCount = target.voxelCount();
+
+    // The crates: a row along z on the +x side of the pillar, kPillarGap clear of it. Each is dropped
+    // from kPhysicsCheckDrop above the highest terrain top of its footprint (corners and centre).
+    const int32_t crateX = cx + kPillarHalf + kPillarGap;
+    const int32_t crateStride = kCrateSize + kCrateGap;
+    for (uint32_t i = 0; i < kPhysicsCheckCrates; ++i) {
+        const int32_t crateZ = cz - kCrateSize / 2 + (static_cast<int32_t>(i) - 1) * crateStride;
+        float top = static_cast<float>(detach.groundY);
+        const float far = static_cast<float>(kCrateSize) - 0.5f;
+        for (const float sx : {0.5f, far, 0.5f * static_cast<float>(kCrateSize)})
+            for (const float sz : {0.5f, far, 0.5f * static_cast<float>(kCrateSize)})
+                top = std::max(top, columnTop(target, static_cast<float>(crateX) + sx,
+                                              static_cast<float>(crateZ) + sz, detach.groundY, sceneSize));
+        const vec3 origin(static_cast<float>(crateX), top + kPhysicsCheckDrop, static_cast<float>(crateZ));
+        const uint64_t voxels = makeDemoShape(0)->stats().voxelCount;
+        record.setupBodies.push_back(addCrate(scene, origin, vec3(0.0f)));
+        record.bodyVoxels += voxels;
+    }
+    record.crates = kPhysicsCheckCrates;
     TV_LOG_INFO("physics-check: pillar %d x %d x %d at (%d, %d), base y %d; cut at y %d..%d, %u island(s), %u crates",
-                2 * kPillarHalf, kPillarHeight, 2 * kPillarHalf, cx, cz, base, cutLo.y, cutHi.y, islands,
-                kPhysicsCheckCrates);
-    return islands;
+                2 * kPillarHalf, kPillarHeight, 2 * kPillarHalf, cx, cz, base, cutLo.y, cutHi.y,
+                record.islands, kPhysicsCheckCrates);
 }
 
 // --physics-check: the bodies at the end of the run and the record of the frames. Passing needs
@@ -1892,6 +1939,43 @@ bool runPhysicsCheck(const AppOptions& options, const voxel::World& target,
     bool passed = true;
     if (record.islands == 0) {
         TV_LOG_ERROR("physics-check: the cut detached no island");
+        passed = false;
+    }
+    const auto baked = [&record](uint32_t id) {
+        return std::find(record.bakedIds.begin(), record.bakedIds.end(), id) != record.bakedIds.end();
+    };
+    if (record.topIsland != kNoBody && !baked(record.topIsland)) {
+        TV_LOG_ERROR("physics-check: the pillar top (body %u) was not baked into the world", record.topIsland);
+        passed = false;
+    }
+    uint32_t unsettled = 0;   // setup bodies neither baked nor asleep (a removed body is not baked)
+    for (uint32_t id : record.setupBodies) {
+        if (baked(id)) continue;
+        const physics::RigidBody* body = scene.body(id);
+        if (!body || body->awake) ++unsettled;
+    }
+    if (unsettled != 0) {
+        TV_LOG_ERROR("physics-check: %u setup bodies neither baked nor asleep", unsettled);
+        passed = false;
+    }
+    // Every voxel of the world is the setup's count plus the bodies' voxels, up to the resampling
+    // of the bakes (2% of the bodies' voxels).
+    const uint64_t voxelsNow = target.voxelCount();
+    const uint64_t expected = record.setupVoxelCount + record.bodyVoxels;
+    const uint64_t drift = voxelsNow > expected ? voxelsNow - expected : expected - voxelsNow;
+    const uint64_t tolerance = record.bodyVoxels / 50;
+    TV_LOG_INFO("physics-check: %llu world voxels, %llu expected (setup %llu + bodies %llu), tolerance %llu",
+                static_cast<unsigned long long>(voxelsNow), static_cast<unsigned long long>(expected),
+                static_cast<unsigned long long>(record.setupVoxelCount),
+                static_cast<unsigned long long>(record.bodyVoxels), static_cast<unsigned long long>(tolerance));
+    if (drift > tolerance) {
+        TV_LOG_ERROR("physics-check: the world's voxel count is off by %llu",
+                     static_cast<unsigned long long>(drift));
+        passed = false;
+    }
+    if (record.killed != 0) {
+        TV_LOG_ERROR("physics-check: %llu bodies removed by the kill plane",
+                     static_cast<unsigned long long>(record.killed));
         passed = false;
     }
     uint32_t total = 0;
@@ -2176,6 +2260,9 @@ AppOptions parseOptions(int argc, char** argv) {
     if (opts.physicsCheck != 0) {
         if (!opts.physics)
             usageError("--physics-check requires --physics");
+        // The pillar (48 x 400 x 48) and the crates are sized for the terrain patch: 256 voxels or more.
+        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain) || opts.sceneSize < 256)
+            usageError("--physics-check needs --scene terrain and --scene-size of at least 256");
         if (framesGiven && opts.frames != opts.physicsCheck)
             usageError("--physics-check " + std::to_string(opts.physicsCheck) + " needs --frames " +
                        std::to_string(opts.physicsCheck) + ", got " + std::to_string(opts.frames));
@@ -2184,8 +2271,12 @@ AppOptions parseOptions(int argc, char** argv) {
         if (opts.objects != 0)
             TV_LOG_WARN("--objects is ignored with --physics-check (its bodies are the setup's)");
     }
-    if (opts.physics && opts.physicsCheck == 0 && modes != 0)
+    // Physics runs in the window, under --verify and under --physics-check; every other check
+    // turns it off.
+    if (opts.physics && opts.physicsCheck == 0 && modes != 0 && !opts.verify)
         TV_LOG_WARN("--physics is interactive: it is ignored with the other checks");
+    if (opts.physics && opts.objectsStill)
+        TV_LOG_WARN("--objects-still is ignored with --physics (the bodies replace the demo objects)");
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
     if (tileGiven && opts.cacheReference == 0)
@@ -2588,7 +2679,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // M9 rigid bodies (--physics, --physics-check; docs/PLAN.md §6.3). The scene's bodies live
     // next to the world: interactive edits detach the pieces they disconnect into bodies, the
     // bodies step in the frame before the commit (so their bakes are committed in that frame) and
-    // are drawn as the frame's objects. A removed body's shape leaves the GPU pool when it dies.
+    // are drawn as the frame's objects. A removed body's shape leaves the GPU pool at the step that
+    // removes it (takeRetiredShapes, then forget).
     physics::PhysicsScene physicsScene;
     physics::DetachSettings detachSettings;
     detachSettings.groundY = sceneGroundY(sceneKind, options.sceneSize);
@@ -2599,6 +2691,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         detachSettings.anchorLo = ivec3(32768 - half, 0, 32768 - half);
         detachSettings.anchorHi = ivec3(32768 + half, INT32_MAX, 32768 + half);
     }
+    // Bodies that fall far below the scene are removed (StepStats::killed).
+    physicsScene.settings().killY = static_cast<float>(detachSettings.groundY) - kPhysicsKillDepth;
     PhysicsCheckRecord physicsRecord;
     physicsRecord.groundY = detachSettings.groundY;
     std::vector<voxel::SceneObject> bodyObjects; // the frame's bodies (sceneObjects)
@@ -2606,13 +2700,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     bool physicsPaused = false;                  // P (interactive)
     physics::StepStats lastStep;
     double lastStepMs = 0.0;
+    bool bakedThisFrame = false;                 // a step of the current frame baked a body
     if (physicsOn) {
         if (physicsChecking) {
             const SurfacePoint centre = viewCentreSurface(voxelWorld, camera, detachSettings.groundY,
                                                           options.sceneSize);
-            physicsRecord.islands = setupPhysicsCheck(voxelWorld, physicsScene, detachSettings, centre,
-                                                      options.sceneSize);
-            physicsRecord.crates = kPhysicsCheckCrates;
+            setupPhysicsCheck(voxelWorld, physicsScene, detachSettings, centre, options.sceneSize,
+                              physicsRecord);
         } else if (options.objects != 0) {
             buildPhysicsPile(physicsScene,
                              viewCentreSurface(voxelWorld, camera, detachSettings.groundY, options.sceneSize),
@@ -2627,11 +2721,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         lastStepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stepStart).count();
         ++physicsRecord.steps;
         physicsRecord.stepMsTotal += lastStepMs;
+        physicsRecord.killed += lastStep.killed.size();
         if (!lastStep.baked.empty()) {
+            // The scene wakes the bodies over the bake boxes itself (physics/scene.hpp).
+            bakedThisFrame = true;
             physicsRecord.bakedBodies += lastStep.baked.size();
+            physicsRecord.bakedIds.insert(physicsRecord.bakedIds.end(), lastStep.baked.begin(),
+                                          lastStep.baked.end());
             physicsRecord.bakedBelow += countSolidBelow(voxelWorld, lastStep.bakedLo, lastStep.bakedHi,
                                                         detachSettings.groundY - 1);
-            physicsScene.wakeInBox(lastStep.bakedLo, lastStep.bakedHi);
         }
         for (const auto& shape : physicsScene.takeRetiredShapes())
             objectPool.forget(shape.get(), frameNumber);
@@ -2799,6 +2897,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // M9: the bodies step before the commit, so this frame's commit includes their bakes.
         // Interactive: wall-clock steps (the frame times accumulated, at most
         // kPhysicsMaxStepsPerFrame a frame); physics-check: exactly one step per frame.
+        bakedThisFrame = false;
         if (physicsOn) {
             if (physicsChecking) {
                 stepPhysics();
@@ -2823,8 +2922,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             commitOptions.maxChunks = options.editBudget;
             commitOptions.now = std::chrono::duration<double>(now - startTime).count();
             commitOptions.settleSeconds = options.editSettleMs * 0.001;
-            // --physics-check: every commit completes, so the last frame's world is clean.
-            commitOptions.wait = physicsChecking;
+            // --physics-check: every commit completes, so the last frame's world is clean. A frame whose
+            // step baked a body waits too: the baked voxels show in the frame the body disappears.
+            commitOptions.wait = physicsChecking || bakedThisFrame;
             const auto commitStart = std::chrono::steady_clock::now();
             const voxel::CommitResult commit = voxelWorld.commit(commitOptions);
             const auto updateStart = std::chrono::steady_clock::now();
