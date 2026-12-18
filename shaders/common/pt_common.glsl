@@ -90,6 +90,17 @@ vec3 tvPrimaryMissRadiance(TvFrameUniforms f, vec3 d) {
     return inSun ? sky + f.sunRadiance : sky;
 }
 
+// Half-precision store rule (render/denoise.hpp): 0 for a non-finite channel, else clamped to
+// the half range. Every value written to an RGBA16F image or packed into half is passed
+// through this.
+vec3 tvHalfSafe(vec3 c) {
+    vec3 r;
+    for (int a = 0; a < 3; ++a) {
+        r[a] = (isnan(c[a]) || isinf(c[a])) ? 0.0 : clamp(c[a], 0.0, 65504.0);
+    }
+    return r;
+}
+
 float tvMisPower(float a, float b) {
     float a2 = a * a;
     float b2 = b * b;

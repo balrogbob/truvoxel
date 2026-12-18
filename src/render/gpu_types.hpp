@@ -21,10 +21,12 @@ enum class DebugView : uint32_t {
     Material = 4,// flat albedo, no lighting
     VoxelId = 5, // hashed colour per voxel (shows the 2.5 mm grid)
     Face = 6,    // face normal (axis colour) * 0.5 + 0.5
-    PathTraced = 7, // M4 path tracer (pathtrace.comp), accumulated while the view is still
+    PathTraced = 7, // path tracer with temporal reuse, denoiser and TAA (M4/M5)
+    History = 8,    // path-traced history length per pixel: n / historyCap as a heat map
+                    // (0 blue .. cap red; misses black)
 };
-inline constexpr uint32_t kDebugViewCount = 8;
-const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path"
+inline constexpr uint32_t kDebugViewCount = 9;
+const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path", "history"
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
@@ -59,8 +61,8 @@ struct FrameUniforms {
     vec3 skyGround;        // radiance of directions below the horizon
     float lightTotalPower; // sum of luminance(emission) over the light list (> 0 if lightCount)
     uint32_t seed;         // RNG stream: 0 for the GPU renderer, other values for references
-    uint32_t reserved0;
-    uint32_t reserved1;
+    float jitterX;         // sub-pixel offset of every primary ray this frame, in pixels, in
+    float jitterY;         // [-0.5, 0.5) (TAA; 0 when TAA is off); see the camera ray formula
     uint32_t reserved2;
 };
 static_assert(sizeof(FrameUniforms) == 192);
@@ -72,7 +74,8 @@ static_assert(offsetof(FrameUniforms, debugView) == 80);
 
 // Camera ray for pixel (px, py), identical (operation for operation) to tvCameraRay in
 // shaders/common/camera.glsl:
-//   ndcX = ((px + 0.5) * invWidth) * 2 - 1;   ndcY = 1 - ((py + 0.5) * invHeight) * 2
+//   ndcX = (((px + 0.5) + jitterX) * invWidth) * 2 - 1;
+//   ndcY = 1 - (((py + 0.5) + jitterY) * invHeight) * 2
 // (multiplications only: they are correctly rounded on every Vulkan implementation, whereas
 // division may be off by 2.5 ulp; invWidth/invHeight are computed once on the CPU)
 //   dir  = forward + right * (ndcX * tanHalfFovY * aspect) + up * (ndcY * tanHalfFovY)
@@ -110,21 +113,27 @@ struct PrimaryPush {
     uint64_t attrs;        // voxel::VoxelAttr[] (4 B each)
     uint64_t hashTable;    // uint64_t[hashMask + 1]; see hashSlotValue
     uint64_t stats;        // FrameStats*
+    uint64_t visibilityCopy; // VisibilityTexel[width * height]: the same texel is also written
+                           // here (persistent, read as "previous visibility" next frame);
+                           // 0 = do not write
     uint32_t visibility;   // storage image index (R32G32B32A32_UINT, render size)
     uint32_t rootLevel;
     uint32_t hashMask;     // capacity - 1 (capacity is a power of two)
     uint32_t reserved;
 };
-static_assert(sizeof(PrimaryPush) == 56);
+static_assert(sizeof(PrimaryPush) == 64);
 
-// Push constants of shaders/shade.comp. 24 bytes.
+// Push constants of shaders/shade.comp. 40 bytes.
 struct ShadePush {
     uint64_t frame;        // FrameUniforms*
     uint64_t materials;    // GpuMaterial[kMaxMaterials]
+    uint64_t history;      // GpuHistory[width * height] (History view only; else any address)
     uint32_t visibility;   // storage image index (read)
     uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written)
+    float historyCap;      // History view: n / historyCap is the heat-map value
+    uint32_t reserved;
 };
-static_assert(sizeof(ShadePush) == 24);
+static_assert(sizeof(ShadePush) == 40);
 
 // Emissive-voxel light list entry with its alias-table column (render/light_list.hpp). 16 bytes.
 // Selecting a light: i = min(uint(u0 * count), count - 1); i = (u1 < aliasProb) ? i : aliasIndex.
@@ -137,25 +146,73 @@ struct GpuLight {
 };
 static_assert(sizeof(GpuLight) == 16);
 
-// Push constants of shaders/pathtrace.comp. 80 bytes.
+// Per-pixel path-tracing history (M5): running estimate of the pixel's radiance. 20 bytes,
+// scalar layout. n is a float because reprojected history is a bilinear blend of up to four
+// previous pixels (see render/reprojection.hpp); with a still camera it stays an integer.
+struct GpuHistory {
+    vec3 mean;   // running mean of the samples (radiance)
+    float lum2;  // running mean of luminance(sample)^2
+    float n;     // effective sample count (0 = no history), <= historyCap
+};
+static_assert(sizeof(GpuHistory) == 20);
+
+// Push constants of shaders/pathtrace.comp. 96 bytes.
+// Per pixel: gather the previous history (reprojection.hpp: same pixel when kPtSameCamera,
+// bilinear reprojection otherwise, nothing when kPtResetHistory or !kPtHavePrev), then if
+// kPtTraceSample add one sample x: n' = min(n + 1, historyCap); mean' = mean + (x - mean) / n';
+// lum2' = lum2 + (lum(x)^2 - lum2) / n' (without kPtTraceSample: n' = n, unchanged values).
+// Write GpuHistory to historyCur and mean' to `output`.
 struct PathTracePush {
-    uint64_t frame;        // FrameUniforms*
+    uint64_t frame;        // FrameUniforms* (this frame; the previous frame's copy follows it)
+    uint64_t prevFrame;    // FrameUniforms* of the previous path-traced frame
     uint64_t nodes;        // voxel::Node[]
     uint64_t attrs;        // voxel::VoxelAttr[]
     uint64_t materials;    // GpuMaterial[kMaxMaterials]
     uint64_t lights;       // GpuLight[lightCount] (any valid address when lightCount == 0)
-    uint64_t accum;        // vec4[width * height]: rgb = sum of samples, w = sum of luminance^2
+    uint64_t historyPrev;  // GpuHistory[width * height], previous frame's (read)
+    uint64_t historyCur;   // GpuHistory[width * height], this frame's (written)
+    uint64_t prevVisibility; // VisibilityTexel[width * height] of the previous frame
     uint32_t visibility;   // storage image index (read)
-    uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written: accum.rgb / n)
+    uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written: mean')
     uint32_t rootLevel;
-    uint32_t flags;        // kPtTraceSample | kPtResetAccum
-    uint32_t sampleIndex;  // index of the sample traced this frame (0 after a reset)
-    float invSampleCount;  // 1 / samples in the accumulation after this frame
+    uint32_t flags;        // kPt* below
+    uint32_t sampleIndex;  // traced frames since the last history reset (RNG stream index)
+    float historyCap;      // >= 1
+};
+static_assert(sizeof(PathTracePush) == 96);
+inline constexpr uint32_t kPtTraceSample = 1u;  // trace one sample per pixel and add it
+inline constexpr uint32_t kPtResetHistory = 2u; // ignore all previous history (n starts at 0)
+inline constexpr uint32_t kPtSameCamera = 4u;   // camera unchanged except jitter: no reprojection
+inline constexpr uint32_t kPtHavePrev = 8u;     // historyPrev/prevVisibility/prevFrame are valid
+
+// Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
+// remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.
+struct DenoisePush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t materials;    // GpuMaterial[kMaxMaterials]
+    uint64_t history;      // GpuHistory[width * height] of this frame (prep reads it)
+    uint32_t visibility;   // storage image index (read)
+    uint32_t input;        // storage image index (atrous, remodulate: RGBA32F illum + variance)
+    uint32_t output;       // storage image index (prep, atrous: RGBA32F; remodulate: RGBA16F)
+    uint32_t step;         // atrous: tap spacing in pixels (1, 2, 4, 8, 16)
     uint32_t reserved[2];
 };
-static_assert(sizeof(PathTracePush) == 80);
-inline constexpr uint32_t kPtTraceSample = 1u; // trace one sample per pixel and add it
-inline constexpr uint32_t kPtResetAccum = 2u;  // overwrite the accumulation instead of adding
+static_assert(sizeof(DenoisePush) == 48);
+
+// Push constants of shaders/taa.comp (render/denoise.hpp). 64 bytes.
+struct TaaPush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t prevFrame;    // FrameUniforms* of the previous frame
+    uint64_t historyIn;    // uvec2[width * height]: previous TAA output, packHalf2x16 (rg, ba)
+    uint64_t historyOut;   // uvec2[width * height]: this frame's output (written)
+    uint32_t visibility;   // storage image index (read)
+    uint32_t current;      // storage image index (RGBA16F colour of this frame, read)
+    uint32_t output;       // storage image index (RGBA16F hdr, written)
+    uint32_t flags;        // kTaaHavePrev
+    uint32_t reserved[4];
+};
+static_assert(sizeof(TaaPush) == 64);
+inline constexpr uint32_t kTaaHavePrev = 1u; // historyIn and prevFrame are valid
 
 // Visibility buffer texel (R32G32B32A32_UINT), one per pixel:
 //   x = voxel.x | voxel.y << 16

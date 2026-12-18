@@ -95,6 +95,8 @@ add_library(tv_scene STATIC
     src/render/light_list.cpp
     src/render/path_reference.cpp
     src/render/pt_compare.cpp
+    src/render/reprojection.cpp
+    src/render/denoise.cpp
     src/world/scenes.cpp
 )
 find_package(Threads REQUIRED)
@@ -153,6 +155,10 @@ tv_add_shaders(TARGET truvoxel
         shaders/primary.comp
         shaders/shade.comp
         shaders/pathtrace.comp
+        shaders/denoise_prep.comp
+        shaders/atrous.comp
+        shaders/remodulate.comp
+        shaders/taa.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -173,6 +179,8 @@ if(BUILD_TESTING)
         tests/pt_common_test.cpp
         tests/path_reference_test.cpp
         tests/light_list_test.cpp
+        tests/reprojection_test.cpp
+        tests/denoise_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
@@ -223,6 +231,34 @@ if(BUILD_TESTING)
              --pt-reference 128)
     add_test(NAME gpu_pt_terrain COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
              --pt-reference 64)
+
+    # M5: history kept on surfaces still in view after a small camera move and reset where
+    # surfaces are newly revealed (terrain: relief; box: blocks occluding the walls); the
+    # denoiser lowers the error of a 4-spp image against a converged CPU reference without
+    # biasing it.
+    add_test(NAME gpu_temporal_terrain COMMAND truvoxel ${_pt_common} --scene terrain
+             --scene-size 256 --temporal-check)
+    add_test(NAME gpu_temporal_box COMMAND truvoxel ${_pt_common} --scene box --scene-size 128
+             --temporal-check)
+    add_test(NAME gpu_denoise_box COMMAND truvoxel ${_pt_common} --scene box --scene-size 128
+             --denoise-check 4)
+    # Terrain has sub-pixel shading structure the edge-stopping filter must keep, so its test
+    # only asks for "helps, does no harm" (ratio 0.9); lights: wide sun, emitters, 3 bounces.
+    # The fresh history (--denoise-check 1: n = 3) must not be made worse than the raw estimate.
+    add_test(NAME gpu_denoise_terrain COMMAND truvoxel ${_pt_common} --scene terrain
+             --scene-size 256 --denoise-check 4 --denoise-check-ratio 0.9)
+    add_test(NAME gpu_denoise_terrain_fresh COMMAND truvoxel ${_pt_common} --scene terrain
+             --scene-size 256 --denoise-check 1 --denoise-check-ratio 1.0)
+    add_test(NAME gpu_denoise_lights COMMAND truvoxel ${_pt_common} --scene lights
+             --scene-size 128 --denoise-check 4 --bounces 3 --sun-size 3)
+    # TAA: the sun (radiance above the half-float range) stays clamped, never zeroed or
+    # non-finite, in the hdr image and the TAA history while the camera turns towards it.
+    # The sun disk (0.115 degrees) must cover whole pixels for the check to see it: 640x360.
+    add_test(NAME gpu_taa_check COMMAND truvoxel --render-size 640x360 --validation --scene terrain --scene-size 256
+             --taa-check)
+    set_tests_properties(gpu_temporal_terrain gpu_temporal_box gpu_denoise_box
+                         gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
+                         gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_pt_furnace gpu_pt_furnace_b4 gpu_pt_box gpu_pt_terrain gpu_pt_lights
                          PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

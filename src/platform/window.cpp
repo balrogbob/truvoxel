@@ -36,9 +36,12 @@ int glfwKeyFor(Key key) {
     case Key::Num6: return GLFW_KEY_6;
     case Key::Num7: return GLFW_KEY_7;
     case Key::Num8: return GLFW_KEY_8;
+    case Key::Num9: return GLFW_KEY_9;
     case Key::F1: return GLFW_KEY_F1;
     case Key::F2: return GLFW_KEY_F2;
     case Key::F12: return GLFW_KEY_F12;
+    case Key::F5: return GLFW_KEY_F5;
+    case Key::F6: return GLFW_KEY_F6;
     case Key::Count: break;
     }
     return GLFW_KEY_UNKNOWN;

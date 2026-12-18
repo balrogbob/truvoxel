@@ -1,0 +1,127 @@
+#version 460
+
+// Denoise prep (src/render/denoise.hpp): demodulates this frame's path-tracing history into
+// illumination and a variance estimate, one RGBA32F texel per pixel: (illum, var).
+// Sky and face-0 pixels get the sentinel (0, 0, 0, -1), which later passes never filter.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/camera.glsl"
+#include "common/pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::DenoisePush in src/render/gpu_types.hpp (48 bytes, scalar layout).
+// The fields inImage and outImage are named so because `input` and `output` are reserved.
+layout(push_constant, scalar) uniform DenoisePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t history;    // TvHistory[width * height] of this frame (read by prep)
+    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
+    uint inImage;        // storage image index (RGBA32F, unused by prep)
+    uint outImage;       // storage image index (RGBA32F, written)
+    uint step;           // unused by prep
+    uint reserved[2];
+} pc;
+
+// Same helpers as atrous.comp.
+vec3 tvHitPointAt(TvFrameUniforms f, uvec2 pixel, float t) {
+    vec3 origin;
+    vec3 dir;
+    tvCameraRay(f, pixel, origin, dir);
+    precise vec3 scaled = dir * t;
+    precise vec3 p = origin + scaled;
+    return p;
+}
+
+float tvPixelFootprintAt(TvFrameUniforms f, float distance) {
+    precise float fp = 2.0 * f.tanHalfFovY * distance * f.invHeight;
+    return fp;
+}
+
+// A pixel takes part in the filter when it hit a voxel with a non-zero face normal.
+bool shadingHit(uvec4 v) {
+    return tvVisHit(v) && ((v.y >> 16) & 7u) != 0u;
+}
+
+// Demodulated illumination of a history entry: (mean - Le) / albedo, per channel, clamped
+// at zero.
+vec3 demodulated(TvHistory h, TvMaterial m) {
+    return max(vec3(0.0), (h.mean - m.emission) / max(m.albedo, vec3(0.001)));
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const int width = int(f.width);
+    const int height = int(f.height);
+    if (pixel.x >= width || pixel.y >= height)
+        return;
+
+    const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], pixel);
+    if (!shadingHit(vis)) {
+        imageStore(tvImages2D[pc.outImage], pixel, vec4(0.0, 0.0, 0.0, -1.0));
+        return;
+    }
+
+    const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
+    const TvMaterial material = TvMaterialRef(pc.materials).m[mat];
+    const TvHistory h = TvHistoryRef(pc.history).h[uint(pixel.y) * f.width + uint(pixel.x)];
+    const vec3 illum = demodulated(h, material);
+    const float albedoLum = max(tvLuminance(material.albedo), 0.001);
+
+    float var;
+    if (h.n >= 4.0) {
+        // Variance of the mean: shrinks as the history grows.
+        const float meanLum = tvLuminance(h.mean);
+        var = max(0.0, h.lum2 - meanLum * meanLum) / h.n / (albedoLum * albedoLum);
+    } else {
+        // Too little history: bilateral spatial estimate over the 7x7 hit neighbourhood that
+        // shares this pixel's face normal. Taps are weighted by the a-trous edge stops of the
+        // centre (wn * wp); the variance is divided by 4 so the fresh filter does not overblur
+        // (measured on the terrain fresh-history check: ratio 1.20 unweighted, 1.13 on 3x3,
+        // 0.91 with this variant).
+        const ivec3 face = tvVisNormal(vis);
+        const vec3 nP = tvShadingNormal(tvVisStoredNormal(vis), face);
+        precise vec3 pP = tvHitPointAt(f, uvec2(pixel), tvVisT(vis));
+        const float fpP = tvPixelFootprintAt(f, length(pP - f.cameraPosition));
+        float m1 = 0.0;
+        float m2 = 0.0;
+        float wsum = 0.0;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                const ivec2 q = pixel + ivec2(dx, dy);
+                if (q.x < 0 || q.y < 0 || q.x >= width || q.y >= height)
+                    continue;
+                const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
+                if (!shadingHit(qv) || tvVisNormal(qv) != face)
+                    continue;
+                const uint qm = min(tvVisMaterial(qv), TV_MAX_MATERIALS - 1u);
+                const TvMaterial qMaterial = TvMaterialRef(pc.materials).m[qm];
+                const TvHistory qh = TvHistoryRef(pc.history).h[uint(q.y) * f.width + uint(q.x)];
+                const float l = tvLuminance(demodulated(qh, qMaterial));
+                float w = 1.0;
+                if (dx != 0 || dy != 0) {
+                    const vec3 nQ = tvShadingNormal(tvVisStoredNormal(qv), tvVisNormal(qv));
+                    precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qv));
+                    const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
+                    const float wp = exp(-abs(dot(nP, pQ - pP)) / (fpP + 1e-3));
+                    w = wn * wp;
+                }
+                m1 += w * l;
+                m2 += w * l * l;
+                wsum += w;
+            }
+        }
+        m1 /= wsum;
+        m2 /= wsum;
+        var = max(0.0, m2 - m1 * m1) / 4.0;
+    }
+
+    imageStore(tvImages2D[pc.outImage], pixel, vec4(illum, var));
+}

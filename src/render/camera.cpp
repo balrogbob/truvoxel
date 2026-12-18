@@ -46,10 +46,11 @@ void fillCameraUniforms(const Camera& camera, uint32_t width, uint32_t height, F
 }
 
 voxel::Ray cameraRay(const FrameUniforms& frame, uint32_t px, uint32_t py) {
+    // Jitter (TAA) moves the sample inside the pixel; the pixel centre is at +0.5.
     const float ndcX =
-        ((static_cast<float>(px) + 0.5f) * frame.invWidth) * 2.0f - 1.0f;
+        (((static_cast<float>(px) + 0.5f) + frame.jitterX) * frame.invWidth) * 2.0f - 1.0f;
     const float ndcY =
-        1.0f - ((static_cast<float>(py) + 0.5f) * frame.invHeight) * 2.0f;
+        1.0f - (((static_cast<float>(py) + 0.5f) + frame.jitterY) * frame.invHeight) * 2.0f;
     const float sx = ndcX * frame.tanHalfFovY * frame.aspect;
     const float sy = ndcY * frame.tanHalfFovY;
     const vec3 d = (frame.cameraForward + frame.cameraRight * sx) + frame.cameraUp * sy;

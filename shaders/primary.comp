@@ -17,13 +17,14 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// Must match tv::PrimaryPush (src/render/gpu_types.hpp), scalar layout, 56 bytes.
+// Must match tv::PrimaryPush (src/render/gpu_types.hpp), scalar layout, 64 bytes.
 layout(push_constant, scalar) uniform PrimaryPush {
     uint64_t frame;      // TvFrameUniforms*
     uint64_t nodes;      // voxel::Node[]
     uint64_t attrs;      // voxel::VoxelAttr[]
     uint64_t hashTable;  // uint64_t[hashMask + 1]; slot value = tvHashSlotValue (see gpu_types.hpp)
     uint64_t stats;      // TvFrameStats*
+    uint64_t visibilityCopy; // TvVisBufRef: persistent copy of the texels; 0 = do not write
     uint visibility;     // tvUImages2D index (render size, R32G32B32A32_UINT)
     uint rootLevel;
     uint hashMask;       // capacity - 1
@@ -69,8 +70,12 @@ void main() {
         const TvHit hit = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), pc.rootLevel,
                                      origin, dir, TV_FAR);
 
-        imageStore(tvUImages2D[pc.visibility], ivec2(pixel),
-                   tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.steps, hit.t, hit.attr));
+        const uvec4 texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.steps, hit.t,
+                                             hit.attr);
+        imageStore(tvUImages2D[pc.visibility], ivec2(pixel), texel);
+        if (pc.visibilityCopy != 0ul) {
+            TvVisBufRef(pc.visibilityCopy).v[pixel.y * frame.width + pixel.x] = texel;
+        }
 
         if (counting) {
             if (hit.hit) {

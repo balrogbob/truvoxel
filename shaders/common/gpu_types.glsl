@@ -15,6 +15,7 @@
 #define TV_VIEW_VOXEL_ID 5u
 #define TV_VIEW_FACE 6u
 #define TV_VIEW_PATH 7u
+#define TV_VIEW_HISTORY 8u
 
 #define TV_MAX_MATERIALS 256u
 
@@ -46,8 +47,8 @@ struct TvFrameUniforms {
     vec3 skyGround;
     float lightTotalPower;
     uint seed;
-    uint reserved0;
-    uint reserved1;
+    float jitterX;
+    float jitterY;
     uint reserved2;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
@@ -102,8 +103,28 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tv
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvAccumRef {
     vec4 v[];
 };
+// GpuHistory (see gpu_types.hpp).
+struct TvHistory {
+    vec3 mean;
+    float lum2;
+    float n;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TvHistoryRef {
+    TvHistory h[];
+};
+// Persistent copy of a frame's visibility texels.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvVisBufRef {
+    uvec4 v[];
+};
+// TAA history: packHalf2x16(rg), packHalf2x16(ba) per pixel.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvTaaRef {
+    uvec2 c[];
+};
 #define TV_PT_TRACE_SAMPLE 1u
-#define TV_PT_RESET_ACCUM 2u
+#define TV_PT_RESET_HISTORY 2u
+#define TV_PT_SAME_CAMERA 4u
+#define TV_PT_HAVE_PREV 8u
+#define TV_TAA_HAVE_PREV 1u
 
 // Visibility texel packing (see gpu_types.hpp).
 uint tvEncodeFace(ivec3 n) {

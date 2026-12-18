@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "platform/window.hpp"
 #include "render/camera.hpp"
 #include "render/debug_text.hpp"
+#include "render/denoise.hpp"
 #include "render/graph.hpp"
 #include "render/gpu_types.hpp"
 #include "render/light_list.hpp"
@@ -64,8 +66,27 @@ constexpr uint32_t kPtMinRenderSide = 8;    // --pt-reference: smallest render w
 constexpr uint32_t kPtMinReferenceSpp = 16; // --pt-reference N and --pt-reference-spp M minimum
 constexpr double kMinSunSizeDeg = 0.115;    // --sun-size: 0.002 rad
 constexpr double kMaxSunSizeDeg = 11.4;     // --sun-size: 0.2 rad (about)
+constexpr uint32_t kMaxHistory = 65535;     // --history N (samples per pixel)
+constexpr uint32_t kTemporalMoveFrame = 16; // --temporal-check: the still camera moves here
+constexpr uint32_t kTemporalMinFrames = kTemporalMoveFrame + 1;
+constexpr uint32_t kTemporalDefaultFrames = kTemporalMinFrames + 2;
+constexpr double kTemporalMoveFraction = 0.02; // step along the camera's right vector, x scene size
+constexpr double kTemporalYawDeg = 1.0;
+constexpr uint32_t kDenoiseMinFrames = 1;      // --denoise-check N
+constexpr uint32_t kDenoiseMaxFrames = 64;
+constexpr uint32_t kDenoiseExtraFrames = 2;    // --denoise-check: N + 2 frames (history n = N + 2)
+constexpr uint32_t kDenoiseReferenceSpp = 256; // CPU reference samples unless --pt-reference-spp
+constexpr double kDenoiseRatioMin = 0.05;      // --denoise-check-ratio
+constexpr double kDenoiseRatioMax = 1.0;
+constexpr uint32_t kTaaCheckFrames = 12;       // --taa-check default frames
+constexpr uint32_t kTaaCheckMinFrames = 8;
+constexpr uint32_t kTaaCheckTurnFrame = 4;     // the camera turns from this frame on
+constexpr double kTaaCheckYawDeg = 0.25;       // per frame
+constexpr double kTaaCheckSunSizeDeg = kMinSunSizeDeg; // smallest disk: radiance about 2.4e5
+constexpr float kTaaCheckSunMin = 1000.0f;     // an hdr pixel this bright shows the sun in view
+constexpr float kHalfMax = 65504.0f;
 
-static_assert(kDebugViewCount <= 8, "the debug views are bound to the keys 1..8");
+static_assert(kDebugViewCount <= 9, "the debug views are bound to the keys 1..9");
 
 // Must match the push-constant block in shaders/present.frag (std430; textCells at offset 8).
 struct PresentPush {
@@ -98,7 +119,9 @@ struct FrameSync {
                  "                [--count | --no-count] [--exposure X] [--verify]\n"
                  "                [--verify-stride N] [--screenshot PATH] [--bounces N] [--spp N]\n"
                  "                [--sun AZ,EL] [--sun-size DEG] [--pt-reference N]\n"
-                 "                [--pt-reference-spp M] [--help]\n");
+                 "                [--pt-reference-spp M] [--denoise on|off] [--taa on|off]\n"
+                 "                [--history N] [--temporal-check | --denoise-check N\n"
+                 "                [--denoise-check-ratio R] | --taa-check] [--help]\n");
     std::exit(2);
 }
 
@@ -115,8 +138,8 @@ void printUsage(std::FILE* out) {
                  "                     total (default: the swapchain size)\n"
                  "  --scene NAME       terrain, blobs, spheres, box or furnace (default terrain)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048)\n"
-                 "  --view NAME        shaded, normal, depth, steps, material, voxel, face or path\n"
-                 "                     (default path)\n"
+                 "  --view NAME        shaded, normal, depth, steps, material, voxel, face, path or\n"
+                 "                     history (default path; keys 1-9 at runtime)\n"
                  "  --camera SPEC      x,y,z,yawDegrees,pitchDegrees, overriding the scene's view\n"
                  "  --count            count unique visible voxels on the GPU (default off; Tab toggles)\n"
                  "  --no-count         do not count unique visible voxels\n"
@@ -133,19 +156,45 @@ void printUsage(std::FILE* out) {
                  "                     elevation -90..90 (default: the built-in direction)\n"
                  "  --sun-size DEG     sun disk angular radius, 0.115..11.4 degrees; 0 = default\n"
                  "                     (about 0.573, i.e. 0.01 rad)\n"
-                 "  --pt-reference N   path-trace N spp (implies --view path and --spp N), then compare the\n"
-                 "                     accumulation with the CPU reference and exit 1 on failure; 16..%u.\n"
-                 "                     The first 3 frames use the sun azimuth turned by 90 degrees, so the\n"
-                 "                     switch to the real sun must reset the accumulation. --frames defaults\n"
-                 "                     to N + 3 + 2 and must be at least N + 3 + 1; needs a render size of\n"
-                 "                     at least 8x8; camera input is ignored; not combinable with --verify\n"
+                 "  --denoise on|off   path tracer denoiser (default on; F5 toggles)\n"
+                 "  --taa on|off       path tracer TAA and sub-pixel jitter (default on; F6 toggles)\n"
+                 "  --history N        history cap: samples per pixel kept by the path tracer, 1..%u\n"
+                 "                     (default 512)\n"
+                 "  --pt-reference N   path-trace N spp (implies --view path, --spp N, --denoise off, --taa\n"
+                 "                     off and a history cap of at least N), then compare the accumulation\n"
+                 "                     with the CPU reference and exit 1 on failure; 16..%u. The first 3\n"
+                 "                     frames use the sun azimuth turned by 90 degrees, so the switch to the\n"
+                 "                     real sun must reset the accumulation. --frames defaults to N + 3 + 2\n"
+                 "                     and must be at least N + 3 + 1; needs a render size of at least 8x8;\n"
+                 "                     camera input is ignored\n"
                  "  --pt-reference-spp M  CPU reference samples per pixel, 16..%u (default N; needs\n"
-                 "                     --pt-reference)\n"
+                 "                     --pt-reference or --denoise-check)\n"
+                 "  --temporal-check   path view, TAA off; the camera moves right by 0.02 x scene size and\n"
+                 "                     turns 1 degree at frame %u, then the history reuse is checked against\n"
+                 "                     the previous camera; exit 1 on failure. --frames defaults to %u and\n"
+                 "                     must be at least %u\n"
+                 "  --denoise-check N  path view, denoise on, TAA off: N still frames, then the raw history\n"
+                 "                     and the denoised image are compared with a CPU reference (seed\n"
+                 "                     0x5EED0001, --pt-reference-spp samples, default 256); N %u..%u;\n"
+                 "                     --frames defaults to N + 2 and must be N + 2 (the history holds\n"
+                 "                     N + 2 samples); exit 1 on failure\n"
+                 "  --denoise-check-ratio R  limit of the denoised RMSE relative to the raw RMSE,\n"
+                 "                     0.05..1.0 (default 0.6); needs --denoise-check; exit 1 on failure\n"
+                 "  --taa-check        path view, denoise and TAA on, --sun-size 0.115, the camera at the\n"
+                 "                     scene's position looking at the sun and turning 0.25 degrees per\n"
+                 "                     frame from frame %u on; --frames defaults to %u and must be at\n"
+                 "                     least %u; the hdr image and the TAA history must be finite,\n"
+                 "                     non-negative, at most 65504, and some hdr pixel must exceed 1000; exit 1\n"
+                 "                     on failure\n"
+                 "  --verify, --pt-reference, --temporal-check, --denoise-check and --taa-check are\n"
+                 "                     mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
                  kMaxExposure, kVerifyFrames, kMaxDimension, kVerifyFrames, kMaxBounces,
-                 kMaxPtSamples, kMaxPtSamples, kMaxPtSamples);
+                 kMaxPtSamples, kMaxHistory, kMaxPtSamples, kMaxPtSamples, kTemporalMoveFrame,
+                 kTemporalDefaultFrames, kTemporalMinFrames, kDenoiseMinFrames, kDenoiseMaxFrames,
+                 kTaaCheckTurnFrame, kTaaCheckFrames, kTaaCheckMinFrames);
 }
 
 // The next argument is the value of `flag`. A value may not start with "--": a missing value is
@@ -198,6 +247,25 @@ double parseReal(const std::string& name, const char* value, double minValue, do
         usageError(name + " must be between " + formatG(minValue) + " and " + formatG(maxValue) +
                    ", got '" + value + "'");
     return parsed;
+}
+
+// --denoise and --taa: exactly "on" or "off".
+bool parseOnOff(const char* flag, const char* value) {
+    if (std::strcmp(value, "on") == 0) return true;
+    if (std::strcmp(value, "off") == 0) return false;
+    usageError(std::string(flag) + " expects on or off, got '" + value + "'");
+}
+
+// Half float (binary16) to float, for the RGBA16F hdr readback of --denoise-check.
+float halfToFloat(uint16_t h) {
+    const float sign = (h & 0x8000u) != 0 ? -1.0f : 1.0f;
+    const uint32_t exponent = (h >> 10) & 0x1Fu;
+    const uint32_t mantissa = h & 0x3FFu;
+    if (exponent == 0) return sign * std::ldexp(static_cast<float>(mantissa), -24);
+    if (exponent == 0x1Fu)
+        return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::quiet_NaN();
+    return sign * std::ldexp(static_cast<float>(1024u + mantissa), static_cast<int>(exponent) - 25);
 }
 
 // Rotates a direction by 90 degrees about the y axis (the sun azimuth turned by 90 degrees).
@@ -260,6 +328,9 @@ struct OverlayInfo {
     const Camera& camera;
     uint32_t pathSamples;    // renderer.accumulatedSamples()
     uint32_t pathMaxSamples; // --spp (0 = no limit)
+    bool denoise;            // denoiser on for this frame (F5 / --denoise)
+    bool taa;                // TAA on for this frame (F6 / --taa)
+    uint32_t historyCap;     // --history N
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -268,7 +339,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
     text.clear();
     text.setBackground(true); // dark box behind every overlay cell, for readability over HDR
     uint32_t row = 0;
-    text.print(1, row++, DebugText::Yellow, "TruVoxel M4 - path tracing");
+    text.print(1, row++, DebugText::Yellow, "TruVoxel M5 - path tracing");
     text.print(1, row++, DebugText::White, "device: %s", o.context.properties().deviceName);
     text.print(1, row++, DebugText::White, "window: %ux%u  render: %ux%u", o.window.width,
                o.window.height, o.render.width, o.render.height);
@@ -339,8 +410,11 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
         text.print(1, row++, DebugText::Yellow, "reload status: %s",
                    o.pipelines.hotReloadStatus().c_str());
 
+    text.print(1, row++, o.denoise ? DebugText::Green : DebugText::Grey,
+               "denoise: %s (F5)  taa: %s (F6)  history cap: %u (--history)", o.denoise ? "on" : "off",
+               o.taa ? "on" : "off", o.historyCap);
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  right-drag look");
-    text.print(1, row++, DebugText::Grey, "1-8 view  Tab count  F1 overlay  Esc quit");
+    text.print(1, row++, DebugText::Grey, "1-9 view  Tab count  F1 overlay  F5 denoise  F6 TAA  Esc quit");
 
     text.setBackground(false);
 }
@@ -429,8 +503,19 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
         return false;
     }
 
+    // Every pixel must have accumulated exactly N samples (the warm-up reset and the cap both hold).
     PtImage gpu;
-    renderer.readAccumulationNow(uploader, gpu);
+    std::vector<float> counts;
+    renderer.readHistoryNow(uploader, gpu, &counts);
+    const float expectedCount = static_cast<float>(options.ptReference);
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (counts[i] != expectedCount) {
+            TV_LOG_ERROR("pt-reference: first bad pixel (%zu, %zu) has n = %g, expected %u",
+                         i % gpu.width, i / gpu.width, static_cast<double>(counts[i]),
+                         options.ptReference);
+            return false;
+        }
+    }
 
     // Same camera and settings as the GPU's last frame, with the CPU's own random stream.
     FrameUniforms frame = renderer.frameUniforms();
@@ -469,11 +554,181 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
     return passed;
 }
 
+// --temporal-check: reads the history counts and the visibility of frame kTemporalMoveFrame (the
+// first frame after the camera moved; the device was idle, so both belong to that frame) and
+// checks the reuse against the previous camera. Returns true when it passed.
+bool runTemporalCheck(const voxel::VoxelTree& tree, const VoxelRenderer& renderer, Uploader& uploader,
+                      const ImageReadback& visibilityReadback) {
+    PtImage history;
+    std::vector<float> counts;
+    renderer.readHistoryNow(uploader, history, &counts);
+    const auto* texels = static_cast<const VisibilityTexel*>(visibilityReadback.data());
+    const TemporalCheckResult result = checkTemporalReuse(
+        tree, renderer.prevFrameUniforms(), renderer.frameUniforms(), texels, counts.data());
+
+    TV_LOG_INFO("temporal-check: frame %u: %llu hit pixels", kTemporalMoveFrame,
+                static_cast<unsigned long long>(result.hitPixels));
+    TV_LOG_INFO("temporal-check: visible before %llu, retained %llu (fraction %.4f)",
+                static_cast<unsigned long long>(result.visibleBefore),
+                static_cast<unsigned long long>(result.retained), result.retainedFraction());
+    TV_LOG_INFO("temporal-check: not visible before %llu, reset %llu (fraction %.4f)",
+                static_cast<unsigned long long>(result.notVisibleBefore),
+                static_cast<unsigned long long>(result.reset), result.resetFraction());
+    TV_LOG_INFO("temporal-check: ambiguous %llu (sub-pixel occluders, excluded from both fractions)",
+                static_cast<unsigned long long>(result.ambiguous));
+    const bool passed = result.passed();
+    TV_LOG_INFO("temporal-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// --denoise-check N: the raw estimate (history mean) and the denoised hdr image of the last frame,
+// both compared with a CPU reference of --pt-reference-spp (default 256) samples. Returns true
+// when it passed.
+bool runDenoiseCheck(const AppOptions& options, const voxel::VoxelTree& tree,
+                     std::span<const GpuMaterial, kMaxMaterials> materials, const LightList& lights,
+                     const VoxelRenderer& renderer, Uploader& uploader,
+                     const ImageReadback& hdrReadback, bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("denoise-check: the last frame was not rendered");
+        return false;
+    }
+    const uint32_t samples = renderer.accumulatedSamples();
+    if (samples != options.frames) {
+        TV_LOG_ERROR("denoise-check: history holds %u samples, expected %u", samples, options.frames);
+        return false;
+    }
+
+    PtImage raw;
+    renderer.readHistoryNow(uploader, raw);
+    const VkExtent2D extent = hdrReadback.extent();
+    if (extent.width != raw.width || extent.height != raw.height) {
+        TV_LOG_ERROR("denoise-check: hdr is %ux%u but the history is %ux%u", extent.width,
+                     extent.height, raw.width, raw.height);
+        return false;
+    }
+
+    // RGBA16F texels: four half floats each.
+    const auto* halves = static_cast<const uint16_t*>(hdrReadback.data());
+    const size_t pixels = static_cast<size_t>(raw.width) * raw.height;
+    std::vector<vec3> denoised(pixels);
+    for (size_t i = 0; i < pixels; ++i) {
+        denoised[i] = vec3(halfToFloat(halves[4 * i]), halfToFloat(halves[4 * i + 1]),
+                           halfToFloat(halves[4 * i + 2]));
+    }
+
+    // Same camera and settings as the last frame (no jitter: TAA is off), CPU random stream.
+    FrameUniforms frame = renderer.frameUniforms();
+    frame.seed = kPtReferenceSeed;
+    const uint32_t referenceSpp =
+        options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kDenoiseReferenceSpp;
+    const auto start = std::chrono::steady_clock::now();
+    const PtImage reference = renderReference(tree, materials, lights, frame, referenceSpp);
+    const double cpuSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    const DenoiseCheckResult result =
+        checkDenoised(reference, raw.mean, denoised, options.denoiseCheckRatio);
+    const double ratio = result.rmseRaw > 0.0 ? result.rmseDenoised / result.rmseRaw : 0.0;
+    TV_LOG_INFO("denoise-check: %ux%u, %u frames, history %u spp, CPU reference %u spp (seed 0x%08X) "
+                "in %.3f s",
+                raw.width, raw.height, options.frames, samples, reference.samples,
+                static_cast<unsigned>(kPtReferenceSeed), cpuSeconds);
+    TV_LOG_INFO("denoise-check: rmseRaw %.5f, rmseDenoised %.5f, ratio %.4f (limit %.2f)",
+                result.rmseRaw, result.rmseDenoised, ratio, options.denoiseCheckRatio);
+    TV_LOG_INFO("denoise-check: bias r %.4f g %.4f b %.4f (limit 0.03), non-finite %u", result.bias[0],
+                result.bias[1], result.bias[2], result.nonFinite);
+    if (!result.failure.empty()) TV_LOG_ERROR("denoise-check: %s", result.failure.c_str());
+    const bool passed = result.passed();
+    TV_LOG_INFO("denoise-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// --taa-check: the hdr image (the sun clamped to the half-float maximum, not zeroed or infinite)
+// and the TAA history of the last frame. Every value must be finite, non-negative and at most
+// kHalfMax, and some hdr pixel must reach kHalfMax. Returns true when it passed.
+struct ValueTally {
+    uint64_t nonFinite = 0;
+    uint64_t negative = 0;
+    uint64_t overflow = 0;
+    uint64_t atMax = 0;
+};
+
+ValueTally tallyValues(const float* values, size_t count) {
+    ValueTally t;
+    for (size_t i = 0; i < count; ++i) {
+        const float v = values[i];
+        if (!std::isfinite(v)) {
+            ++t.nonFinite;
+            continue;
+        }
+        if (v < 0.0f) ++t.negative;
+        if (v > kHalfMax) ++t.overflow;
+        if (v == kHalfMax) ++t.atMax;
+    }
+    return t;
+}
+
+bool runTaaCheck(const AppOptions& options, const VoxelRenderer& renderer, Uploader& uploader,
+                 const ImageReadback& hdrReadback, bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("taa-check: the last frame was not rendered");
+        return false;
+    }
+    const VkExtent2D extent = hdrReadback.extent();
+    const size_t pixels = static_cast<size_t>(extent.width) * extent.height;
+
+    // RGBA16F texels: four half floats each, decoded to floats.
+    const auto* halves = static_cast<const uint16_t*>(hdrReadback.data());
+    std::vector<float> hdr(4 * pixels);
+    for (size_t i = 0; i < 4 * pixels; ++i) hdr[i] = halfToFloat(halves[i]);
+
+    std::vector<float> history;
+    if (!renderer.readTaaHistoryNow(uploader, history)) {
+        TV_LOG_ERROR("taa-check: the last frame wrote no TAA history");
+        return false;
+    }
+    if (history.size() != 4 * pixels) {
+        TV_LOG_ERROR("taa-check: TAA history holds %zu values, expected %zu", history.size(),
+                     4 * pixels);
+        return false;
+    }
+
+    const ValueTally h = tallyValues(hdr.data(), hdr.size());
+    const ValueTally t = tallyValues(history.data(), history.size());
+    // Pixels with any channel above kTaaCheckSunMin (the sun disk is in view).
+    uint64_t pixelsBright = 0;
+    float hdrMax = 0.0f;
+    for (size_t i = 0; i < pixels; ++i) {
+        for (int c = 0; c < 3; ++c)
+            if (std::isfinite(hdr[4 * i + c])) hdrMax = std::max(hdrMax, hdr[4 * i + c]);
+        if (hdr[4 * i] > kTaaCheckSunMin || hdr[4 * i + 1] > kTaaCheckSunMin ||
+            hdr[4 * i + 2] > kTaaCheckSunMin)
+            ++pixelsBright;
+    }
+
+    TV_LOG_INFO("taa-check: %ux%u, %u frames, sun size %.3f deg", extent.width, extent.height,
+                options.frames, static_cast<double>(options.sunSize != 0.0f ? options.sunSize
+                                                                            : kTaaCheckSunSizeDeg));
+    TV_LOG_INFO("taa-check: hdr maximum %.1f; pixels above %.0f (sun) %llu of %zu; non-finite %llu, negative %llu, above max %llu",
+                static_cast<double>(hdrMax), static_cast<double>(kTaaCheckSunMin),
+                static_cast<unsigned long long>(pixelsBright), pixels,
+                static_cast<unsigned long long>(h.nonFinite), static_cast<unsigned long long>(h.negative),
+                static_cast<unsigned long long>(h.overflow));
+    TV_LOG_INFO("taa-check: TAA history values: non-finite %llu, negative %llu, above max %llu, at max %llu",
+                static_cast<unsigned long long>(t.nonFinite), static_cast<unsigned long long>(t.negative),
+                static_cast<unsigned long long>(t.overflow), static_cast<unsigned long long>(t.atMax));
+    const bool passed = h.nonFinite == 0 && h.negative == 0 && h.overflow == 0 && t.nonFinite == 0 &&
+                        t.negative == 0 && t.overflow == 0 && pixelsBright > 0;
+    TV_LOG_INFO("taa-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
     AppOptions opts; // validation defaults to kDefaultValidation (on in debug builds)
     bool framesGiven = false;
+    bool ratioGiven = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -520,7 +775,7 @@ AppOptions parseOptions(int argc, char** argv) {
             const char* value = takeValue(argc, argv, i);
             DebugView view{};
             if (!parseDebugView(value, view))
-                usageError(std::string(arg) + " expects shaded, normal, depth, steps, material, voxel, face or path, got '" + value + "'");
+                usageError(std::string(arg) + " expects shaded, normal, depth, steps, material, voxel, face, path or history, got '" + value + "'");
             opts.view = static_cast<uint32_t>(view);
         } else if (std::strcmp(arg, "--camera") == 0) {
             const char* value = takeValue(argc, argv, i);
@@ -570,15 +825,37 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.ptReference = parseUnsigned(arg, takeValue(argc, argv, i), kPtMinReferenceSpp, kMaxPtSamples);
         } else if (std::strcmp(arg, "--pt-reference-spp") == 0) {
             opts.ptReferenceSpp = parseUnsigned(arg, takeValue(argc, argv, i), kPtMinReferenceSpp, kMaxPtSamples);
+        } else if (std::strcmp(arg, "--denoise") == 0) {
+            opts.denoise = parseOnOff(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--taa") == 0) {
+            opts.taa = parseOnOff(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--history") == 0) {
+            opts.historyCap = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxHistory);
+        } else if (std::strcmp(arg, "--temporal-check") == 0) {
+            opts.temporalCheck = true;
+        } else if (std::strcmp(arg, "--denoise-check") == 0) {
+            opts.denoiseCheck = parseUnsigned(arg, takeValue(argc, argv, i), kDenoiseMinFrames, kDenoiseMaxFrames);
+        } else if (std::strcmp(arg, "--denoise-check-ratio") == 0) {
+            opts.denoiseCheckRatio = parseReal(arg, takeValue(argc, argv, i), kDenoiseRatioMin, kDenoiseRatioMax);
+            ratioGiven = true;
+        } else if (std::strcmp(arg, "--taa-check") == 0) {
+            opts.taaCheck = true;
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
     }
 
-    if (opts.ptReferenceSpp != 0 && opts.ptReference == 0)
-        usageError("--pt-reference-spp requires --pt-reference");
+    const int modes = (opts.verify ? 1 : 0) + (opts.ptReference != 0 ? 1 : 0) +
+                      (opts.temporalCheck ? 1 : 0) + (opts.denoiseCheck != 0 ? 1 : 0) +
+                      (opts.taaCheck ? 1 : 0);
+    if (modes > 1)
+        usageError("--verify, --pt-reference, --temporal-check, --denoise-check and --taa-check are "
+                   "mutually exclusive");
+    if (ratioGiven && opts.denoiseCheck == 0)
+        usageError("--denoise-check-ratio requires --denoise-check");
+    if (opts.ptReferenceSpp != 0 && opts.ptReference == 0 && opts.denoiseCheck == 0)
+        usageError("--pt-reference-spp requires --pt-reference or --denoise-check");
     if (opts.ptReference != 0) {
-        if (opts.verify) usageError("--pt-reference cannot be combined with --verify");
         // The render size is the --render-size, or the window size when it is not given (the
         // framebuffer is at least the window size, so this is a safe lower bound).
         const uint32_t sideW = opts.renderWidth != 0 ? opts.renderWidth : opts.width;
@@ -594,15 +871,54 @@ AppOptions parseOptions(int argc, char** argv) {
                        std::to_string(minFrames) + ", got " + std::to_string(opts.frames));
         if (!framesGiven) opts.frames = minFrames + 1;
         if (opts.ptReferenceSpp == 0) opts.ptReferenceSpp = opts.ptReference;
+        if (opts.ptReference > kMaxHistory)
+            usageError("--pt-reference above " + std::to_string(kMaxHistory) +
+                       " is not supported: the history holds at most " + std::to_string(kMaxHistory) +
+                       " samples per pixel");
         opts.view = static_cast<uint32_t>(DebugView::PathTraced);
         opts.maxSamples = opts.ptReference;
+        opts.denoise = false;
+        opts.taa = false;
+        opts.historyCap = std::max(opts.historyCap, opts.ptReference);
+    }
+
+    if (opts.temporalCheck) {
+        if (framesGiven && opts.frames < kTemporalMinFrames)
+            usageError("--temporal-check needs --frames of at least " + std::to_string(kTemporalMinFrames) +
+                       ", got " + std::to_string(opts.frames));
+        if (!framesGiven) opts.frames = kTemporalDefaultFrames;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.taa = false;
+    }
+    if (opts.denoiseCheck != 0) {
+        // The history must hold exactly N + 2 samples (the still camera, one per frame).
+        const uint32_t frames = opts.denoiseCheck + kDenoiseExtraFrames;
+        if (framesGiven && opts.frames != frames)
+            usageError("--denoise-check " + std::to_string(opts.denoiseCheck) + " needs --frames " +
+                       std::to_string(frames) + " (N + 2), got " + std::to_string(opts.frames));
+        opts.frames = frames;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.denoise = true;
+        opts.taa = false;
+    }
+    if (opts.taaCheck) {
+        if (framesGiven && opts.frames < kTaaCheckMinFrames)
+            usageError("--taa-check needs --frames of at least " + std::to_string(kTaaCheckMinFrames) +
+                       ", got " + std::to_string(opts.frames));
+        if (!framesGiven) opts.frames = kTaaCheckFrames;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.denoise = true;
+        opts.taa = true;
+        opts.sunSize = static_cast<float>(kTaaCheckSunSizeDeg);
     }
 
     const bool needsLastFrame = opts.verify || !opts.screenshot.empty();
     if (needsLastFrame && framesGiven && opts.frames == 0)
         usageError("--verify and --screenshot need at least one frame; --frames 0 is not allowed with them");
     // A verify or screenshot run needs a last frame to read back, so it defaults to a few frames.
-    if (needsLastFrame && !framesGiven && opts.ptReference == 0) opts.frames = kVerifyFrames;
+    if (needsLastFrame && !framesGiven && opts.ptReference == 0 && !opts.temporalCheck &&
+        opts.denoiseCheck == 0)
+        opts.frames = kVerifyFrames;
     // --verify always counts unique voxels so the GPU count can be compared (--no-count does not
     // turn that off).
     if (opts.verify) opts.countUnique = true;
@@ -630,7 +946,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     windowDesc.width = static_cast<int>(options.width);
     windowDesc.height = static_cast<int>(options.height);
     Window window(windowDesc);
-    window.setTitle("TruVoxel M4 - path tracing");
+    window.setTitle("TruVoxel M5 - path tracing");
 
     ContextDesc contextDesc;
     contextDesc.enableValidation = options.validation;
@@ -685,6 +1001,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     GpuVoxelScene gpuScene(context, allocator);
     ImageReadback verifyReadback(context, allocator);
     ImageReadback screenshotReadback(context, allocator);
+    ImageReadback denoiseReadback(context, allocator);
+    ImageReadback taaReadback(context, allocator);
     VoxelRenderer renderer(context, allocator, heap, pipelines, deletions, kFramesInFlight);
 
     std::array<GpuMaterial, kMaxMaterials> materials{};
@@ -732,18 +1050,37 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         camera.yaw = static_cast<float>(options.camera[3] * kDegToRad);
         camera.pitch = static_cast<float>(options.camera[4] * kDegToRad);
     }
+    // --taa-check: the scene's position, looking along the sun direction (towards the sun).
+    if (options.taaCheck) {
+        const VoxelFrameParams defaults;
+        const vec3 sun = options.hasSun ? sunDirection(options.sun[0], options.sun[1]) : defaults.sunDirection;
+        const vec3 dir = normalize(sun);
+        camera.position = sceneInfo.defaultCamera.position;
+        camera.yaw = static_cast<float>(std::atan2(dir.x, dir.z));
+        camera.pitch = std::clamp(std::asin(std::clamp(dir.y, -1.0f, 1.0f)), -1.55f, 1.55f);
+    }
     const float flySpeed = static_cast<float>(options.sceneSize) * 0.25f; // voxels per second
     const float exposure = options.exposure;
     uint32_t view = options.view;
     bool counting = options.countUnique;
     bool showOverlay = true;
+    bool denoiseOn = options.denoise;
+    bool taaOn = options.taa;
 
-    // --pt-reference: the camera and view are fixed for the run, so the accumulation is not reset.
+    // The check modes keep the camera and view fixed, so the accumulation is not reset by input.
+    // They also force the path view and fix denoise/TAA (parseOptions), so F5/F6 are locked too.
     const bool referencing = options.ptReference != 0;
+    const bool temporalChecking = options.temporalCheck;
+    const bool denoiseChecking = options.denoiseCheck != 0;
+    const bool taaChecking = options.taaCheck;
+    const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking;
+    const bool denoiseLocked = referencing || denoiseChecking || taaChecking;
+    const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking;
     const bool verifying = options.verify;
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
     bool lastFrameCounted = false;
+    bool temporalRecorded = false;
 
     const auto startTime = std::chrono::steady_clock::now();
     auto lastFrameTime = startTime;
@@ -814,12 +1151,25 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         fly.fast = window.keyDown(Key::Shift);
         fly.slow = window.keyDown(Key::Ctrl);
         window.mouseDelta(fly.lookDeltaX, fly.lookDeltaY);
-        if (!referencing) updateFlyCamera(camera, fly, dt, flySpeed);
+        if (!scripted) updateFlyCamera(camera, fly, dt, flySpeed);
+        // --taa-check: the camera turns a quarter degree per frame from frame kTaaCheckTurnFrame on.
+        if (taaChecking && frameNumber >= kTaaCheckTurnFrame)
+            camera.yaw += static_cast<float>(kTaaCheckYawDeg * kDegToRad);
+        // --temporal-check: the camera steps once, at frame kTemporalMoveFrame, to the right by a
+        // fraction of the scene size (along the right vector before the turn) and turns 1 degree.
+        const bool temporalFrame = temporalChecking && frameNumber == kTemporalMoveFrame;
+        if (temporalFrame) {
+            camera.position = camera.position +
+                              camera.right() * static_cast<float>(kTemporalMoveFraction * options.sceneSize);
+            camera.yaw += static_cast<float>(kTemporalYawDeg * kDegToRad);
+        }
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
-            if (!referencing && window.keyPressed(static_cast<Key>(static_cast<uint32_t>(Key::Num1) + i)))
+            if (!scripted && window.keyPressed(static_cast<Key>(static_cast<uint32_t>(Key::Num1) + i)))
                 view = i;
         }
         if (!referencing && window.keyPressed(Key::Tab)) counting = !counting;
+        if (!denoiseLocked && window.keyPressed(Key::F5)) denoiseOn = !denoiseOn;
+        if (!taaLocked && window.keyPressed(Key::F6)) taaOn = !taaOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
 
         // Only reset the fence once we know work will be submitted for it.
@@ -861,6 +1211,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         params.time = elapsed;
         params.pathTrace.maxBounces = options.bounces;
         params.pathTrace.maxSamples = options.maxSamples;
+        params.pathTrace.denoise = denoiseOn;
+        params.pathTrace.taa = taaOn;
+        params.pathTrace.historyCap = options.historyCap;
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
         // must reset the accumulation.
@@ -880,6 +1233,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
             if (screenshotting)
                 screenshotReadback.addPass(graph, "screenshot_readback", hdr, renderExtent, 8);
+            if (denoiseChecking)
+                denoiseReadback.addPass(graph, "denoise_readback", hdr, renderExtent, 8);
+            if (taaChecking)
+                taaReadback.addPass(graph, "taa_readback", hdr, renderExtent, 8);
+        }
+        if (temporalFrame) {
+            temporalRecorded = true;
+            verifyReadback.addPass(graph, "temporal_readback", visibility, renderExtent,
+                                   static_cast<uint32_t>(sizeof(VisibilityTexel)));
         }
 
         // Overlay text is built after addPasses so the sample count shows this frame, and before
@@ -904,7 +1266,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    static_cast<DebugView>(view),
                                    camera,
                                    renderer.accumulatedSamples(),
-                                   options.maxSamples};
+                                   options.maxSamples,
+                                   denoiseOn,
+                                   taaOn,
+                                   options.historyCap};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -1004,6 +1369,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
         ++frameNumber;
 
+        if (temporalFrame) {
+            // Idle the device, so the history and the visibility readback are both this frame's.
+            context.waitIdle();
+            if (!runTemporalCheck(tree, renderer, uploader, verifyReadback)) runFailed = true;
+        }
+
         if (++statsFrames == kStatsInterval) {
             const auto statsNow = std::chrono::steady_clock::now();
             const double seconds = std::chrono::duration<double>(statsNow - statsTime).count();
@@ -1038,6 +1409,17 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
     if (referencing &&
         !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded))
+        runFailed = true;
+    if (temporalChecking && !temporalRecorded) {
+        TV_LOG_ERROR("temporal-check: frame %u was not rendered (the window closed early?)",
+                     kTemporalMoveFrame);
+        runFailed = true;
+    }
+    if (denoiseChecking &&
+        !runDenoiseCheck(options, tree, materials, lights, renderer, uploader, denoiseReadback,
+                         lastFrameRecorded))
+        runFailed = true;
+    if (taaChecking && !runTaaCheck(options, renderer, uploader, taaReadback, lastFrameRecorded))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the

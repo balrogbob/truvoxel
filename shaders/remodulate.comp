@@ -1,0 +1,55 @@
+#version 460
+
+// Remodulation (src/render/denoise.hpp): turns the filtered illumination (RGBA32F, rgb = illum)
+// back into colour: hit = Le + albedo * illum; face-0 hits are black; sky is the primary miss
+// radiance of the camera ray.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/camera.glsl"
+#include "common/pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::DenoisePush in src/render/gpu_types.hpp (48 bytes, scalar layout).
+// The fields inImage and outImage are named so because `input` and `output` are reserved.
+layout(push_constant, scalar) uniform DenoisePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t history;    // TvHistory[width * height] (unused here)
+    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
+    uint inImage;        // storage image index (RGBA32F illum + var, read)
+    uint outImage;       // storage image index (RGBA16F colour, written)
+    uint step;           // unused here
+    uint reserved[2];
+} pc;
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(f.width) || pixel.y >= int(f.height))
+        return;
+
+    const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], pixel);
+    vec3 colour;
+    if (!tvVisHit(vis)) {
+        vec3 origin;
+        vec3 dir;
+        tvCameraRay(f, uvec2(pixel), origin, dir);
+        colour = tvPrimaryMissRadiance(f, normalize(dir));
+    } else if (((vis.y >> 16) & 7u) == 0u) {
+        colour = vec3(0.0);
+    } else {
+        const vec3 illum = imageLoad(tvImages2D[pc.inImage], pixel).rgb;
+        const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
+        const TvMaterial material = TvMaterialRef(pc.materials).m[mat];
+        colour = material.emission + material.albedo * illum;
+    }
+
+    imageStore(tvImages2D[pc.outImage], pixel, vec4(tvHalfSafe(colour), 1.0));
+}

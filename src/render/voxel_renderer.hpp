@@ -11,27 +11,45 @@
 //                  inserts each hit voxel into the hash set and accumulates FrameStats
 //                  (per-workgroup reduction in shared memory, one global atomic per workgroup
 //                  for hitPixels/totalSteps/maxSteps) (hash set and stats: ComputeWrite)
+//                  With the path traced or history view it also copies each texel into the
+//                  persistent visibility buffer of this frame (PrimaryPush::visibilityCopy).
 //   "shade"        (views other than PathTraced) shaders/shade.comp: visibility (ComputeRead)
-//                  -> hdr (ComputeWrite)
-//   "pathtrace"    (view PathTraced) shaders/pathtrace.comp: visibility (ComputeRead), the
-//                  accumulation buffer (ComputeWrite: read-modify-write) -> hdr (ComputeWrite)
+//                  -> hdr (ComputeWrite). The History view is drawn by shade.comp from this
+//                  frame's history buffer, which pathtrace has written (see below).
+//   "pathtrace"    (views PathTraced and History) shaders/pathtrace.comp: visibility,
+//                  previous visibility buffer, previous history buffer (ComputeRead) -> this
+//                  frame's history buffer and the "pt_raw" image (ComputeWrite)
+//   "denoise_prep", "atrous" x denoiseIterations (ping-pong between two transient RGBA32F
+//                  images), "remodulate" -> "pt_denoised" (RGBA16F)   (view PathTraced with
+//                  denoise on; render/denoise.hpp)
+//   "taa"          (view PathTraced with taa on) colour (pt_denoised or pt_raw) + TAA history
+//                  buffers -> hdr. Without TAA the last colour pass writes hdr directly.
 //   "stats_copy"   (only if countUnique) copies the stats buffer into this slot's
 //                  host-visible readback buffer (stats TransferSrc), followed by a buffer
 //                  barrier COPY -> HOST|COPY (the COPY part orders the slot's next copy)
 // The hash set and stats buffers are imported into each counted frame's graph with
 // initial = final = their last use in a frame (hash set ComputeWrite, stats TransferSrc), so
 // a frame's clear is ordered after the previous in-flight frame's use.
-// All three shaders use 8x8 workgroups and dispatch ceil(width/8) x ceil(height/8).
+// All shaders use 8x8 workgroups and dispatch ceil(width/8) x ceil(height/8).
 //
-// Accumulation (path traced view): a persistent GpuOnly buffer of vec4 per pixel (rgb = sum of
-// samples, w = sum of luminance^2), imported with initial = final = ComputeWrite and
-// (re)created at the render size. The sample count n restarts at 0 (kPtResetAccum on the next
-// traced frame) whenever anything that changes the image differs from the previous path
-// traced frame: camera position/orientation/fov, render size, scene generation, sun and sky
-// fields, maxBounces, seed, or the view having been something else. Each frame with
-// n < maxSamples (0 = no limit) traces sample index n with kPtTraceSample and n becomes n + 1;
-// otherwise the pass only resolves (output = accum.rgb / n). frameUniforms().seed is
-// PathTraceSettings::seed.
+// Path-tracing history (M5): persistent GpuOnly buffers, each a pair used ping-pong (this
+// frame writes [cur], reads [1 - cur]): GpuHistory per pixel, VisibilityTexel per pixel, and
+// (TAA) uvec2 per pixel. All are (re)created together at the render size, imported with
+// initial = final = ComputeWrite (the read side as ComputeRead in the passes that read it).
+// Each slot's uniform buffer holds two FrameUniforms: this frame's and, right after it, a
+// copy of the previous path-traced frame's (prevFrame address = uniforms + 192), so no frame
+// reads another slot's buffer.
+//   kPtResetHistory: the buffers were just created, the previous frame was not path traced
+//     (any other view, History counting as path traced), or anything other than the camera
+//     changed: scene generation, sun and sky fields, maxBounces, seed, historyCap. TAA's
+//     kTaaHavePrev is cleared at the same moments.
+//   kPtSameCamera: cameraPosition/Right/Up/Forward, tanHalfFovY, aspect, width, height equal
+//     the previous frame's (jitter may differ).
+//   A camera change alone is never a reset: history follows the surfaces (reprojection.hpp).
+//   kPtTraceSample: unless maxSamples > 0 and the camera has been still (kPtSameCamera) for
+//     maxSamples traced frames since the last reset or camera change.
+//   sampleIndex = frames traced since the last reset. frameUniforms().seed is
+//   PathTraceSettings::seed. Jitter: haltonJitter(frameNumber) when taa is on, else 0.
 //
 // Hash set: uint64 slots, capacity = smallest power of two >= 2 * width * height (at least
 // 1024), insertion as described at hashSlotValue in gpu_types.hpp. Created on the first
@@ -75,6 +93,9 @@ struct PathTraceSettings {
     vec3 skyHorizon{0.45f, 0.55f, 0.75f};
     vec3 skyGround{0.08f, 0.07f, 0.06f};
     uint32_t seed = 0;
+    uint32_t historyCap = 512;                // 1..65535 effective samples per pixel
+    bool denoise = true;                      // SVGF passes (render/denoise.hpp)
+    bool taa = true;                          // TAA pass and sub-pixel jitter
 };
 
 struct VoxelFrameParams {
@@ -127,12 +148,21 @@ public:
     // waiting for the device, e.g. at the end of a --verify run).
     VoxelFrameStats readStatsNow() const;
 
-    // Samples per pixel in the accumulation after the most recent addPasses (0 if that frame
-    // was not path traced).
+    // Frames traced since the last history reset, as of the most recent addPasses (0 if that
+    // frame was not path traced). With a still camera every pixel then has n = this (capped at
+    // historyCap).
     uint32_t accumulatedSamples() const { return m_lastPathTraced ? m_accumSamples : 0; }
-    // Downloads the accumulation (call after waiting for the device; the last frame must have
-    // been path traced with accumulatedSamples() > 0): mean = sum / n, lumSecondMoment = w / n.
-    void readAccumulationNow(Uploader& uploader, PtImage& out) const;
+    // FrameUniforms of the path-traced frame before the most recent one (valid when that frame
+    // had kPtHavePrev).
+    const FrameUniforms& prevFrameUniforms() const { return m_prevUniforms; }
+    // Downloads this frame's history (call after waiting for the device; the last frame must
+    // have been path traced): out.mean = mean, out.lumSecondMoment = lum2, out.samples =
+    // floor of the smallest n over all pixels; counts (if given) receives every pixel's n.
+    void readHistoryNow(Uploader& uploader, PtImage& out, std::vector<float>* counts = nullptr) const;
+    // Downloads the TAA history written by the last frame (call after waiting for the
+    // device; the last frame must have been path traced with taa on), unpacked from half to
+    // float (r, g, b, a), width * height texels, row-major. Returns false (out empty) if none was written.
+    bool readTaaHistoryNow(Uploader& uploader, std::vector<float>& out) const; // 4 floats per texel
 
 private:
     struct Slot {
@@ -150,12 +180,23 @@ private:
     PipelineHandle m_primary = kInvalidPipeline;
     PipelineHandle m_shade = kInvalidPipeline;
     PipelineHandle m_pathTrace = kInvalidPipeline;
-    Buffer m_accum;                // GpuOnly, STORAGE | TRANSFER_SRC, vec4 per pixel
+    PipelineHandle m_denoisePrep = kInvalidPipeline;
+    PipelineHandle m_atrous = kInvalidPipeline;
+    PipelineHandle m_remodulate = kInvalidPipeline;
+    PipelineHandle m_taa = kInvalidPipeline;
+    Buffer m_history[2];           // GpuHistory per pixel, GpuOnly, STORAGE | TRANSFER_SRC
+    Buffer m_visHistory[2];        // VisibilityTexel per pixel
+    Buffer m_taaHistory[2];        // uvec2 per pixel
+    uint32_t m_cur = 0;            // index written by the most recent path traced frame
     uint32_t m_accumWidth = 0, m_accumHeight = 0;
-    uint32_t m_accumSamples = 0;   // samples in the accumulation
+    uint32_t m_accumSamples = 0;   // frames traced since the last history reset
+    uint32_t m_stillSamples = 0;   // frames traced since the last reset or camera change
     bool m_lastPathTraced = false;
+    bool m_taaValid = false;
     FrameUniforms m_accumKey{};    // uniforms of the last path traced frame (reset detection)
+    FrameUniforms m_prevUniforms{};
     uint64_t m_accumGeneration = 0;
+    PathTraceSettings m_lastSettings{};
     std::vector<Slot> m_slots;
     uint32_t m_slot = 0;
     uint64_t m_frameNumber = 0;

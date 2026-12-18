@@ -1,0 +1,137 @@
+#version 460
+
+// Temporal anti-aliasing (render/denoise.hpp, taa.comp section). Blends the current colour
+// with the reprojected previous output, clamped to the current 3x3 colour box in YCoCg, so
+// history that no longer matches the neighbourhood is pulled back in. Writes the output and
+// the history for the next frame (packed half4 per pixel).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/camera.glsl"
+#include "common/pt_common.glsl"
+#include "common/reproject.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::TaaPush in src/render/gpu_types.hpp (64 bytes, scalar layout).
+// The field is named outImage because `output` is a reserved word in GLSL.
+layout(push_constant, scalar) uniform TaaPush {
+    uint64_t frame;       // TvFrameUniforms*
+    uint64_t prevFrame;   // TvFrameUniforms* of the previous frame
+    uint64_t historyIn;   // TvTaaRef[width * height]: previous output (read)
+    uint64_t historyOut;  // TvTaaRef[width * height]: this frame's output (written)
+    uint visibility;      // storage image index (R32G32B32A32_UINT, read)
+    uint current;         // storage image index (RGBA16F colour of this frame, read)
+    uint outImage;        // storage image index (RGBA16F, written)
+    uint flags;           // TV_TAA_HAVE_PREV
+    uint reserved[4];
+} pc;
+
+// Weight of the current frame in the blend (kTaaBlend in render/denoise.hpp).
+const float kTaaBlend = 0.1;
+
+vec3 rgbToYCoCg(vec3 c) {
+    return vec3(c.r * 0.25 + c.g * 0.5 + c.b * 0.25,
+                c.r * 0.5 - c.b * 0.5,
+                -c.r * 0.25 + c.g * 0.5 - c.b * 0.25);
+}
+
+vec3 yCoCgToRgb(vec3 y) {
+    const float t = y.x - y.z;
+    return vec3(t + y.y, y.x + y.z, t - y.y);
+}
+
+// Unpacks the history texel at (x, y), clamped to the image.
+vec4 loadHistory(uint64_t addr, uvec2 size, ivec2 p) {
+    const ivec2 q = clamp(p, ivec2(0), ivec2(size) - 1);
+    const uvec2 c = TvTaaRef(addr).c[uint(q.y) * size.x + uint(q.x)];
+    return vec4(unpackHalf2x16(c.x), unpackHalf2x16(c.y));
+}
+
+// Bilinear sample of the history at continuous pixel coordinate q (taps clamped to the image).
+// A tap with weight 0 is skipped, not multiplied, so a non-finite texel cannot spread.
+vec4 sampleHistory(uint64_t addr, uvec2 size, vec2 q) {
+    const vec2 base = floor(q);
+    const ivec2 i0 = ivec2(base);
+    const vec2 f = q - base;
+    vec4 sum = vec4(0.0);
+    float w = (1.0 - f.x) * (1.0 - f.y);
+    if (w > 0.0) sum += w * loadHistory(addr, size, i0);
+    w = f.x * (1.0 - f.y);
+    if (w > 0.0) sum += w * loadHistory(addr, size, i0 + ivec2(1, 0));
+    w = (1.0 - f.x) * f.y;
+    if (w > 0.0) sum += w * loadHistory(addr, size, i0 + ivec2(0, 1));
+    w = f.x * f.y;
+    if (w > 0.0) sum += w * loadHistory(addr, size, i0 + ivec2(1, 1));
+    return sum;
+}
+
+// The current colour, sanitised (half-store rule) before any use.
+vec4 loadCurrent(ivec2 p) {
+    const vec4 raw = imageLoad(tvImages2D[pc.current], p);
+    return vec4(tvHalfSafe(raw.rgb), tvHalfSafe(vec3(raw.a)).x);
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = uvec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= f.width || pixel.y >= f.height)
+        return;
+    const uvec2 size = uvec2(f.width, f.height);
+    const uint index = pixel.y * f.width + pixel.x;
+
+    const vec4 c = loadCurrent(ivec2(pixel));
+    vec4 result = c;
+
+    if ((pc.flags & TV_TAA_HAVE_PREV) != 0u) {
+        const TvFrameUniforms prev = TvFrameRef(pc.prevFrame).f;
+        const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
+
+        // Where this pixel's content was in the previous frame's image. Sky pixels have no
+        // point, so they use their camera ray direction (a point at infinity).
+        vec2 q = vec2(0.0);
+        bool ok;
+        if (tvVisHit(vis)) {
+            const vec3 p = tvHitPoint(f, pixel, tvVisT(vis));
+            ok = tvProjectToPixel(prev, p, q);
+        } else {
+            vec3 origin;
+            vec3 dir;
+            tvCameraRay(f, pixel, origin, dir);
+            ok = tvProjectDirectionToPixel(prev, dir, q);
+        }
+
+        // Outside the previous image (or no projection): no history.
+        ok = ok && q.x >= -0.5 && q.x <= float(f.width) - 0.5 && q.y >= -0.5 &&
+             q.y <= float(f.height) - 0.5;
+
+        if (ok) {
+            const vec4 hist = sampleHistory(pc.historyIn, size, q);
+
+            // Colour box of the current 3x3 neighbourhood, in YCoCg.
+            vec3 lo = vec3(1.0e30);
+            vec3 hi = vec3(-1.0e30);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const ivec2 p = clamp(ivec2(pixel) + ivec2(dx, dy), ivec2(0),
+                                          ivec2(size) - 1);
+                    const vec3 y = rgbToYCoCg(loadCurrent(p).rgb);
+                    lo = min(lo, y);
+                    hi = max(hi, y);
+                }
+            }
+
+            const vec3 clamped = clamp(rgbToYCoCg(hist.rgb), lo, hi);
+            result = vec4(mix(yCoCgToRgb(clamped), c.rgb, kTaaBlend), c.a);
+        }
+    }
+
+    result = vec4(tvHalfSafe(result.rgb), tvHalfSafe(vec3(result.a)).x);
+    imageStore(tvImages2D[pc.outImage], ivec2(pixel), result);
+    TvTaaRef(pc.historyOut).c[index] = uvec2(packHalf2x16(result.rg), packHalf2x16(result.ba));
+}

@@ -29,6 +29,7 @@ const char* debugViewName(DebugView view) {
     case DebugView::VoxelId: return "voxel";
     case DebugView::Face: return "face";
     case DebugView::PathTraced: return "path";
+    case DebugView::History: return "history";
     }
     return "unknown";
 }

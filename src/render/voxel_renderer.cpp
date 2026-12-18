@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "core/log.hpp"
@@ -12,21 +13,42 @@
 #include "gpu/pipelines.hpp"
 #include "gpu/resources.hpp"
 #include "gpu/upload.hpp"
+#include "render/denoise.hpp"
 #include "render/path_reference.hpp"
-#include "render/pt_common.hpp"
+#include "render/reprojection.hpp"
 #include "render/voxel_scene.hpp"
 
 namespace tv {
 namespace {
 
-constexpr uint32_t kGroupSize = 8;           // must match local_size in primary.comp / shade.comp
+constexpr uint32_t kGroupSize = 8;           // must match local_size in the voxel shaders
 constexpr uint64_t kMinHashCapacity = 1024;  // slots (uint64 each)
 constexpr uint32_t kMaxHashEpoch = 65535;    // epochs are 16 bits in a hash slot (see hashSlotValue)
-constexpr uint64_t kAccumTexelBytes = 16;    // vec4 per pixel (rgb sum, w luminance^2 sum)
 constexpr uint32_t kMaxPathBounces = 8;      // FrameUniforms::maxBounces limit
 constexpr double kSunRadiusMin = 0.002;      // radians; sun disk limits of PathTraceSettings
 constexpr double kSunRadiusMax = 0.2;
 constexpr double kPiDouble = 3.14159265358979323846;
+
+// Persistent buffer names, indexed by ping-pong slot.
+constexpr const char* kHistoryNames[2] = {"voxel_history_0", "voxel_history_1"};
+constexpr const char* kVisHistoryNames[2] = {"voxel_vis_history_0", "voxel_vis_history_1"};
+constexpr const char* kTaaHistoryNames[2] = {"voxel_taa_history_0", "voxel_taa_history_1"};
+
+// Floats per pixel in a GpuHistory: mean.xyz, lum2, n (checked against the struct size).
+constexpr size_t kHistoryFloats = 5;
+static_assert(sizeof(GpuHistory) == kHistoryFloats * sizeof(float));
+
+// Half float (binary16) bits to float, for the packed TAA history readback.
+float halfBitsToFloat(uint32_t h) {
+    const float sign = (h & 0x8000u) != 0 ? -1.0f : 1.0f;
+    const uint32_t exponent = (h >> 10) & 0x1Fu;
+    const uint32_t mantissa = h & 0x3FFu;
+    if (exponent == 0) return sign * std::ldexp(static_cast<float>(mantissa), -24);
+    if (exponent == 0x1Fu)
+        return mantissa == 0 ? sign * std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::quiet_NaN();
+    return sign * std::ldexp(static_cast<float>(1024u + mantissa), static_cast<int>(exponent) - 25);
+}
 
 uint32_t dispatchCount(uint32_t size) {
     return (size + kGroupSize - 1) / kGroupSize;
@@ -52,16 +74,21 @@ void requireStorageFormat(VkPhysicalDevice physical, VkFormat format, const char
                  name, static_cast<unsigned long long>(properties3.optimalTilingFeatures));
 }
 
-// True when the image the path tracer produces is the same for both frames' uniforms (camera,
-// sun, sky, bounces and seed; the per-frame fields such as frameIndex and time are excluded).
-bool sameAccumulationKey(const FrameUniforms& a, const FrameUniforms& b) {
+// The camera fields that decide kPtSameCamera (jitter excluded: it may differ per frame).
+bool sameCameraFields(const FrameUniforms& a, const FrameUniforms& b) {
     return a.cameraPosition == b.cameraPosition && a.cameraRight == b.cameraRight &&
            a.cameraUp == b.cameraUp && a.cameraForward == b.cameraForward &&
            a.tanHalfFovY == b.tanHalfFovY && a.aspect == b.aspect && a.width == b.width &&
-           a.height == b.height && a.sunDirection == b.sunDirection &&
-           a.sunRadiance == b.sunRadiance && a.sunCosAngle == b.sunCosAngle &&
-           a.skyZenith == b.skyZenith && a.skyHorizon == b.skyHorizon &&
-           a.skyGround == b.skyGround && a.maxBounces == b.maxBounces && a.seed == b.seed;
+           a.height == b.height;
+}
+
+// The fields that, besides the render size and scene generation, reset the history when they
+// change: the sun, the sky, the bounce count and the seed (the M4 key minus the camera).
+bool sameResetKey(const FrameUniforms& a, const FrameUniforms& b) {
+    return a.sunDirection == b.sunDirection && a.sunRadiance == b.sunRadiance &&
+           a.sunCosAngle == b.sunCosAngle && a.skyZenith == b.skyZenith &&
+           a.skyHorizon == b.skyHorizon && a.skyGround == b.skyGround &&
+           a.maxBounces == b.maxBounces && a.seed == b.seed;
 }
 
 FrameStats readMapped(const void* mapped) {
@@ -86,6 +113,28 @@ VoxelFrameStats decodeStats(const FrameStats& raw, uint64_t frameNumber, uint32_
     return out;
 }
 
+// A GpuOnly buffer for a persistent path-tracing buffer of `bytes` bytes.
+Buffer createPersistent(const Context& context, DeviceAllocator& allocator, uint64_t bytes,
+                        VkBufferUsageFlags usage, const char* name) {
+    BufferDesc desc;
+    desc.size = static_cast<VkDeviceSize>(bytes);
+    desc.usage = usage;
+    desc.memory = MemoryUsage::GpuOnly;
+    desc.name = name;
+    return createBuffer(context, allocator, desc);
+}
+
+// Hands a persistent buffer to the deletion queue (in-flight frames may still use it).
+void retirePersistent(Buffer& buffer, const Context& context, DeviceAllocator& allocator,
+                      DeletionQueue& deletions, uint64_t frameNumber) {
+    if (!buffer) return;
+    Buffer old = buffer;
+    deletions.push(frameNumber, [ctx = &context, alloc = &allocator, old]() mutable {
+        destroyBuffer(*ctx, *alloc, old);
+    });
+    buffer = Buffer{};
+}
+
 } // namespace
 
 VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator, BindlessHeap& heap,
@@ -97,6 +146,8 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
                          "R32G32B32A32_UINT (visibility)");
     requireStorageFormat(context.physicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT,
                          "R16G16B16A16_SFLOAT (hdr)");
+    requireStorageFormat(context.physicalDevice(), VK_FORMAT_R32G32B32A32_SFLOAT,
+                         "R32G32B32A32_SFLOAT (denoise illumination and variance)");
 
     ComputePipelineDesc primaryDesc;
     primaryDesc.shader = "primary.comp";
@@ -110,10 +161,27 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     pathTraceDesc.shader = "pathtrace.comp";
     m_pathTrace = pipelines.createCompute(pathTraceDesc);
 
+    ComputePipelineDesc denoisePrepDesc;
+    denoisePrepDesc.shader = "denoise_prep.comp";
+    m_denoisePrep = pipelines.createCompute(denoisePrepDesc);
+
+    ComputePipelineDesc atrousDesc;
+    atrousDesc.shader = "atrous.comp";
+    m_atrous = pipelines.createCompute(atrousDesc);
+
+    ComputePipelineDesc remodulateDesc;
+    remodulateDesc.shader = "remodulate.comp";
+    m_remodulate = pipelines.createCompute(remodulateDesc);
+
+    ComputePipelineDesc taaDesc;
+    taaDesc.shader = "taa.comp";
+    m_taa = pipelines.createCompute(taaDesc);
+
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +192).
         BufferDesc uniformsDesc;
-        uniformsDesc.size = sizeof(FrameUniforms);
+        uniformsDesc.size = 2 * sizeof(FrameUniforms);
         uniformsDesc.usage = 0; // read through its device address only
         uniformsDesc.memory = MemoryUsage::Upload;
         uniformsDesc.name = "voxel frame uniforms";
@@ -143,7 +211,11 @@ VoxelRenderer::~VoxelRenderer() {
     }
     destroyBuffer(m_context, m_allocator, m_hashSet);
     destroyBuffer(m_context, m_allocator, m_stats);
-    destroyBuffer(m_context, m_allocator, m_accum);
+    for (uint32_t i = 0; i < 2; ++i) {
+        destroyBuffer(m_context, m_allocator, m_history[i]);
+        destroyBuffer(m_context, m_allocator, m_visHistory[i]);
+        destroyBuffer(m_context, m_allocator, m_taaHistory[i]);
+    }
 }
 
 void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
@@ -168,6 +240,12 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const uint32_t width = params.renderExtent.width;
     const uint32_t height = params.renderExtent.height;
     const bool counting = params.countUnique;
+    const PathTraceSettings& pt = params.pathTrace;
+    const bool historyView = params.view == DebugView::History;
+    // Path traced views keep history; the colour passes (denoise, TAA) belong to PathTraced.
+    const bool pathView = params.view == DebugView::PathTraced || historyView;
+    const bool denoise = params.view == DebugView::PathTraced && pt.denoise;
+    const bool taa = params.view == DebugView::PathTraced && pt.taa;
 
     // Imports. The hash set and stats buffers are only declared in counted frames.
     BufferHandle hashH{};
@@ -232,10 +310,15 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.extent = scene.extent();
     uniforms.hashEpoch = hashEpoch;
     uniforms.exposure = params.exposure;
+    if (taa) {
+        // Sub-pixel jitter exists only for TAA to resolve; other views are not jittered.
+        const vec2 jitter = haltonJitter(m_frameNumber);
+        uniforms.jitterX = jitter.x;
+        uniforms.jitterY = jitter.y;
+    }
 
     // Path tracer inputs. sunCosAngle is stored as float and the cone solid angle is taken
     // from that same float (see pt inputs in voxel_renderer.hpp), so the GPU and CPU agree.
-    const PathTraceSettings& pt = params.pathTrace;
     const double sunRadius = std::clamp(static_cast<double>(pt.sunAngularRadius), kSunRadiusMin,
                                         kSunRadiusMax);
     uniforms.sunCosAngle = static_cast<float>(std::cos(sunRadius));
@@ -250,50 +333,79 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lightCount = scene.lightCount();
     uniforms.lightTotalPower = scene.lightTotalPower();
 
-    // Accumulation (path traced view only). The buffer is recreated at a new render size (old
-    // one deferred); any change to the image restarts it, so n = 0 and this frame overwrites.
-    const bool pathTraced = params.view == DebugView::PathTraced;
-    bool reset = false;   // this frame overwrites the accumulation (kPtResetAccum)
+    // The previous path-traced frame's uniforms. Copied into this slot after this frame's own,
+    // so the path tracer and TAA read the previous camera from this slot's buffer.
+    const FrameUniforms prevCopy = m_accumKey;
+
+    // History (path traced views). The buffers are (re)created together at the render size; any
+    // change to the reset key restarts the history (n = 0) and this frame overwrites it.
+    bool reset = false;        // kPtResetHistory
+    bool havePrev = false;     // kPtHavePrev
+    bool sameCamera = false;   // kPtSameCamera
+    bool trace = false;        // kPtTraceSample
+    bool taaHavePrev = false;  // kTaaHavePrev
     uint32_t sampleIndex = 0;
-    uint32_t samplesAfter = 0;
-    float invSampleCount = 1.0f;
-    bool trace = false;   // this frame adds one sample per pixel (kPtTraceSample)
-    if (pathTraced) {
+    uint32_t readIdx = m_cur;  // previous frame's history, visibility and TAA buffers
+    uint32_t writeIdx = m_cur; // this frame's; flipped below, so m_cur is always the last written
+    if (pathView) {
         bool recreated = false;
-        if (!m_accum || width != m_accumWidth || height != m_accumHeight) {
-            if (m_accum) {
-                Buffer old = m_accum;
-                m_deletions.push(m_frameNumber,
-                                 [context = &m_context, allocator = &m_allocator, old]() mutable {
-                                     destroyBuffer(*context, *allocator, old);
-                                 });
-                m_accum = Buffer{};
+        if (!m_history[0] || width != m_accumWidth || height != m_accumHeight) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                retirePersistent(m_history[i], m_context, m_allocator, m_deletions, m_frameNumber);
+                retirePersistent(m_visHistory[i], m_context, m_allocator, m_deletions, m_frameNumber);
+                retirePersistent(m_taaHistory[i], m_context, m_allocator, m_deletions, m_frameNumber);
             }
-            BufferDesc desc;
-            desc.size = static_cast<VkDeviceSize>(static_cast<uint64_t>(width) * height *
-                                                  kAccumTexelBytes);
-            desc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-            desc.memory = MemoryUsage::GpuOnly;
-            desc.name = "voxel path accumulation";
-            m_accum = createBuffer(m_context, m_allocator, desc);
+            const uint64_t pixels = static_cast<uint64_t>(width) * height;
+            for (uint32_t i = 0; i < 2; ++i) {
+                m_history[i] = createPersistent(m_context, m_allocator, pixels * sizeof(GpuHistory),
+                                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                kHistoryNames[i]);
+                m_visHistory[i] = createPersistent(m_context, m_allocator,
+                                                   pixels * sizeof(VisibilityTexel),
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                   kVisHistoryNames[i]);
+                m_taaHistory[i] = createPersistent(m_context, m_allocator, pixels * sizeof(uint32_t) * 2,
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                   kTaaHistoryNames[i]);
+            }
             m_accumWidth = width;
             m_accumHeight = height;
             recreated = true;
         }
-        reset = recreated || !m_lastPathTraced || !sameAccumulationKey(uniforms, m_accumKey) ||
-                scene.generation() != m_accumGeneration;
-        if (reset) m_accumSamples = 0;
 
-        trace = pt.maxSamples == 0 || m_accumSamples < pt.maxSamples;
+        reset = recreated || !m_lastPathTraced || !sameResetKey(uniforms, m_accumKey) ||
+                scene.generation() != m_accumGeneration || pt.historyCap != m_lastSettings.historyCap;
+        havePrev = m_lastPathTraced && !recreated;
+        sameCamera = havePrev && sameCameraFields(uniforms, m_accumKey);
+        if (reset) {
+            m_accumSamples = 0;
+            m_taaValid = false;
+        }
+        // The still count (for maxSamples) restarts on a reset or a camera change; the history
+        // itself does not (a camera change reprojects it).
+        if (reset || !sameCamera) m_stillSamples = 0;
+        trace = pt.maxSamples == 0 || m_stillSamples < pt.maxSamples;
         sampleIndex = m_accumSamples;
-        samplesAfter = trace ? m_accumSamples + 1 : m_accumSamples;
-        invSampleCount = 1.0f / static_cast<float>(std::max<uint32_t>(samplesAfter, 1));
-        m_accumSamples = samplesAfter;
+        if (trace) {
+            ++m_accumSamples;
+            ++m_stillSamples;
+        }
+        taaHavePrev = taa && m_taaValid;
+
+        readIdx = m_cur;
+        writeIdx = 1u - m_cur;
+        m_cur = writeIdx;
+        m_prevUniforms = prevCopy;
         m_accumKey = uniforms;
         m_accumGeneration = scene.generation();
+        m_lastSettings = pt;
     }
 
     std::memcpy(slot.uniforms.mapped(), &uniforms, sizeof uniforms);
+    std::memcpy(static_cast<uint8_t*>(slot.uniforms.mapped()) + sizeof(FrameUniforms), &prevCopy,
+                sizeof prevCopy);
     m_lastUniforms = uniforms;
 
     slot.counted = counting;
@@ -302,6 +414,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     slot.height = height;
 
     const VkDeviceAddress frameAddr = slot.uniforms.address;
+    const VkDeviceAddress prevAddr = frameAddr + sizeof(FrameUniforms);
     const VkDeviceAddress nodesAddr = scene.nodes();
     const VkDeviceAddress attrsAddr = scene.attrs();
     const VkDeviceAddress materialsAddr = scene.materials();
@@ -315,10 +428,53 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     visDesc.height = height;
     const ImageHandle visibility = graph.createImage("visibility", visDesc);
 
-    BufferHandle accumH{};
-    if (pathTraced) {
-        accumH = graph.importBuffer("voxel_accum", m_accum.handle, m_accum.size, m_accum.address,
-                                    Access::ComputeWrite, Access::ComputeWrite);
+    BufferHandle histW{};
+    BufferHandle histR{};
+    BufferHandle visHistW{};
+    BufferHandle visHistR{};
+    BufferHandle taaW{};
+    BufferHandle taaR{};
+    if (pathView) {
+        histW = graph.importBuffer(kHistoryNames[writeIdx], m_history[writeIdx].handle,
+                                   m_history[writeIdx].size, m_history[writeIdx].address,
+                                   Access::ComputeWrite, Access::ComputeWrite);
+        histR = graph.importBuffer(kHistoryNames[readIdx], m_history[readIdx].handle,
+                                   m_history[readIdx].size, m_history[readIdx].address,
+                                   Access::ComputeWrite, Access::ComputeWrite);
+        visHistW = graph.importBuffer(kVisHistoryNames[writeIdx], m_visHistory[writeIdx].handle,
+                                      m_visHistory[writeIdx].size, m_visHistory[writeIdx].address,
+                                      Access::ComputeWrite, Access::ComputeWrite);
+        visHistR = graph.importBuffer(kVisHistoryNames[readIdx], m_visHistory[readIdx].handle,
+                                      m_visHistory[readIdx].size, m_visHistory[readIdx].address,
+                                      Access::ComputeWrite, Access::ComputeWrite);
+        if (taa) {
+            taaW = graph.importBuffer(kTaaHistoryNames[writeIdx], m_taaHistory[writeIdx].handle,
+                                      m_taaHistory[writeIdx].size, m_taaHistory[writeIdx].address,
+                                      Access::ComputeWrite, Access::ComputeWrite);
+            taaR = graph.importBuffer(kTaaHistoryNames[readIdx], m_taaHistory[readIdx].handle,
+                                      m_taaHistory[readIdx].size, m_taaHistory[readIdx].address,
+                                      Access::ComputeWrite, Access::ComputeWrite);
+        }
+    }
+
+    // Colour images. Without denoise and TAA the path tracer writes hdr directly; otherwise
+    // into pt_raw, which TAA (denoise off) or nothing else (denoise on) reads.
+    const bool directHdr = pathView && !denoise && !taa;
+    ImageHandle ptRaw{};
+    ImageHandle ptDenoised{};
+    if (pathView && !directHdr) {
+        GraphImageDesc rawDesc;
+        rawDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        rawDesc.width = width;
+        rawDesc.height = height;
+        ptRaw = graph.createImage("pt_raw", rawDesc);
+    }
+    if (denoise && taa) {
+        GraphImageDesc denoisedDesc;
+        denoisedDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        denoisedDesc.width = width;
+        denoisedDesc.height = height;
+        ptDenoised = graph.createImage("pt_denoised", denoisedDesc);
     }
 
     BindlessHeap& heap = m_heap;
@@ -326,8 +482,14 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const PipelineHandle primary = m_primary;
     const PipelineHandle shade = m_shade;
     const PipelineHandle pathTrace = m_pathTrace;
+    const PipelineHandle denoisePrep = m_denoisePrep;
+    const PipelineHandle atrous = m_atrous;
+    const PipelineHandle remodulate = m_remodulate;
+    const PipelineHandle taaPipeline = m_taa;
     const VkDeviceAddress lightsAddr = scene.lights();
-    const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetAccum : 0u);
+    const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetHistory : 0u) |
+                           (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u);
+    const float historyCap = static_cast<float>(std::max<uint32_t>(pt.historyCap, 1u));
 
     if (counting) {
         graph.addPass(
@@ -351,9 +513,10 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 pass.use(hashH, Access::ComputeWrite);
                 pass.use(statsH, Access::ComputeWrite);
             }
+            if (pathView) pass.use(visHistW, Access::ComputeWrite);
         },
-        [&heap, &pipelines, primary, visibility, hashH, statsH, counting, hashMask, rootLevel,
-         frameAddr, nodesAddr, attrsAddr, width, height](PassContext& ctx) {
+        [&heap, &pipelines, primary, visibility, hashH, statsH, visHistW, pathView, counting,
+         hashMask, rootLevel, frameAddr, nodesAddr, attrsAddr, width, height](PassContext& ctx) {
             VkCommandBuffer cmd = ctx.cmd();
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(primary));
             heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -364,6 +527,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             push.attrs = attrsAddr;
             push.hashTable = counting ? ctx.address(hashH) : 0;
             push.stats = counting ? ctx.address(statsH) : 0;
+            push.visibilityCopy = pathView ? ctx.address(visHistW) : 0;
             push.visibility = ctx.storageIndex(visibility);
             push.rootLevel = rootLevel;
             push.hashMask = hashMask;
@@ -372,15 +536,178 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
         });
 
-    if (!pathTraced) {
+    if (pathView) {
+        const ImageHandle ptOut = directHdr ? hdr : ptRaw;
+        graph.addPass(
+            "pathtrace",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(visHistR, Access::ComputeRead);
+                pass.use(histR, Access::ComputeRead);
+                pass.use(histW, Access::ComputeWrite);
+                pass.use(ptOut, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, pathTrace, visibility, visHistR, histR, histW, ptOut, frameAddr,
+             prevAddr, nodesAddr, attrsAddr, materialsAddr, lightsAddr, rootLevel, flags,
+             sampleIndex, historyCap, width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pathTrace));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                PathTracePush push{};
+                push.frame = frameAddr;
+                push.prevFrame = prevAddr;
+                push.nodes = nodesAddr;
+                push.attrs = attrsAddr;
+                push.materials = materialsAddr;
+                push.lights = lightsAddr;
+                push.historyPrev = ctx.address(histR);
+                push.historyCur = ctx.address(histW);
+                push.prevVisibility = ctx.address(visHistR);
+                push.visibility = ctx.storageIndex(visibility);
+                push.output = ctx.storageIndex(ptOut);
+                push.rootLevel = rootLevel;
+                push.flags = flags;
+                push.sampleIndex = sampleIndex;
+                push.historyCap = historyCap;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
+
+    if (denoise) {
+        // Two RGBA32F images ping-pong through the a-trous iterations; src holds the last output.
+        GraphImageDesc floatDesc;
+        floatDesc.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        floatDesc.width = width;
+        floatDesc.height = height;
+        const ImageHandle denoiseA = graph.createImage("denoise_a", floatDesc);
+        const ImageHandle denoiseB = graph.createImage("denoise_b", floatDesc);
+
+        graph.addPass(
+            "denoise_prep",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(histW, Access::ComputeRead);
+                pass.use(denoiseA, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, denoisePrep, visibility, denoiseA, histW, frameAddr,
+             materialsAddr, width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(denoisePrep));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                DenoisePush push{};
+                push.frame = frameAddr;
+                push.materials = materialsAddr;
+                push.history = ctx.address(histW);
+                push.visibility = ctx.storageIndex(visibility);
+                push.output = ctx.storageIndex(denoiseA);
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+
+        ImageHandle src = denoiseA;
+        ImageHandle dst = denoiseB;
+        for (uint32_t k = 0; k < kDenoiseIterations; ++k) {
+            const uint32_t step = 1u << k;
+            graph.addPass(
+                "atrous",
+                [&](PassBuilder& pass) {
+                    pass.use(visibility, Access::ComputeRead);
+                    pass.use(src, Access::ComputeRead);
+                    pass.use(dst, Access::ComputeWrite);
+                },
+                [&heap, &pipelines, atrous, visibility, src, dst, frameAddr, materialsAddr, step,
+                 width, height](PassContext& ctx) {
+                    VkCommandBuffer cmd = ctx.cmd();
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(atrous));
+                    heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                    DenoisePush push{};
+                    push.frame = frameAddr;
+                    push.materials = materialsAddr;
+                    push.visibility = ctx.storageIndex(visibility);
+                    push.input = ctx.storageIndex(src);
+                    push.output = ctx.storageIndex(dst);
+                    push.step = step;
+                    heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                    vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+                });
+            std::swap(src, dst);
+        }
+
+        const ImageHandle remodOut = taa ? ptDenoised : hdr;
+        graph.addPass(
+            "remodulate",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(src, Access::ComputeRead);
+                pass.use(remodOut, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, remodulate, visibility, src, remodOut, frameAddr, materialsAddr,
+             width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(remodulate));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                DenoisePush push{};
+                push.frame = frameAddr;
+                push.materials = materialsAddr;
+                push.visibility = ctx.storageIndex(visibility);
+                push.input = ctx.storageIndex(src);
+                push.output = ctx.storageIndex(remodOut);
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
+
+    if (taa) {
+        const ImageHandle colour = denoise ? ptDenoised : ptRaw;
+        graph.addPass(
+            "taa",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(colour, Access::ComputeRead);
+                pass.use(taaR, Access::ComputeRead);
+                pass.use(taaW, Access::ComputeWrite);
+                pass.use(hdr, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, taaPipeline, visibility, colour, taaR, taaW, hdr, frameAddr,
+             prevAddr, taaHavePrev, width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(taaPipeline));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                TaaPush push{};
+                push.frame = frameAddr;
+                push.prevFrame = prevAddr;
+                push.historyIn = ctx.address(taaR);
+                push.historyOut = ctx.address(taaW);
+                push.visibility = ctx.storageIndex(visibility);
+                push.current = ctx.storageIndex(colour);
+                push.output = ctx.storageIndex(hdr);
+                push.flags = taaHavePrev ? kTaaHavePrev : 0u;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
+
+    if (params.view != DebugView::PathTraced) { // shade draws the other views (History from history)
         graph.addPass(
             "shade",
             [&](PassBuilder& pass) {
                 pass.use(visibility, Access::ComputeRead);
                 pass.use(hdr, Access::ComputeWrite);
+                if (historyView) pass.use(histW, Access::ComputeRead);
             },
-            [&heap, &pipelines, shade, visibility, hdr, frameAddr, materialsAddr, width,
-             height](PassContext& ctx) {
+            [&heap, &pipelines, shade, visibility, hdr, histW, historyView, frameAddr,
+             materialsAddr, historyCap, width, height](PassContext& ctx) {
                 VkCommandBuffer cmd = ctx.cmd();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(shade));
                 heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -388,40 +715,10 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 ShadePush push{};
                 push.frame = frameAddr;
                 push.materials = materialsAddr;
+                push.history = historyView ? ctx.address(histW) : 0;
                 push.visibility = ctx.storageIndex(visibility);
                 push.output = ctx.storageIndex(hdr);
-                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
-
-                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
-            });
-    } else {
-        graph.addPass(
-            "pathtrace",
-            [&](PassBuilder& pass) {
-                pass.use(visibility, Access::ComputeRead);
-                pass.use(accumH, Access::ComputeWrite);
-                pass.use(hdr, Access::ComputeWrite);
-            },
-            [&heap, &pipelines, pathTrace, visibility, hdr, accumH, frameAddr, nodesAddr,
-             attrsAddr, materialsAddr, lightsAddr, rootLevel, flags, sampleIndex, invSampleCount,
-             width, height](PassContext& ctx) {
-                VkCommandBuffer cmd = ctx.cmd();
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pathTrace));
-                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
-
-                PathTracePush push{};
-                push.frame = frameAddr;
-                push.nodes = nodesAddr;
-                push.attrs = attrsAddr;
-                push.materials = materialsAddr;
-                push.lights = lightsAddr;
-                push.accum = ctx.address(accumH);
-                push.visibility = ctx.storageIndex(visibility);
-                push.output = ctx.storageIndex(hdr);
-                push.rootLevel = rootLevel;
-                push.flags = flags;
-                push.sampleIndex = sampleIndex;
-                push.invSampleCount = invSampleCount;
+                push.historyCap = historyCap;
                 heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
                 vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
@@ -465,29 +762,57 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             });
     }
 
-    m_lastPathTraced = pathTraced;
+    m_lastPathTraced = pathView;
+    m_taaValid = taa; // TAA wrote taaHistory[writeIdx] this frame (false when TAA is off)
     return visibility;
 }
 
-void VoxelRenderer::readAccumulationNow(Uploader& uploader, PtImage& out) const {
-    TV_ASSERT(m_accum, "readAccumulationNow: no accumulation buffer (no path traced frame yet)");
-    const uint32_t n = std::max<uint32_t>(m_accumSamples, 1);
+void VoxelRenderer::readHistoryNow(Uploader& uploader, PtImage& out,
+                                   std::vector<float>* counts) const {
+    TV_ASSERT(m_history[m_cur], "readHistoryNow: no history buffer (no path traced frame yet)");
     const uint64_t count = static_cast<uint64_t>(m_accumWidth) * m_accumHeight;
-    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count * kAccumTexelBytes);
-    std::vector<float> texels(static_cast<size_t>(count) * 4);
-    uploader.download(m_accum, 0, texels.data(), bytes);
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count * sizeof(GpuHistory));
+    std::vector<float> texels(static_cast<size_t>(count) * kHistoryFloats);
+    uploader.download(m_history[m_cur], 0, texels.data(), bytes);
 
-    const float inv = 1.0f / static_cast<float>(n);
     out.width = m_accumWidth;
     out.height = m_accumHeight;
-    out.samples = n;
     out.mean.resize(static_cast<size_t>(count));
     out.lumSecondMoment.resize(static_cast<size_t>(count));
+    if (counts) counts->resize(static_cast<size_t>(count));
+    // Samples per pixel: the smallest n, floored (with a still camera every pixel has n = this).
+    float minN = texels.empty() ? 0.0f : texels[kHistoryFloats - 1];
     for (size_t i = 0; i < out.mean.size(); ++i) {
-        const float* t = &texels[i * 4];
-        out.mean[i] = vec3(t[0], t[1], t[2]) * inv;
-        out.lumSecondMoment[i] = t[3] * inv;
+        const float* t = &texels[i * kHistoryFloats];
+        out.mean[i] = vec3(t[0], t[1], t[2]);
+        out.lumSecondMoment[i] = t[3];
+        if (counts) (*counts)[i] = t[4];
+        minN = std::min(minN, t[4]);
     }
+    out.samples = static_cast<uint32_t>(std::floor(std::max(minN, 0.0f)));
+}
+
+bool VoxelRenderer::readTaaHistoryNow(Uploader& uploader, std::vector<float>& out) const {
+    out.clear();
+    // The TAA pass of the last frame wrote taaHistory[m_cur] (m_cur is the index that frame
+    // wrote); m_taaValid is false when that frame was not path traced with TAA on.
+    if (!m_lastPathTraced || !m_taaValid || !m_taaHistory[m_cur]) return false;
+    const uint64_t count = static_cast<uint64_t>(m_accumWidth) * m_accumHeight;
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count * sizeof(uint32_t) * 2);
+    std::vector<uint32_t> packed(static_cast<size_t>(count) * 2);
+    uploader.download(m_taaHistory[m_cur], 0, packed.data(), bytes);
+
+    // uvec2 per texel: x = packHalf2x16(r, g), y = packHalf2x16(b, a) (low half first).
+    out.resize(static_cast<size_t>(count) * 4);
+    for (size_t i = 0; i < static_cast<size_t>(count); ++i) {
+        const uint32_t x = packed[2 * i];
+        const uint32_t y = packed[2 * i + 1];
+        out[4 * i + 0] = halfBitsToFloat(x & 0xFFFFu);
+        out[4 * i + 1] = halfBitsToFloat(x >> 16);
+        out[4 * i + 2] = halfBitsToFloat(y & 0xFFFFu);
+        out[4 * i + 3] = halfBitsToFloat(y >> 16);
+    }
+    return true;
 }
 
 VoxelFrameStats VoxelRenderer::readStatsNow() const {

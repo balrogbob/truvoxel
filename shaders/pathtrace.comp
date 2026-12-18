@@ -2,8 +2,9 @@
 
 // GPU path tracer (M4): one sample per pixel per frame, following the estimator written step by
 // step in src/render/pt_common.hpp. The first hit comes from the visibility buffer written by
-// primary.comp; the bounces trace through the same voxel DDA (voxel_traverse.glsl). The
-// accumulation (rgb = sum of samples, w = sum of luminance^2) is updated only on sample frames.
+// primary.comp; the bounces trace through the same voxel DDA (voxel_traverse.glsl). Each pixel
+// first gathers its previous history (reprojected with common/reproject.glsl, rule in
+// render/reprojection.hpp), then adds one sample to it when TV_PT_TRACE_SAMPLE is set.
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
@@ -16,25 +17,28 @@
 #include "common/camera.glsl"
 #include "common/voxel_traverse.glsl"
 #include "common/pt_common.glsl"
+#include "common/reproject.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// Must match tv::PathTracePush in src/render/gpu_types.hpp (80 bytes, scalar layout).
+// Must match tv::PathTracePush in src/render/gpu_types.hpp (96 bytes, scalar layout).
 // The field is named outImage because `output` is a reserved word in GLSL.
 layout(push_constant, scalar) uniform PathTracePush {
-    uint64_t frame;      // TvFrameUniforms*
-    uint64_t nodes;      // voxel::Node[]
-    uint64_t attrs;      // voxel::VoxelAttr[]
-    uint64_t materials;  // TvMaterial[kMaxMaterials]
-    uint64_t lights;     // TvLight[lightCount]
-    uint64_t accum;      // vec4[width * height]
-    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
-    uint outImage;       // storage image index (R16G16B16A16_SFLOAT, written)
+    uint64_t frame;          // TvFrameUniforms* (this frame)
+    uint64_t prevFrame;      // TvFrameUniforms* of the previous path-traced frame
+    uint64_t nodes;          // voxel::Node[]
+    uint64_t attrs;          // voxel::VoxelAttr[]
+    uint64_t materials;      // TvMaterial[kMaxMaterials]
+    uint64_t lights;         // TvLight[lightCount]
+    uint64_t historyPrev;    // TvHistory[width * height], previous frame (read)
+    uint64_t historyCur;     // TvHistory[width * height], this frame (written)
+    uint64_t prevVisibility; // VisibilityTexel[width * height] of the previous frame
+    uint visibility;         // storage image index (R32G32B32A32_UINT, read)
+    uint outImage;           // storage image index (R16G16B16A16_SFLOAT, written: mean)
     uint rootLevel;
-    uint flags;          // TV_PT_TRACE_SAMPLE | TV_PT_RESET_ACCUM
-    uint sampleIndex;
-    float invSampleCount;
-    uint reserved[2];
+    uint flags;              // TV_PT_* (TRACE_SAMPLE, RESET_HISTORY, SAME_CAMERA, HAVE_PREV)
+    uint sampleIndex;        // RNG stream index
+    float historyCap;        // >= 1
 } pc;
 
 const float kPi = 3.14159265358979323846;
@@ -158,6 +162,80 @@ vec3 sanitize(vec3 L) {
     return L;
 }
 
+// History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
+// none. Sky pixels only take history from the same pixel with kPtSameCamera; face-0 pixels never.
+TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
+    const TvHistory none = TvHistory(vec3(0.0), 0.0, 0.0);
+    const uint w = f.width;
+    const uint i = pixel.y * w + pixel.x;
+    const bool sameCamera = (pc.flags & TV_PT_SAME_CAMERA) != 0u;
+    const TvFrameUniforms fp = TvFrameRef(pc.prevFrame).f;
+
+    if (!tvVisHit(vis)) {
+        if (!sameCamera || tvVisHit(TvVisBufRef(pc.prevVisibility).v[i])) {
+            return none;
+        }
+        TvHistory h = TvHistoryRef(pc.historyPrev).h[i];
+        h.n = min(h.n, pc.historyCap);
+        return h;
+    }
+    const ivec3 nf = tvVisNormal(vis);
+    if (nf == ivec3(0)) {
+        return none;
+    }
+
+    precise vec3 p = tvHitPoint(f, pixel, tvVisT(vis));
+    const float tol = tvReprojectTolerance(f, p);
+    const bool coarse = tvPixelFootprint(f, length(p - f.cameraPosition)) >= 1.0;
+
+    ivec2 tapPos[4];
+    float tapW[4];
+    uint count = 0u;
+    if (sameCamera) {
+        tapPos[0] = ivec2(pixel);
+        tapW[0] = 1.0;
+        count = 1u;
+    } else {
+        vec2 q;
+        if (!tvProjectToPixel(fp, p, q) || !tvInsidePrevFrame(fp, q)) {
+            return none;
+        }
+        count = tvBilinearTaps(fp, q, tapPos, tapW);
+    }
+
+    // Weights over the taps that are the same surface (wKept) against all taps (wAll). The
+    // taps nearest q must mostly agree, so a pixel whose own ray was blocked does not borrow a
+    // neighbour's history across a silhouette.
+    float wAll = 0.0;
+    float wSum = 0.0;
+    vec3 mean = vec3(0.0);
+    float lum2 = 0.0;
+    float nSum = 0.0;
+    for (uint k = 0u; k < count; ++k) {
+        const ivec2 tap = tapPos[k];
+        const uint ti = uint(tap.y) * w + uint(tap.x);
+        wAll += tapW[k];
+        const uvec4 prevTexel = TvVisBufRef(pc.prevVisibility).v[ti];
+        if (!tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse)) {
+            continue;
+        }
+        const TvHistory hk = TvHistoryRef(pc.historyPrev).h[ti];
+        wSum += tapW[k];
+        mean += tapW[k] * hk.mean;
+        lum2 += tapW[k] * hk.lum2;
+        nSum += tapW[k] * hk.n;
+    }
+    if (!(wSum > 0.0) || !(wSum >= TV_REPROJECT_MIN_WEIGHT * wAll)) {
+        return none;
+    }
+    const float inv = 1.0 / wSum;
+    TvHistory h;
+    h.mean = mean * inv;
+    h.lum2 = lum2 * inv;
+    h.n = min(nSum * inv, pc.historyCap);
+    return h;
+}
+
 void main() {
     const TvFrameUniforms f = TvFrameRef(pc.frame).f;
     const uvec2 pixel = gl_GlobalInvocationID.xy;
@@ -168,21 +246,25 @@ void main() {
 
     const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
 
-    vec4 acc;
+    // History is gathered only when it is valid and not reset; otherwise n starts at 0.
+    const bool haveHistory = (pc.flags & TV_PT_RESET_HISTORY) == 0u &&
+                             (pc.flags & TV_PT_HAVE_PREV) != 0u;
+    TvHistory h = TvHistory(vec3(0.0), 0.0, 0.0);
+    if (haveHistory) {
+        h = gatherHistory(pixel, f, vis);
+    }
+
     if ((pc.flags & TV_PT_TRACE_SAMPLE) != 0u) {
         vec3 origin;
         vec3 dir0;
         tvCameraRay(f, pixel, origin, dir0);
-        const vec3 L = sanitize(estimate(pixel, f, dir0, vis));
-        const float lum = tvLuminance(L);
-        const vec4 prior = (pc.flags & TV_PT_RESET_ACCUM) != 0u
-                               ? vec4(0.0)
-                               : TvAccumRef(pc.accum).v[i];
-        acc = prior + vec4(L, lum * lum);
-        TvAccumRef(pc.accum).v[i] = acc;
-    } else {
-        acc = TvAccumRef(pc.accum).v[i];
+        const vec3 Ls = sanitize(estimate(pixel, f, dir0, vis));
+        const float lum = tvLuminance(Ls);
+        h.n = min(h.n + 1.0, pc.historyCap);
+        h.mean = h.mean + (Ls - h.mean) / h.n;
+        h.lum2 = h.lum2 + (lum * lum - h.lum2) / h.n;
     }
 
-    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(acc.rgb * pc.invSampleCount, 1.0));
+    TvHistoryRef(pc.historyCur).h[i] = h;
+    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(h.mean), 1.0));
 }

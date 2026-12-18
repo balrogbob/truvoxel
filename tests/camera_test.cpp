@@ -443,6 +443,40 @@ TV_TEST(CameraCornerRays) {
     TV_CHECK(tv::dot(br, frame.cameraUp) < 0.0f);
 }
 
+TV_TEST(CameraJitterMovesSample) {
+    // Jitter (0.25, -0.25) samples pixel (px, py) at (px + 0.75, py + 0.25) in the continuous
+    // convention of the ray formula (pixel centre at +0.5); the jitter-free ray at that
+    // position must be identical.
+    Camera c;
+    c.position = vec3(3.0f, -2.0f, 7.0f);
+    c.yaw = -0.6f;
+    c.pitch = 0.25f;
+    FrameUniforms jittered{};
+    tv::fillCameraUniforms(c, 37, 23, jittered);
+    jittered.jitterX = 0.25f;
+    jittered.jitterY = -0.25f;
+    FrameUniforms plain = jittered;
+    plain.jitterX = 0.0f;
+    plain.jitterY = 0.0f;
+    for (uint32_t py = 0; py < 23; py += 5) {
+        for (uint32_t px = 0; px < 37; px += 3) {
+            const tv::voxel::Ray a = tv::cameraRay(jittered, px, py);
+            // Continuous position (px + 0.75, py + 0.25) with the formula evaluated directly.
+            const float cx = static_cast<float>(px) + 0.75f;
+            const float cy = static_cast<float>(py) + 0.25f;
+            const float ndcX = (cx * plain.invWidth) * 2.0f - 1.0f;
+            const float ndcY = 1.0f - (cy * plain.invHeight) * 2.0f;
+            const float sx = ndcX * plain.tanHalfFovY * plain.aspect;
+            const float sy = ndcY * plain.tanHalfFovY;
+            const vec3 expect = (plain.cameraForward + plain.cameraRight * sx) + plain.cameraUp * sy;
+            TV_CHECK(a.direction == expect);
+            // And the jitter-free ray of pixel (px, py) differs from it (jitter does move it).
+            if (px == 0 && py == 0)
+                TV_CHECK(!(tv::cameraRay(plain, px, py).direction == a.direction));
+        }
+    }
+}
+
 TV_TEST(FillCameraUniformsFields) {
     Camera c;
     c.position = vec3(1.0f, 2.0f, 3.0f);
@@ -653,7 +687,7 @@ TV_TEST(VisibilityBitLayout) {
 }
 
 TV_TEST(DebugViewNames) {
-    TV_CHECK_EQ(tv::kDebugViewCount, 8u);
+    TV_CHECK_EQ(tv::kDebugViewCount, 9u);
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Shaded)) == "shaded");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Normal)) == "normal");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Depth)) == "depth");
@@ -662,6 +696,7 @@ TV_TEST(DebugViewNames) {
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::VoxelId)) == "voxel");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Face)) == "face");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::PathTraced)) == "path");
+    TV_CHECK(std::string(tv::debugViewName(tv::DebugView::History)) == "history");
     for (uint32_t i = 0; i < tv::kDebugViewCount; ++i) {
         const tv::DebugView view = static_cast<tv::DebugView>(i);
         tv::DebugView parsed = tv::DebugView::Face;
