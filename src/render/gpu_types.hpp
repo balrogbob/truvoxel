@@ -67,10 +67,11 @@ struct FrameUniforms {
     float jitterX;         // sub-pixel offset of every primary ray this frame, in pixels, in
     float jitterY;         // [-0.5, 0.5) (TAA; 0 when TAA is off); see the camera ray formula
     // Level of detail (M7, voxel/lod.hpp). Every traversal of the frame (primary, shadow,
-    // bounce, cache refresh) uses the LodView {lodNodes, cameraPosition, lodScale}.
+    // bounce, cache refresh) uses the LodView {lodNodes, cameraPosition, lodScale, lodRecords}.
     float lodScale;        // voxel::lodScale(bias, tanHalfFovY, height); 0 = LOD off
     uint64_t lodNodes;     // voxel::NodeLod[node count] (GpuVoxelScene::lod()); 0 = LOD off
-    uint64_t reserved3;
+    uint64_t lodRecords;   // voxel::LodRecord[] (GpuVoxelScene::lodRecords()); set whenever
+                           // lodNodes is (the appearance of LOD hits, voxel/lod.hpp)
 };
 static_assert(sizeof(FrameUniforms) == 208);
 static_assert(offsetof(FrameUniforms, lodScale) == 188);
@@ -337,7 +338,8 @@ static_assert(sizeof(GpuCacheRebuild) == 32);
 //   x = voxel.x | voxel.y << 16
 //   y = voxel.z | face << 16 | lodLevel << 19 | min(steps, 255) << 23 | hit << 31
 //   z = floatBitsToUint(t)
-//   w = material | storedNormal << 16      (VoxelAttr as stored; material 0 = miss)
+//   w = surface id (pt_common.hpp, Surface): lodLevel 0: material | storedNormal << 16
+//       (VoxelAttr as stored; material 0 = miss); lodLevel > 0: the LodRecord index
 // y layout: bits 0..15 voxel.z, bits 16..18 face (0 none/start-inside, 1 +x, 2 -x, 3 +y, 4 -y,
 // 5 +z, 6 -z: the face normal), bits 19..22 lodLevel (e of the hit cell, 0..15; voxel is
 // the cell's min corner, M7), bits 23..30 min(steps, 255), bit 31 hit.
@@ -354,8 +356,9 @@ struct DecodedVisibility {
     uint32_t lodLevel = 0; // e of the hit cell (0..15)
     uint32_t steps = 0;   // clamped to 255
     float t = 0.0f;
-    uint16_t material = 0;
-    uint16_t storedNormal = 0;
+    uint16_t material = 0;     // lodLevel 0 only (0 when lodLevel > 0)
+    uint16_t storedNormal = 0; // lodLevel 0 only (0 when lodLevel > 0)
+    uint32_t lodRecord = 0;    // lodLevel > 0 only: the LodRecord index (w)
 };
 
 uint32_t encodeFace(ivec3 normal); // (0,0,0) -> 0, (+1,0,0) -> 1, (-1,0,0) -> 2, ... (-z) -> 6

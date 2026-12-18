@@ -643,9 +643,16 @@ TV_TEST(path_compare_adaptive_limit) {
 TV_TEST(path_reference_lod_solid_cube_analytic) {
     VoxelTree tree{4};
     Materials materials{};
-    materials[1] = material(vec3(0.5f), vec3(1.0f));
+    // 511 / 1023: exact in the 10-bit LOD albedo, so a blended cell reproduces the material.
+    const float albedo = 511.0f / 1023.0f;
+    materials[1] = material(vec3(albedo), vec3(1.0f));
     tree.fillBox({64, 64, 64}, {128, 128, 128}, attr(1));
-    const std::vector<tv::voxel::NodeLod> lod = tv::voxel::buildLod(tree);
+    std::vector<tv::voxel::LodMaterial> lodMaterials(materials.size());
+    for (size_t i = 0; i < materials.size(); ++i) {
+        lodMaterials[i].albedo = materials[i].albedo;
+        lodMaterials[i].emission = materials[i].emission;
+    }
+    const tv::voxel::LodData lod = tv::voxel::buildLod(tree, lodMaterials);
     const LightList lights = tv::buildLightList(tree, materials);
 
     // Camera 200 voxels from the cube's centre, looking along +z at it.
@@ -660,7 +667,7 @@ TV_TEST(path_reference_lod_solid_cube_analytic) {
     frame.lodScale = tv::voxel::lodScale(8.0f, frame.tanHalfFovY, kSize);
 
     // The LOD path is really exercised: some pixels hit a cell of level > 0.
-    const tv::voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, lod.records};
     uint32_t hits = 0;
     uint32_t coarseHits = 0;
     for (uint32_t py = 0; py < kSize; ++py) {
@@ -676,8 +683,8 @@ TV_TEST(path_reference_lod_solid_cube_analytic) {
     TV_CHECK(hits > 0);
     TV_CHECK(coarseHits > 0);
 
-    const float hitValue = 1.0f + 0.5f * sky;
-    const PtImage withLod = tv::renderReference(tree, materials, lights, frame, 2, 1, lod);
+    const float hitValue = 1.0f + albedo * sky;
+    const PtImage withLod = tv::renderReference(tree, materials, lights, frame, 2, 1, &lod);
     const PtImage withoutLod = tv::renderReference(tree, materials, lights, frame, 2, 1);
     int wrong = 0;
     for (uint32_t py = 0; py < kSize; ++py) {
@@ -692,4 +699,51 @@ TV_TEST(path_reference_lod_solid_cube_analytic) {
         }
     }
     TV_CHECK_EQ(wrong, 0);
+}
+
+// M7 Surface (pt_common.hpp): a voxel id reads the material table (material clamped to the last
+// entry), a LOD id reads its LodRecord (albedo and emission decoded as lod.hpp packs them, the
+// material clamped too).
+TV_TEST(path_surface_of_voxel_and_record) {
+    Materials materials{};
+    materials[7] = material(vec3(0.1f, 0.2f, 0.3f), vec3(1.0f, 2.0f, 3.0f));
+    materials[tv::kMaxMaterials - 1] = material(vec3(0.4f, 0.5f, 0.6f), vec3(0.0f));
+
+    // Level 0: id = material | storedNormal << 16.
+    const tv::pt::Surface v =
+        tv::pt::surfaceOf(materials.data(), nullptr, 0, 7u | (0x1234u << 16));
+    TV_CHECK(v.albedo == vec3(0.1f, 0.2f, 0.3f));
+    TV_CHECK(v.emission == vec3(1.0f, 2.0f, 3.0f));
+    TV_CHECK_EQ(v.storedNormal, uint16_t(0x1234));
+    TV_CHECK_EQ(v.material, uint16_t(7));
+
+    // Material ids beyond the table clamp to its last entry (300 > kMaxMaterials - 1 = 255).
+    const tv::pt::Surface clamped = tv::pt::surfaceOf(materials.data(), nullptr, 0, 300u);
+    TV_CHECK(clamped.albedo == materials[tv::kMaxMaterials - 1].albedo);
+    TV_CHECK_EQ(clamped.material, uint16_t(tv::kMaxMaterials - 1));
+
+    // Level > 0: id = LodRecord index.
+    std::vector<tv::voxel::LodRecord> records(2);
+    records[0].albedo = tv::voxel::packLodAlbedo(vec3(0.25f, 0.5f, 0.75f));
+    records[0].emission = tv::voxel::packRgb9e5(vec3(1.0f, 2.0f, 4.0f));
+    records[0].normalMaterial = 0x42u | (300u << 16);
+    records[1].albedo = tv::voxel::packLodAlbedo(vec3(0.9f, 0.1f, 0.0f));
+    records[1].emission = tv::voxel::packRgb9e5(vec3(0.0f));
+    records[1].normalMaterial = 0x17u | (9u << 16);
+
+    const tv::pt::Surface r = tv::pt::surfaceOf(materials.data(), records.data(), 3, 0);
+    TV_CHECK(r.albedo == tv::voxel::unpackLodAlbedo(records[0].albedo));
+    TV_CHECK(r.emission == vec3(1.0f, 2.0f, 4.0f));
+    TV_CHECK_EQ(r.storedNormal, uint16_t(0x42));
+    TV_CHECK_EQ(r.material, uint16_t(tv::kMaxMaterials - 1));
+
+    const tv::pt::Surface r1 = tv::pt::surfaceOf(materials.data(), records.data(), 1, 1);
+    TV_CHECK(r1.albedo == tv::voxel::unpackLodAlbedo(records[1].albedo));
+    TV_CHECK(r1.emission == vec3(0.0f));
+    TV_CHECK_EQ(r1.storedNormal, uint16_t(0x17));
+    TV_CHECK_EQ(r1.material, uint16_t(9));
+
+    // surfaceId: the attribute word at level 0, the record index above it.
+    TV_CHECK_EQ(tv::pt::surfaceId(0, 99, VoxelAttr{5, 0x8001}), 5u | (0x8001u << 16));
+    TV_CHECK_EQ(tv::pt::surfaceId(2, 99, VoxelAttr{5, 0x8001}), 99u);
 }

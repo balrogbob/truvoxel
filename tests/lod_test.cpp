@@ -1,6 +1,9 @@
 // Tests for the view-dependent LOD data and descent (voxel/lod.hpp): buildLod, the leaf rule,
-// lodScale and lodQuery.
+// lodScale, lodQuery and the appearance records (blend, packing, layout).
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <random>
@@ -20,19 +23,27 @@ using tv::vec3;
 using tv::voxel::buildLod;
 using tv::voxel::childCoord;
 using tv::voxel::childGroup;
+using tv::voxel::childIndex;
+using tv::voxel::decodeNormal;
+using tv::voxel::encodeNormal;
 using tv::voxel::groupChildMask;
 using tv::voxel::LodCell;
+using tv::voxel::LodData;
+using tv::voxel::LodMaterial;
+using tv::voxel::LodRecord;
 using tv::voxel::LodView;
-using tv::voxel::childIndex;
-using tv::voxel::lodGroupRep;
+using tv::voxel::lodGroupRecord;
 using tv::voxel::lodIsLeaf;
 using tv::voxel::lodQuery;
+using tv::voxel::lodRecordAttr;
 using tv::voxel::lodScale;
-using tv::voxel::NodeLod;
 using tv::voxel::Node;
-using tv::voxel::packAttr;
-using tv::voxel::unpackAttr;
+using tv::voxel::NodeLod;
+using tv::voxel::packLodAlbedo;
+using tv::voxel::packRgb9e5;
 using tv::voxel::rankBelow;
+using tv::voxel::unpackLodAlbedo;
+using tv::voxel::unpackRgb9e5;
 using tv::voxel::VoxelAttr;
 using tv::voxel::VoxelTree;
 
@@ -60,22 +71,10 @@ void markReachable(const VoxelTree& tree, uint32_t node, uint32_t level, std::ve
     }
 }
 
-// Solid voxel with a distinct attribute per position.
-VoxelAttr distinctAttr(int32_t x, int32_t y, int32_t z) {
-    return VoxelAttr{static_cast<uint16_t>(1 + (x + 3 * y + 5 * z) % 200),
-                     static_cast<uint16_t>(0x100 + x + 16 * y + 256 * z)};
-}
-
 // Fills the whole level-1 block at block coordinates (bx, by, bz) of a 16^3 tree (rootLevel 2).
 void fillBlock(VoxelTree& tree, int32_t bx, int32_t by, int32_t bz) {
     tree.fillBox(ivec3{4 * bx, 4 * by, 4 * bz}, ivec3{4 * bx + 4, 4 * by + 4, 4 * bz + 4},
                  VoxelAttr{7, 0});
-}
-
-// Same as fillBlock with material `material`.
-void fillBlockWith(VoxelTree& tree, int32_t bx, int32_t by, int32_t bz, uint16_t material) {
-    tree.fillBox(ivec3{4 * bx, 4 * by, 4 * bz}, ivec3{4 * bx + 4, 4 * by + 4, 4 * bz + 4},
-                 VoxelAttr{material, 0});
 }
 
 // Surface voxel by definition (lod.hpp, "exposed"): solid, and a face neighbour is empty or
@@ -110,6 +109,207 @@ void checkExposureAll(const VoxelTree& tree, const std::vector<NodeLod>& lod) {
     }
 }
 
+// ---- Brute-force appearance (lod.hpp, "Appearance"), from tree queries only ----
+
+// Blend sums of a cell, as the spec defines them, in plain doubles.
+struct RefBlend {
+    double w = 0.0; // W
+    double n = 0.0; // solid voxels
+    double wAlbedo[3] = {}, uAlbedo[3] = {};
+    double wEmission[3] = {}, uEmission[3] = {};
+    double wNormal[3] = {}, uNormal[3] = {};
+    uint32_t material = 0; // dominant material
+};
+
+void addRef(RefBlend& a, const RefBlend& b) {
+    a.w += b.w;
+    a.n += b.n;
+    for (int k = 0; k < 3; ++k) {
+        a.wAlbedo[k] += b.wAlbedo[k];
+        a.uAlbedo[k] += b.uAlbedo[k];
+        a.wEmission[k] += b.wEmission[k];
+        a.uEmission[k] += b.uEmission[k];
+        a.wNormal[k] += b.wNormal[k];
+        a.uNormal[k] += b.uNormal[k];
+    }
+}
+
+// The blend of the single voxel v: its face weight is the number of empty face neighbours.
+RefBlend refVoxel(const VoxelTree& tree, std::span<const LodMaterial> mats, ivec3 v) {
+    RefBlend r;
+    const std::optional<VoxelAttr> a = tree.get(v);
+    if (!a)
+        return r;
+    const ivec3 steps[6] = {ivec3{1, 0, 0},  ivec3{-1, 0, 0}, ivec3{0, 1, 0},
+                            ivec3{0, -1, 0}, ivec3{0, 0, 1},  ivec3{0, 0, -1}};
+    int empty = 0;
+    for (const ivec3& s : steps) {
+        const ivec3 p = v + s;
+        if (!tree.contains(p) || !tree.get(p))
+            ++empty;
+    }
+    const LodMaterial m = a->material < mats.size() ? mats[a->material] : LodMaterial{};
+    r.w = empty;
+    r.n = 1.0;
+    r.material = a->material;
+    for (int k = 0; k < 3; ++k) {
+        r.wAlbedo[k] = empty * double(m.albedo[k]);
+        r.uAlbedo[k] = double(m.albedo[k]);
+        r.wEmission[k] = empty * double(m.emission[k]);
+        r.uEmission[k] = double(m.emission[k]);
+    }
+    if (a->normal != 0) {
+        const vec3 d = decodeNormal(a->normal);
+        for (int k = 0; k < 3; ++k) {
+            r.wNormal[k] = empty * double(d[k]);
+            r.uNormal[k] = double(d[k]);
+        }
+    }
+    return r;
+}
+
+// The blend of the cell [origin, origin + size)^3. Sub-cells are the 8 halves in index order
+// k = x + 2y + 4z; the dominant sub-cell has the largest U (U = W when the cell's W > 0, else
+// the solid count), ties to the lowest k.
+RefBlend refCell(const VoxelTree& tree, std::span<const LodMaterial> mats, ivec3 origin,
+                 int32_t size) {
+    if (size == 1)
+        return refVoxel(tree, mats, origin);
+    const int32_t h = size / 2;
+    std::array<RefBlend, 8> sub;
+    RefBlend total;
+    for (int k = 0; k < 8; ++k) {
+        const ivec3 o = origin + ivec3{(k & 1) * h, ((k >> 1) & 1) * h, ((k >> 2) & 1) * h};
+        sub[k] = refCell(tree, mats, o, h);
+        addRef(total, sub[k]);
+    }
+    if (total.n > 0.0) {
+        const bool weighted = total.w > 0.0;
+        double best = -1.0;
+        for (int k = 0; k < 8; ++k) {
+            const double u = weighted ? sub[k].w : sub[k].n;
+            if (u > best) {
+                best = u;
+                total.material = sub[k].material;
+            }
+        }
+    }
+    return total;
+}
+
+// Checks one record against the brute-force blend of its cell. Albedo and emission are within
+// the quantisation (albedo: 1/1023 per channel; emission: RGB9E5's 2^-9 of the largest channel).
+void checkRecord(const LodRecord& rec, const RefBlend& ref) {
+    if (ref.n == 0.0) {
+        TV_CHECK(rec.albedo == 0 && rec.emission == 0 && rec.normalMaterial == 0);
+        return;
+    }
+    const bool weighted = ref.w > 0.0;
+    const double total = weighted ? ref.w : ref.n;
+    const vec3 alb = unpackLodAlbedo(rec.albedo);
+    const vec3 em = unpackRgb9e5(rec.emission);
+    double maxEm = 1.0;
+    for (int k = 0; k < 3; ++k)
+        maxEm = std::max(maxEm, std::fabs(weighted ? ref.wEmission[k] / total
+                                                   : ref.uEmission[k] / total));
+    for (int k = 0; k < 3; ++k) {
+        const double expAlbedo = (weighted ? ref.wAlbedo[k] : ref.uAlbedo[k]) / total;
+        TV_CHECK(std::fabs(double(alb[k]) - expAlbedo) <= 1e-3);
+        const double expEmission = (weighted ? ref.wEmission[k] : ref.uEmission[k]) / total;
+        TV_CHECK(std::fabs(double(em[k]) - expEmission) <= 0.002 * maxEm + 1e-6);
+    }
+    const double nx = weighted ? ref.wNormal[0] : ref.uNormal[0];
+    const double ny = weighted ? ref.wNormal[1] : ref.uNormal[1];
+    const double nz = weighted ? ref.wNormal[2] : ref.uNormal[2];
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    const uint16_t enc = static_cast<uint16_t>(rec.normalMaterial & 0xFFFFu);
+    if (len >= 1e-3) {
+        TV_CHECK(enc != 0);
+        const vec3 want = normalize(vec3{static_cast<float>(nx), static_cast<float>(ny),
+                                         static_cast<float>(nz)});
+        TV_CHECK(dot(decodeNormal(enc), want) > 0.99f);
+    }
+    TV_CHECK_EQ(lodRecordAttr(rec).material, static_cast<uint16_t>(ref.material));
+}
+
+// Checks every record of every reachable node of `tree` (node cell and group cells) against
+// the brute-force blend, walking the tree with the cell origins.
+void checkAllRecords(const VoxelTree& tree, const LodData& lod, std::span<const LodMaterial> mats,
+                     uint32_t node, uint32_t level, ivec3 origin) {
+    const NodeLod& nl = lod.nodes[node];
+    TV_REQUIRE(nl.recordBase < lod.records.size());
+    checkRecord(lod.records[nl.recordBase], refCell(tree, mats, origin, tv::voxel::levelSize(level)));
+    const int32_t sc = tv::voxel::levelSize(level - 1);
+    const int32_t gSize = 2 * sc;
+    for (uint32_t g = 0; g < 8; ++g) {
+        if (((nl.groups >> g) & 1u) == 0)
+            continue;
+        const ivec3 gOrigin = origin + ivec3{static_cast<int32_t>(g & 1) * gSize,
+                                             static_cast<int32_t>((g >> 1) & 1) * gSize,
+                                             static_cast<int32_t>(g >> 2) * gSize};
+        const uint32_t record = lodGroupRecord(nl, g);
+        TV_REQUIRE(record < lod.records.size());
+        checkRecord(lod.records[record], refCell(tree, mats, gOrigin, gSize));
+    }
+    if (level <= 1)
+        return;
+    const Node& n = tree.nodes()[node];
+    for (uint32_t i = 0; i < 64; ++i) {
+        if (((n.mask() >> i) & 1u) != 0)
+            checkAllRecords(tree, lod, mats, childSlot(tree, node, i), level - 1,
+                            origin + childCoord(i) * sc);
+    }
+}
+
+// Materials 1..count-1 with random albedo and emission (index 0 unused).
+std::vector<LodMaterial> randomMaterials(std::mt19937& gen, int count) {
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    std::vector<LodMaterial> mats(static_cast<size_t>(count));
+    for (LodMaterial& m : mats) {
+        m.albedo = vec3{u(gen), u(gen), u(gen)};
+        m.emission = u(gen) < 0.3f ? vec3{2.0f * u(gen), u(gen), 0.5f * u(gen)} : vec3{};
+    }
+    return mats;
+}
+
+// Random solids of materials 1..6, some with stored normals, plus a buried box.
+void fillRandomScene(VoxelTree& tree, std::mt19937& gen) {
+    std::uniform_int_distribution<int32_t> pos(0, 15);
+    std::uniform_int_distribution<int> mat(1, 6);
+    std::uniform_int_distribution<int> withNormal(0, 2);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    for (int i = 0; i < 1200; ++i) {
+        uint16_t normal = 0;
+        if (withNormal(gen) != 0)
+            normal = encodeNormal(normalize(vec3{u(gen) - 0.5f, u(gen) - 0.5f, u(gen) + 0.3f}));
+        tree.set(ivec3{pos(gen), pos(gen), pos(gen)},
+                 VoxelAttr{static_cast<uint16_t>(mat(gen)), normal});
+    }
+    tree.fillBox(ivec3{4, 4, 4}, ivec3{12, 12, 12}, VoxelAttr{3, encodeNormal(vec3{0, 1, 0})});
+}
+
+// Terrain-like 16^3 scene: a surface at y = 8 for x < 8 that steps down to y = 4 for x >= 8.
+// Grass (material 1, normal up) is the top voxel of each column, dirt (material 2) below it.
+void fillTerrain(VoxelTree& tree) {
+    const uint16_t up = encodeNormal(vec3{0.0f, 1.0f, 0.0f});
+    for (int32_t z = 0; z < 16; ++z)
+        for (int32_t x = 0; x < 16; ++x) {
+            const int32_t top = x < 8 ? 8 : 4;
+            for (int32_t y = 0; y < top; ++y) {
+                const VoxelAttr a = y == top - 1 ? VoxelAttr{1, up} : VoxelAttr{2, 0};
+                tree.set(ivec3{x, y, z}, a);
+            }
+        }
+}
+
+// Materials of fillTerrain: grass (green) and dirt (brown).
+std::vector<LodMaterial> terrainMaterials() {
+    std::vector<LodMaterial> mats(3);
+    mats[1].albedo = vec3{0.2f, 0.6f, 0.1f};
+    mats[2].albedo = vec3{0.45f, 0.3f, 0.15f};
+    return mats;
+}
+
 } // namespace
 
 TV_TEST(LodGroupChildMasks) {
@@ -138,17 +338,17 @@ TV_TEST(LodScaleFormula) {
 
 TV_TEST(LodIsLeafOffWhenDisabled) {
     std::vector<NodeLod> lodNodes(1);
-    const LodView noNodes{std::span<const NodeLod>{}, vec3{0.0f, 0.0f, 0.0f}, 1.0f};
+    const LodView noNodes{std::span<const NodeLod>{}, vec3{0.0f, 0.0f, 0.0f}, 1.0f, {}};
     TV_CHECK(!lodIsLeaf(noNodes, ivec3{0, 0, 0}, 1 << 20));
-    const LodView zeroScale{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f};
+    const LodView zeroScale{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, {}};
     TV_CHECK(!lodIsLeaf(zeroScale, ivec3{1000, 0, 0}, 1));
-    const LodView on{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f};
+    const LodView on{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, {}};
     TV_CHECK(lodIsLeaf(on, ivec3{100000, 0, 0}, 16));
 }
 
 TV_TEST(LodIsLeafThreshold) {
     std::vector<NodeLod> lodNodes(1);
-    const LodView view{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f};
+    const LodView view{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, {}};
     // Cell of size 16 at (x, 0, 0): centre (x + 8, 8, 8); leaf iff dist2 * 0.01 >= 256,
     // i.e. dist2 >= 25600. Values chosen well away from the boundary.
     // x = 100: dist2 = 108^2 + 8^2 + 8^2 = 11792 (not a leaf).
@@ -166,7 +366,7 @@ TV_TEST(LodBuildLevel1CollapsedIsMask) {
     tree.set(ivec3{0, 0, 0}, VoxelAttr{3, 1});
     tree.set(ivec3{3, 2, 1}, VoxelAttr{4, 2});
     tree.set(ivec3{2, 3, 3}, VoxelAttr{5, 3});
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const std::vector<NodeLod> lod = buildLod(tree).nodes;
     TV_REQUIRE(lod.size() == tree.nodes().size());
     const uint32_t leaf = childSlot(tree, 0, 0);
     TV_CHECK(tree.nodes()[leaf].mask() == lod[leaf].collapsed());
@@ -182,30 +382,13 @@ TV_TEST(LodBuildGroupThresholds) {
     tree.set(ivec3{0, 0, 0}, VoxelAttr{3, 1});
     tree.set(ivec3{1, 0, 0}, VoxelAttr{3, 1});
     tree.set(ivec3{0, 1, 0}, VoxelAttr{3, 1});
-    std::vector<NodeLod> lod = buildLod(tree);
+    std::vector<NodeLod> lod = buildLod(tree).nodes;
     const uint32_t leaf = childSlot(tree, 0, 0);
     TV_CHECK_EQ(lod[leaf].groups & 1u, 0u);
     tree.set(ivec3{1, 1, 0}, VoxelAttr{3, 1});
-    lod = buildLod(tree);
+    lod = buildLod(tree).nodes;
     TV_CHECK_EQ(lod[leaf].groups & 1u, 1u);
     TV_CHECK_EQ(lod[leaf].groups, 1u);
-}
-
-TV_TEST(LodBuildRepAttrFirstSolidInBitOrder) {
-    // Group 1 of block (0,0,0) holds exactly four solid voxels: local (2,0,0), (3,0,0), (2,1,0),
-    // (3,1,0). Their lowest bit is child 2 (local (2,0,0)), so repAttr is that voxel's attribute.
-    VoxelTree tree(2);
-    tree.set(ivec3{3, 1, 0}, distinctAttr(3, 1, 0));
-    tree.set(ivec3{2, 0, 0}, distinctAttr(2, 0, 0));
-    tree.set(ivec3{3, 0, 0}, distinctAttr(3, 0, 0));
-    tree.set(ivec3{2, 1, 0}, distinctAttr(2, 1, 0));
-    const std::vector<NodeLod> lod = buildLod(tree);
-    const uint32_t leaf = childSlot(tree, 0, 0);
-    TV_CHECK_EQ(lod[leaf].groups, 2u);
-    TV_CHECK_EQ(lod[leaf].repAttr, packAttr(distinctAttr(2, 0, 0)));
-    // Root: one collapsed child at most, so no group and a zero repAttr.
-    TV_CHECK_EQ(lod[0].groups, 0u);
-    TV_CHECK_EQ(lod[0].repAttr, 0u);
 }
 
 TV_TEST(LodBuildLevel2Collapsed) {
@@ -222,7 +405,7 @@ TV_TEST(LodBuildLevel2Collapsed) {
                 for (int32_t x = 0; x < 2; ++x)
                     tree.set(ivec3{4 + 2 * gx + x, 4 + 2 * gy + y, 2 * gz + z}, VoxelAttr{7, 0});
     }
-    std::vector<NodeLod> lod = buildLod(tree);
+    std::vector<NodeLod> lod = buildLod(tree).nodes;
     const uint32_t blockA = childSlot(tree, 0, localIndex(0, 0, 0));
     const uint32_t blockD = childSlot(tree, 0, localIndex(1, 1, 0));
     TV_CHECK_EQ(lod[blockA].groups, 0xFFu);
@@ -235,14 +418,11 @@ TV_TEST(LodBuildLevel2Collapsed) {
 
     // A fourth collapsed child in the same root group makes the root group solid.
     fillBlock(tree, 1, 1, 0); // block D fully solid (its groups become 0xFF)
-    lod = buildLod(tree);
+    lod = buildLod(tree).nodes;
     TV_CHECK_EQ(lod[blockD].groups, 0xFFu);
     TV_CHECK_EQ(lod[0].collapsed(), uint64_t(1) | (uint64_t(1) << 1) | (uint64_t(1) << 4) |
                                         (uint64_t(1) << 5));
     TV_CHECK_EQ(lod[0].groups, 1u);
-    // Group 0 of the root takes the attribute of the first collapsed child (block A), whose
-    // group 0 takes its first voxel (0,0,0), which is material 7 from fillBlock.
-    TV_CHECK_EQ(lod[0].repAttr, packAttr(VoxelAttr{7, 0}));
 }
 
 TV_TEST(LodBuildUnusedSlotsZero) {
@@ -255,7 +435,7 @@ TV_TEST(LodBuildUnusedSlotsZero) {
         tree.set(ivec3{pos(gen), pos(gen), pos(gen)}, VoxelAttr{static_cast<uint16_t>(1 + i % 9), 5});
     tree.eraseBox(ivec3{0, 0, 0}, ivec3{40, 64, 64});
     TV_REQUIRE(tree.validate());
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const std::vector<NodeLod> lod = buildLod(tree).nodes;
     std::vector<bool> seen(tree.nodes().size(), false);
     markReachable(tree, 0, tree.rootLevel(), seen);
     int freeSlots = 0;
@@ -266,9 +446,48 @@ TV_TEST(LodBuildUnusedSlotsZero) {
         TV_CHECK_EQ(lod[i].collapsedLo, 0u);
         TV_CHECK_EQ(lod[i].collapsedHi, 0u);
         TV_CHECK_EQ(lod[i].groups, 0u);
-        TV_CHECK_EQ(lod[i].repAttr, 0u);
+        TV_CHECK_EQ(lod[i].recordBase, 0u);
     }
     TV_CHECK(freeSlots > 0);
+}
+
+TV_TEST(LodRecordLayout) {
+    // Every record belongs to exactly one live node: its own cell, then one per set group bit.
+    VoxelTree tree(3); // 64^3
+    std::mt19937 gen(12);
+    std::uniform_int_distribution<int32_t> pos(0, 63);
+    for (int i = 0; i < 3000; ++i)
+        tree.set(ivec3{pos(gen), pos(gen), pos(gen)}, VoxelAttr{static_cast<uint16_t>(1 + i % 5), 0});
+    tree.fillBox(ivec3{8, 8, 8}, ivec3{40, 40, 40}, VoxelAttr{7, 0});
+    const LodData lod = buildLod(tree);
+    TV_REQUIRE(lod.nodes.size() == tree.nodes().size());
+    std::vector<int> owners(lod.records.size(), 0);
+    std::vector<bool> seen(tree.nodes().size(), false);
+    markReachable(tree, 0, tree.rootLevel(), seen);
+    for (size_t node = 0; node < lod.nodes.size(); ++node) {
+        if (!seen[node])
+            continue;
+        const NodeLod& n = lod.nodes[node];
+        TV_REQUIRE(n.recordBase < lod.records.size());
+        ++owners[n.recordBase];
+        for (uint32_t g = 0; g < 8; ++g) {
+            if (((n.groups >> g) & 1u) == 0)
+                continue;
+            const uint32_t r = lodGroupRecord(n, g);
+            TV_REQUIRE(r < lod.records.size());
+            ++owners[r];
+        }
+    }
+    for (const int count : owners)
+        TV_CHECK_EQ(count, 1);
+}
+
+TV_TEST(LodRecordsNeverEmpty) {
+    VoxelTree tree(2); // 16^3, no voxels
+    const LodData lod = buildLod(tree);
+    TV_CHECK(!lod.records.empty());
+    TV_CHECK_EQ(lod.records[0].albedo, 0u);
+    TV_CHECK_EQ(lod.records[0].normalMaterial, 0u);
 }
 
 TV_TEST(LodQueryDisabledMatchesTree) {
@@ -278,8 +497,8 @@ TV_TEST(LodQueryDisabledMatchesTree) {
     for (int i = 0; i < 400; ++i)
         tree.set(ivec3{pos(gen), pos(gen), pos(gen)}, VoxelAttr{static_cast<uint16_t>(1 + i % 5), 9});
     fillBlock(tree, 2, 2, 2);
-    const std::vector<NodeLod> lod = buildLod(tree);
-    const LodView disabled{lod, vec3{0.0f, 0.0f, 0.0f}, 0.0f};
+    const LodData data = buildLod(tree);
+    const LodView disabled{data.nodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, data.records};
     for (int32_t z = 0; z < 16; ++z)
         for (int32_t y = 0; y < 16; ++y)
             for (int32_t x = 0; x < 16; ++x) {
@@ -320,11 +539,11 @@ TV_TEST(LodQueryFarCameraGroupsAreLeaves) {
     fillBlock(tree, 1, 0, 0);
     fillBlock(tree, 1, 0, 1);
     fillBlock(tree, 1, 1, 1);
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const LodData data = buildLod(tree);
     // Far away and a large scale: at the root every group (size 8) is a leaf, so each voxel
     // answers with its group: level 2 * 2 - 1 = 3, min corner v & ~7.
-    const LodView view{lod, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f};
-    const uint32_t rootGroups = lod[0].groups;
+    const LodView view{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, data.records};
+    const uint32_t rootGroups = data.nodes[0].groups;
     TV_CHECK(rootGroups != 0); // the far root groups are not all empty in this scene
     for (int32_t z = 0; z < 16; ++z)
         for (int32_t y = 0; y < 16; ++y)
@@ -341,7 +560,7 @@ TV_TEST(LodQueryFarCameraGroupsAreLeaves) {
 TV_TEST(LodExposureCubeInTree) {
     VoxelTree tree(2); // 16^3
     tree.fillBox(ivec3{4, 4, 4}, ivec3{12, 12, 12}, VoxelAttr{7, 0}); // 8^3 cube, blocks 1..2
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const std::vector<NodeLod> lod = buildLod(tree).nodes;
     const uint32_t inner = childSlot(tree, 0, localIndex(1, 1, 1));
     auto exposedAt = [&](int32_t x, int32_t y, int32_t z) {
         return ((lod[inner].exposed() >> localIndex(x, y, z)) & 1u) != 0;
@@ -360,7 +579,7 @@ TV_TEST(LodExposureCubeInTree) {
 TV_TEST(LodExposureTreeBoundary) {
     VoxelTree tree(2); // 16^3, fully solid
     tree.fillBox(ivec3{0, 0, 0}, ivec3{16, 16, 16}, VoxelAttr{7, 0});
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const std::vector<NodeLod> lod = buildLod(tree).nodes;
     // The outside of the tree is empty: voxels on the tree faces are exposed, the rest is not.
     const uint32_t corner = childSlot(tree, 0, localIndex(0, 0, 0));
     const uint32_t inner = childSlot(tree, 0, localIndex(1, 1, 1));
@@ -383,27 +602,34 @@ TV_TEST(LodExposureMatchesBruteForce) {
         tree.set(ivec3{pos(gen), pos(gen), pos(gen)},
                  VoxelAttr{static_cast<uint16_t>(1 + i % 7), 4});
     tree.fillBox(ivec3{4, 4, 4}, ivec3{12, 12, 12}, VoxelAttr{7, 0});
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const std::vector<NodeLod> lod = buildLod(tree).nodes;
     checkExposureAll(tree, lod);
 }
 
-TV_TEST(LodRepPrefersSurface) {
+TV_TEST(LodDominantPrefersSurface) {
     VoxelTree tree(2); // 16^3
     // Solid below y = 8 (material 1); the top layer of block (1,1,1), y = 7, has material 2.
     tree.fillBox(ivec3{0, 0, 0}, ivec3{16, 8, 16}, VoxelAttr{1, 0});
     tree.fillBox(ivec3{4, 7, 4}, ivec3{8, 8, 8}, VoxelAttr{2, 0});
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const LodData data = buildLod(tree);
+    const std::vector<NodeLod>& lod = data.nodes;
     const uint32_t node = childSlot(tree, 0, localIndex(1, 1, 1));
     // Sides and bottom are surrounded by solid; only the top layer (local y = 3) is exposed.
     TV_CHECK(lod[node].exposed() == 0xF000F000F000F000ull);
     TV_CHECK_EQ(lod[node].groups, 0xFFu);
-    // Group 2 is the lowest group with a surface voxel (gy = 1), so the node takes material 2.
-    TV_CHECK_EQ(lod[node].repAttr, packAttr(VoxelAttr{2, 0}));
     checkExposureAll(tree, lod);
+
+    // The block's cell takes material 2: its top layer carries all the weight (W > 0), and
+    // group gy = 1 (the top layer) takes it. Group gy = 0 has W = 0, so it takes the unweighted
+    // dominant material 1.
+    const LodRecord& cell = data.records[lod[node].recordBase];
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(cell).material, 2);
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[lodGroupRecord(lod[node], 0)]).material, 1);
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[lodGroupRecord(lod[node], 2)]).material, 2);
 
     // Far camera, scale chosen so that 2-voxel groups are leaves and 4- and 8-cells are not.
     // Each group of the node answers with its surface voxel: material 2 for gy = 1, else 1.
-    const LodView view{lod, vec3{-1000.0f, 5.5f, 5.5f}, 0.003f};
+    const LodView view{lod, vec3{-1000.0f, 5.5f, 5.5f}, 0.003f, data.records};
     for (int32_t z = 4; z < 8; ++z)
         for (int32_t y = 4; y < 8; ++y)
             for (int32_t x = 4; x < 8; ++x) {
@@ -415,32 +641,7 @@ TV_TEST(LodRepPrefersSurface) {
             }
 }
 
-TV_TEST(LodRepFromSurfaceChild) {
-    VoxelTree tree(2); // 16^3, fully solid
-    tree.fillBox(ivec3{0, 0, 0}, ivec3{16, 16, 16}, VoxelAttr{1, 0});
-    fillBlockWith(tree, 2, 2, 2, 5); // block 42: interior, no surface voxels
-    fillBlockWith(tree, 3, 2, 2, 9); // block 43: on the +x tree face, surface voxels
-    const std::vector<NodeLod> lod = buildLod(tree);
-    const uint32_t interior = childSlot(tree, 0, localIndex(2, 2, 2));
-    const uint32_t face = childSlot(tree, 0, localIndex(3, 2, 2));
-    TV_CHECK(lod[interior].exposed() == 0);
-    TV_CHECK(lod[face].exposed() != 0);
-    // Root group 7 holds blocks {2,3}^3. Its first collapsed child (42) has no surface, so the
-    // group takes the first surface child, 43: material 9, not the interior material 5.
-    TV_CHECK_EQ(lod[0].repAttr, packAttr(VoxelAttr{1, 0})); // group 0 (block 0 is on the faces)
-
-    const LodView view{lod, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f};
-    for (int32_t z = 8; z < 16; ++z)
-        for (int32_t y = 8; y < 16; ++y)
-            for (int32_t x = 8; x < 16; ++x) {
-                const LodCell c = lodQuery(tree, &view, ivec3{x, y, z});
-                TV_CHECK(c.solid);
-                TV_CHECK_EQ(c.level, 3u);
-                TV_CHECK(c.attr == (VoxelAttr{9, 0}));
-            }
-}
-
-TV_TEST(LodGroupRepMatchesQuery) {
+TV_TEST(LodGroupRecordMatchesQuery) {
     VoxelTree tree(3); // 64^3
     std::mt19937 gen(31);
     std::uniform_int_distribution<int32_t> pos(0, 63);
@@ -449,10 +650,10 @@ TV_TEST(LodGroupRepMatchesQuery) {
                  VoxelAttr{static_cast<uint16_t>(1 + i % 6), static_cast<uint16_t>(i)});
     tree.fillBox(ivec3{8, 8, 8}, ivec3{40, 40, 40}, VoxelAttr{7, 0});
     tree.fillBox(ivec3{48, 0, 16}, ivec3{64, 24, 64}, VoxelAttr{8, 0});
-    const std::vector<NodeLod> lod = buildLod(tree);
+    const LodData data = buildLod(tree);
     // A far camera (every group a leaf) and a near one (a mix of leaf sizes).
-    const LodView views[2] = {LodView{lod, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f},
-                              LodView{lod, vec3{20.0f, 20.0f, -30.0f}, 0.05f}};
+    const LodView views[2] = {LodView{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, data.records},
+                              LodView{data.nodes, vec3{20.0f, 20.0f, -30.0f}, 0.05f, data.records}};
     for (const LodView& view : views) {
         int checked = 0;
         for (int32_t z = 0; z < 64; ++z)
@@ -476,9 +677,126 @@ TV_TEST(LodGroupRepMatchesQuery) {
                     const uint32_t i = childIndex(
                         ivec3{(x >> shL) & 3, (y >> shL) & 3, (z >> shL) & 3});
                     const uint32_t g = childGroup(i);
-                    TV_CHECK(c.attr == unpackAttr(lodGroupRep(tree, view.nodes, node, L, g)));
+                    TV_CHECK_EQ(c.record, lodGroupRecord(data.nodes[node], g));
+                    TV_CHECK(c.attr == lodRecordAttr(data.records[c.record]));
                     ++checked;
                 }
         TV_CHECK(checked > 0);
     }
+}
+
+TV_TEST(LodAlbedoRoundTrip) {
+    // Quantisation step 1/1023: the decode is within half a step of the input.
+    const float tol = 1.0f / 2046.0f + 1e-6f;
+    for (int i = 0; i <= 100; ++i) {
+        const float c = static_cast<float>(i) / 100.0f;
+        const vec3 back = unpackLodAlbedo(packLodAlbedo(vec3{c, 1.0f - c, c}));
+        TV_CHECK(std::fabs(back.x - c) <= tol);
+        TV_CHECK(std::fabs(back.y - (1.0f - c)) <= tol);
+        TV_CHECK(std::fabs(back.z - c) <= tol);
+    }
+    const vec3 zero = unpackLodAlbedo(packLodAlbedo(vec3{0.0f, 0.0f, 0.0f}));
+    TV_CHECK(zero == vec3{});
+    const vec3 one = unpackLodAlbedo(packLodAlbedo(vec3{1.0f, 1.0f, 1.0f}));
+    TV_CHECK(std::fabs(one.x - 1.0f) <= tol && std::fabs(one.y - 1.0f) <= tol);
+    // Out-of-range input clamps to [0, 1].
+    TV_CHECK(packLodAlbedo(vec3{2.0f, -1.0f, 0.0f}) == 1023u);
+    // Half: 0.5 * 1023 = 511.5 rounds up to 512; the decode is within 1/2046 of 0.5.
+    const vec3 half = unpackLodAlbedo(packLodAlbedo(vec3{0.5f, 0.5f, 0.5f}));
+    TV_CHECK(std::fabs(half.x - 0.5f) <= tol);
+}
+
+TV_TEST(LodRgb9e5RoundTrip) {
+    // Zero and one are exact.
+    TV_CHECK_EQ(packRgb9e5(vec3{}), 0u);
+    TV_CHECK((unpackRgb9e5(0) == vec3{}));
+    TV_CHECK((unpackRgb9e5(packRgb9e5(vec3{1.0f, 1.0f, 1.0f})) == vec3{1.0f, 1.0f, 1.0f}));
+    // (12, 0.5, 0) is exactly representable: 384 * 2^-5 and 16 * 2^-5.
+    TV_CHECK((unpackRgb9e5(packRgb9e5(vec3{12.0f, 0.5f, 0.0f})) == vec3{12.0f, 0.5f, 0.0f}));
+    // The top of the range is exact: 511 * 2^7 = 65408.
+    TV_CHECK(unpackRgb9e5(packRgb9e5(vec3{65408.0f, 0.0f, 0.0f})).x == 65408.0f);
+    // Out-of-range input clamps.
+    TV_CHECK(unpackRgb9e5(packRgb9e5(vec3{1.0e6f, 0.0f, 0.0f})).x == 65408.0f);
+
+    // Random values: each channel within half an ulp of the largest channel's scale (2^-9).
+    std::mt19937 gen(77);
+    std::uniform_real_distribution<float> u(0.0f, 100.0f);
+    for (int i = 0; i < 500; ++i) {
+        const vec3 c{u(gen), u(gen) * 0.01f, u(gen) * 0.5f};
+        const vec3 back = unpackRgb9e5(packRgb9e5(c));
+        const float maxc = std::max({c.x, c.y, c.z});
+        const float tol = maxc * (1.0f / 512.0f) + 1e-6f;
+        for (int k = 0; k < 3; ++k)
+            TV_CHECK(std::fabs(back[k] - c[k]) <= tol);
+    }
+
+    // A handcrafted word: e = 16 (scale 2^-8), mantissas (256, 384, 0) decode to (1, 1.5, 0).
+    const uint32_t word = 256u | (384u << 9) | (16u << 27);
+    TV_CHECK((unpackRgb9e5(word) == vec3{1.0f, 1.5f, 0.0f}));
+}
+
+TV_TEST(LodRecordAttrUnpacks) {
+    const uint16_t enc = encodeNormal(vec3{0.0f, 0.0f, 1.0f});
+    const LodRecord r{0, 0, uint32_t(enc) | (uint32_t(7) << 16), 0};
+    TV_CHECK(lodRecordAttr(r) == (VoxelAttr{7, enc}));
+}
+
+TV_TEST(LodBlendMatchesBruteForceRandom) {
+    VoxelTree tree(2); // 16^3
+    std::mt19937 gen(0xB1E0);
+    fillRandomScene(tree, gen);
+    const std::vector<LodMaterial> mats = randomMaterials(gen, 7);
+    const LodData data = buildLod(tree, mats);
+    TV_REQUIRE(tree.validate());
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+TV_TEST(LodBlendMatchesBruteForceTerrain) {
+    VoxelTree tree(2); // 16^3
+    fillTerrain(tree);
+    const std::vector<LodMaterial> mats = terrainMaterials();
+    const LodData data = buildLod(tree, mats);
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+
+    // The step: the level-1 group at x 6..7, y 6..7, z 4..5 of block (1,1,1) holds dirt at
+    // y = 6 and grass at y = 7. Face weights: grass (6,7,4) 1, (7,7,4) 2, (6,7,5) 1, (7,7,5) 2;
+    // dirt (7,6,4) 1, (7,6,5) 1 (the step's +x side), (6,6,4) and (6,6,5) 0. W = 8, so the blend
+    // is 0.75 grass + 0.25 dirt, not the plain half and half.
+    const uint32_t block = childSlot(tree, 0, localIndex(1, 1, 1));
+    TV_REQUIRE(((data.nodes[block].groups >> 3) & 1u) != 0);
+    const LodRecord& group = data.records[lodGroupRecord(data.nodes[block], 3)];
+    const vec3 alb = unpackLodAlbedo(group.albedo);
+    TV_CHECK(std::fabs(alb.x - 0.2625f) <= 1e-3f);
+    TV_CHECK(std::fabs(alb.y - 0.525f) <= 1e-3f);
+    TV_CHECK(std::fabs(alb.z - 0.1125f) <= 1e-3f);
+    // Dominant voxel: the first of the two weight-2 grass voxels, (7,7,4), material 1 (grass).
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(group).material, 1);
+    // The normal of the group is up (only grass carries one).
+    const vec3 n = decodeNormal(static_cast<uint16_t>(group.normalMaterial & 0xFFFFu));
+    TV_CHECK(dot(n, vec3{0.0f, 1.0f, 0.0f}) > 0.99f);
+}
+
+TV_TEST(LodBuriedCellUsesUnweightedAverage) {
+    // A solid 16^3 box of material 1 with one voxel of material 2 inside block (1,1,1). Every
+    // voxel of that block (and of its group 0) is buried, so W = 0 and the blend is unweighted.
+    VoxelTree tree(2);
+    tree.fillBox(ivec3{0, 0, 0}, ivec3{16, 16, 16}, VoxelAttr{1, 0});
+    tree.set(ivec3{4, 4, 4}, VoxelAttr{2, 0});
+    const std::vector<LodMaterial> mats = {LodMaterial{}, LodMaterial{vec3{0.2f, 0.4f, 0.6f}, vec3{}},
+                                           LodMaterial{vec3{1.0f, 0.0f, 0.5f}, vec3{}}};
+    const LodData data = buildLod(tree, mats);
+    const uint32_t block = childSlot(tree, 0, localIndex(1, 1, 1));
+    // Block: 63 voxels of material 1 and one of material 2, plain average.
+    const vec3 cell = unpackLodAlbedo(data.records[data.nodes[block].recordBase].albedo);
+    TV_CHECK(std::fabs(cell.x - (63.0f * 0.2f + 1.0f) / 64.0f) <= 1e-3f);
+    TV_CHECK(std::fabs(cell.y - (63.0f * 0.4f) / 64.0f) <= 1e-3f);
+    TV_CHECK(std::fabs(cell.z - (63.0f * 0.6f + 0.5f) / 64.0f) <= 1e-3f);
+    // Group 0 holds 7 of material 1 and the material-2 voxel: plain average over 8.
+    const vec3 group = unpackLodAlbedo(data.records[lodGroupRecord(data.nodes[block], 0)].albedo);
+    TV_CHECK(std::fabs(group.x - (7.0f * 0.2f + 1.0f) / 8.0f) <= 1e-3f);
+    TV_CHECK(std::fabs(group.y - (7.0f * 0.4f) / 8.0f) <= 1e-3f);
+    // Unweighted ties go to the lowest index: the material-2 voxel (local index 0) wins.
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[lodGroupRecord(data.nodes[block], 0)]).material, 2);
+    TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[data.nodes[block].recordBase]).material, 2);
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
 }

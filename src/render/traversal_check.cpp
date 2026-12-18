@@ -122,33 +122,45 @@ bool nearEdgeAt(const voxel::Ray& ray, ivec3 v, int32_t size, double t, double e
     return nearPlanes >= 2;
 }
 
+// The surface id of a GPU hit (gpu_types.hpp: the LodRecord index at lodLevel > 0, else the
+// packed attribute) and of a CPU hit (pt_common.hpp surfaceId).
+uint32_t gpuSurface(const DecodedVisibility& gpu) {
+    return gpu.lodLevel > 0 ? gpu.lodRecord
+                            : voxel::packAttr(voxel::VoxelAttr{gpu.material, gpu.storedNormal});
+}
+
+uint32_t cpuSurface(const voxel::RayHit& cpu) {
+    return cpu.lodLevel > 0 ? cpu.lodRecord : voxel::packAttr(cpu.attr);
+}
+
 // The tree's solid cell at p (lodQuery: the plain voxel when the view is disabled) has min
-// corner p, exponent `level` and the reported material and normal.
+// corner p, exponent `level` and surface id `surface` (the record index at level > 0, the
+// packed attribute at level 0).
 bool cellMatches(const voxel::VoxelTree& tree, const voxel::LodView* view, ivec3 p,
-                 uint32_t level, uint16_t material, uint16_t normal) {
+                 uint32_t level, uint32_t surface) {
     if (!tree.contains(p))
         return false;
     const voxel::LodCell cell = voxel::lodQuery(tree, view, p);
-    return cell.solid && cell.cellMin == p && cell.level == level &&
-           cell.attr.material == material && cell.attr.normal == normal;
+    if (!cell.solid || cell.cellMin != p || cell.level != level)
+        return false;
+    return level > 0 ? cell.record == surface : voxel::packAttr(cell.attr) == surface;
 }
 
 std::string describePixel(uint32_t x, uint32_t y, const voxel::Ray& ray,
                           const DecodedVisibility& gpu, const voxel::RayHit& cpu,
                           const char* reason) {
-    char buf[896];
+    char buf[1024];
     std::snprintf(
         buf, sizeof buf,
         "pixel (%u,%u): %s; ray origin (%.7g,%.7g,%.7g) dir (%.7g,%.7g,%.7g); "
-        "GPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g material=%u stored=%u; "
-        "CPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g material=%u normal=%u",
+        "GPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u; "
+        "CPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u",
         x, y, reason, ray.origin.x, ray.origin.y, ray.origin.z, ray.direction.x, ray.direction.y,
         ray.direction.z, static_cast<int>(gpu.hit), gpu.voxel.x, gpu.voxel.y, gpu.voxel.z,
         gpu.lodLevel, gpu.normal.x, gpu.normal.y, gpu.normal.z, static_cast<double>(gpu.t),
-        static_cast<unsigned>(gpu.material), static_cast<unsigned>(gpu.storedNormal),
-        static_cast<int>(cpu.hit), cpu.voxel.x, cpu.voxel.y, cpu.voxel.z, cpu.lodLevel,
-        cpu.normal.x, cpu.normal.y, cpu.normal.z, static_cast<double>(cpu.t),
-        static_cast<unsigned>(cpu.attr.material), static_cast<unsigned>(cpu.attr.normal));
+        static_cast<unsigned>(gpuSurface(gpu)), static_cast<int>(cpu.hit), cpu.voxel.x,
+        cpu.voxel.y, cpu.voxel.z, cpu.lodLevel, cpu.normal.x, cpu.normal.y, cpu.normal.z,
+        static_cast<double>(cpu.t), static_cast<unsigned>(cpuSurface(cpu)));
     return std::string(buf);
 }
 
@@ -232,7 +244,7 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
 
 TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
-                                    std::span<const voxel::NodeLod> lod) {
+                                    const voxel::LodData* lod) {
     TV_ASSERT(stride >= 1, "stride=%u", stride);
     TV_ASSERT(texels != nullptr);
     TV_ASSERT(frame.width > 0 && frame.height > 0, "render size %ux%u", frame.width, frame.height);
@@ -240,7 +252,13 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
     TraversalCheckResult result;
     std::unordered_set<uint64_t> uniqueVoxels;
     const float infinity = std::numeric_limits<float>::infinity();
-    const voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+    voxel::LodView view;
+    view.camera = frame.cameraPosition;
+    view.scale = frame.lodScale;
+    if (lod != nullptr) {
+        view.nodes = lod->nodes;
+        view.records = lod->records;
+    }
 
     for (uint32_t y = 0; y < frame.height; y += stride) {
         for (uint32_t x = 0; x < frame.width; x += stride) {
@@ -266,8 +284,7 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
                        gpu.lodLevel == cpu.lodLevel && gpu.normal == cpu.normal &&
                        std::fabs(static_cast<double>(gpu.t) - static_cast<double>(cpu.t)) <=
                            tolerance(static_cast<double>(cpu.t)) &&
-                       cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpu.material,
-                                   gpu.storedNormal)) {
+                       cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpuSurface(gpu))) {
                 exact = true;
             }
             if (exact) {
@@ -278,12 +295,10 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
             // Grazing: every reported hit must be a solid voxel with the reported material and
             // normal; then one of the two float-rounding rules must explain the difference.
             const char* problem = nullptr;
-            if (gpu.hit && !cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpu.material,
-                                        gpu.storedNormal)) {
-                problem = "GPU hit is not a solid voxel with the reported material/normal";
-            } else if (cpu.hit && !cellMatches(tree, &view, cpu.voxel, cpu.lodLevel,
-                                               cpu.attr.material, cpu.attr.normal)) {
-                problem = "CPU hit is not a solid voxel with its stored attribute";
+            if (gpu.hit && !cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpuSurface(gpu))) {
+                problem = "GPU hit is not a solid voxel with the reported surface";
+            } else if (cpu.hit && !cellMatches(tree, &view, cpu.voxel, cpu.lodLevel, cpuSurface(cpu))) {
+                problem = "CPU hit is not a solid voxel with its stored surface";
             } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel &&
                        gpu.lodLevel == cpu.lodLevel) {
                 problem = checkSameVoxel(ray, gpu, cpu);

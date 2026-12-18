@@ -4,10 +4,12 @@
 // incremental deltas arrive with M9.
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "gpu/resources.hpp"
 #include "render/gpu_types.hpp"
 #include "render/light_list.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv {
 
@@ -27,6 +29,8 @@ class VoxelTree;
 // green (0.14, 0.45, 0.091), white (0.73, 0.73, 0.73); lamp blue (albedo 0.8, emission
 // (1, 2, 6)), lamp dim (albedo 0.8, emission (0.4, 0.4, 0.4)).
 void defaultMaterials(std::span<GpuMaterial, kMaxMaterials> out);
+// {albedo, emission} of every material, for voxel::buildLod.
+std::vector<voxel::LodMaterial> lodMaterials(std::span<const GpuMaterial, kMaxMaterials> materials);
 
 class GpuVoxelScene {
 public:
@@ -36,7 +40,8 @@ public:
     GpuVoxelScene& operator=(const GpuVoxelScene&) = delete;
 
     // Uploads tree.nodes(), tree.attrs() (whole arrays, free slots included, so indices stay
-    // valid), voxel::buildLod(tree) (M7; same length as the node array), the material table
+    // valid), voxel::buildLod(tree, lodMaterials(materials)) (M7; nodes the same length as the
+    // node array, and the records), the material table
     // and the light list (at least 16 bytes even when empty).
     // Increments generation(). Previous buffers are released through `deletions` at
     // `lastUseFrame` (the last frame number that may still read them). Buffers are at least
@@ -49,6 +54,7 @@ public:
     VkDeviceAddress nodes() const { return m_nodes.address; }
     VkDeviceAddress attrs() const { return m_attrs.address; }
     VkDeviceAddress lod() const { return m_lod.address; }   // voxel::NodeLod[node array size]
+    VkDeviceAddress lodRecords() const { return m_lodRecords.address; } // voxel::LodRecord[]
     VkDeviceAddress materials() const { return m_materials.address; }
     VkDeviceAddress lights() const { return m_lights.address; }
     uint32_t lightCount() const { return m_lightCount; }
@@ -56,7 +62,7 @@ public:
     uint64_t generation() const { return m_generation; } // 0 before the first upload
     uint32_t rootLevel() const { return m_rootLevel; }
     uint32_t extent() const;        // 4^rootLevel
-    uint64_t bytes() const;         // total size of the five buffers
+    uint64_t bytes() const;         // total size of the six buffers
     uint64_t voxelCount() const { return m_voxelCount; }
     uint64_t nodeCount() const { return m_nodeCount; } // live nodes at upload time
 
@@ -66,6 +72,7 @@ private:
     Buffer m_nodes;
     Buffer m_attrs;
     Buffer m_lod;
+    Buffer m_lodRecords;
     Buffer m_materials;
     Buffer m_lights;
     uint32_t m_lightCount = 0;

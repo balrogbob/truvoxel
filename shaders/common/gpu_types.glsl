@@ -52,7 +52,7 @@ struct TvFrameUniforms {
     float jitterY;
     float lodScale;      // M7: 0 = LOD off (voxel/lod.hpp)
     uint64_t lodNodes;   // TvNodeLod[node count]; 0 = LOD off
-    uint64_t reserved3;
+    uint64_t lodRecords; // TvLodRecord[]; set whenever lodNodes is
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
@@ -77,13 +77,18 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer TvA
     uint a[];
 };
 // voxel::NodeLod (M7), 32 bytes, parallel to the nodes: a = (collapsedLo, collapsedHi,
-// exposedLo, exposedHi), b = (groups, repAttr, 0, 0).
+// exposedLo, exposedHi), b = (groups, recordBase, 0, 0).
 struct TvNodeLod {
     uvec4 a;
     uvec4 b;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvNodeLodRef {
     TvNodeLod l[];
+};
+// voxel::LodRecord (M7 appearance), 16 bytes: (albedo R10G10B10, emission RGB9E5,
+// normal | material << 16, 0). Decoders: tvUnpackLodAlbedo, tvUnpackRgb9e5 (pt_common.glsl).
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvLodRecordRef {
+    uvec4 r[];
 };
 
 struct TvFrameStats {
@@ -253,8 +258,6 @@ uint tvVisLodLevel(uvec4 v) { return (v.y >> 19) & 15u; }
 int tvVisCellSize(uvec4 v) { return 1 << int(tvVisLodLevel(v)); }
 uint tvVisSteps(uvec4 v) { return (v.y >> 23) & 0xFFu; }
 float tvVisT(uvec4 v) { return uintBitsToFloat(v.z); }
-uint tvVisMaterial(uvec4 v) { return v.w & 0xFFFFu; }
-uint tvVisStoredNormal(uvec4 v) { return v.w >> 16; }
 
 uint64_t tvVoxelKey(ivec3 v) {
     return uint64_t(uint(v.x) & 0xFFFFu) | (uint64_t(uint(v.y) & 0xFFFFu) << 16) |

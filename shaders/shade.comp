@@ -14,6 +14,7 @@
 #include "common/bindless.glsl"
 #include "common/camera.glsl"
 #include "common/reproject.glsl"
+#include "common/pt_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -166,19 +167,20 @@ void main() {
             colour = skyColor(dir, f.sunDirection);
             break;
         }
-        const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
-        const TvMaterial material = TvMaterialRef(pc.materials).m[mat];
-        const uint stored = tvVisStoredNormal(vis);
+        const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                      tvVisLodLevel(vis), vis.w);
+        const uint stored = S.storedNormal;
         const vec3 n = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
         const float ndl = max(dot(n, f.sunDirection), 0.0);
         const vec3 lit = kSunColor * ndl + kSkyAmbient * (0.5 + 0.5 * n.y);
-        colour = material.albedo * lit + material.emission;
+        colour = S.albedo * lit + S.emission;
         break;
     }
     case TV_VIEW_NORMAL: {
         if (!hit)
             break;
-        const uint stored = tvVisStoredNormal(vis);
+        const uint stored = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                      tvVisLodLevel(vis), vis.w).storedNormal;
         const vec3 n = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
         colour = n * 0.5 + 0.5;
         break;
@@ -197,8 +199,8 @@ void main() {
     case TV_VIEW_MATERIAL: {
         if (!hit)
             break;
-        const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
-        colour = TvMaterialRef(pc.materials).m[mat].albedo;
+        colour = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                           tvVisLodLevel(vis), vis.w).albedo;
         break;
     }
     case TV_VIEW_HISTORY: {

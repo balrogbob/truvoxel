@@ -21,7 +21,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 // The fields inImage and outImage are named so because `input` and `output` are reserved.
 layout(push_constant, scalar) uniform DenoisePush {
     uint64_t frame;      // TvFrameUniforms*
-    uint64_t materials;  // TvMaterial[kMaxMaterials] (unused here)
+    uint64_t materials;  // TvMaterial[kMaxMaterials] (stored normals via tvSurface)
     uint64_t history;    // TvHistory[width * height] (unused here)
     uint visibility;     // storage image index (R32G32B32A32_UINT, read)
     uint inImage;        // storage image index (RGBA32F illum + var, read)
@@ -77,7 +77,9 @@ void main() {
     // Surface and illumination of the centre.
     const uvec2 pixelU = uvec2(pixel);
     precise vec3 pPos = tvHitPointAt(f, pixelU, tvVisT(centerVis));
-    const vec3 nP = tvShadingNormal(tvVisStoredNormal(centerVis), tvVisNormal(centerVis));
+    const vec3 nP = tvShadingNormal(tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                              tvVisLodLevel(centerVis), centerVis.w).storedNormal,
+                                    tvVisNormal(centerVis));
     const vec3 illumP = center.rgb;
     const float footprint = tvPixelFootprintAt(f, length(pPos - f.cameraPosition));
     const float stepF = float(pc.step);
@@ -122,7 +124,10 @@ void main() {
                 if (!shadingHit(qVis))
                     continue;
                 precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qVis));
-                const vec3 nQ = tvShadingNormal(tvVisStoredNormal(qVis), tvVisNormal(qVis));
+                const vec3 nQ = tvShadingNormal(tvSurface(TvMaterialRef(pc.materials),
+                                                          TvLodRecordRef(f.lodRecords),
+                                                          tvVisLodLevel(qVis), qVis.w).storedNormal,
+                                                tvVisNormal(qVis));
                 const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
                 const float wp = exp(-abs(dot(nP, pQ - pPos)) / (footprint * stepF + 1e-3));
                 const float wl = exp(-abs(lumP - tvLuminance(qSample.rgb)) / sigmaL);

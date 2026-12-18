@@ -165,6 +165,29 @@ uint32_t aliasSelect(const GpuLight* lights, uint32_t count, float u0, float u1)
     return u1 < lights[i].aliasProb ? i : lights[i].aliasIndex;
 }
 
+Surface surfaceOf(const GpuMaterial* materials, const voxel::LodRecord* records,
+                  uint32_t lodLevel, uint32_t id) {
+    Surface s;
+    if (lodLevel == 0) {
+        const uint32_t m = std::min(id & 0xFFFFu, uint32_t(kMaxMaterials - 1));
+        s.albedo = materials[m].albedo;
+        s.emission = materials[m].emission;
+        s.storedNormal = static_cast<uint16_t>(id >> 16);
+        s.material = static_cast<uint16_t>(m);
+        return s;
+    }
+    const voxel::LodRecord& r = records[id];
+    s.albedo = voxel::unpackLodAlbedo(r.albedo);
+    s.emission = voxel::unpackRgb9e5(r.emission);
+    s.storedNormal = static_cast<uint16_t>(r.normalMaterial & 0xFFFFu);
+    s.material = static_cast<uint16_t>(std::min(r.normalMaterial >> 16, uint32_t(kMaxMaterials - 1)));
+    return s;
+}
+
+uint32_t surfaceId(uint32_t lodLevel, uint32_t lodRecord, voxel::VoxelAttr attr) {
+    return lodLevel > 0 ? lodRecord : uint32_t(attr.material) | (uint32_t(attr.normal) << 16);
+}
+
 ivec3 lightVoxel(const GpuLight& light) {
     return ivec3(static_cast<int32_t>(light.voxelXY & 0xFFFFu),
                  static_cast<int32_t>(light.voxelXY >> 16),

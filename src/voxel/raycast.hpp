@@ -35,10 +35,10 @@
 // Level of detail (M7, voxel/lod.hpp). Each function takes an optional LodView; with nullptr
 // or a disabled view the result is bit-identical to the plain traversal (lodLevel 0).
 // With an enabled view the ray traverses the simplified scene of lodQuery: a solid cell of
-// exponent e is hit as a whole. Then voxel = the cell's min corner, lodLevel = e, attr = the
-// cell's attribute (lodQuery), normal = the entry face of the cell (the axis crossed last, as
-// for a voxel), t = where the ray enters the cell (0 and normal (0,0,0) if the origin is
-// inside a solid cell).
+// exponent e is hit as a whole. Then voxel = the cell's min corner, lodLevel = e, lodRecord
+// and attr = the cell's record and attribute (lodQuery), normal = the entry face of the cell
+// (the axis crossed last, as for a voxel), t = where the ray enters the cell (0 and normal
+// (0,0,0) if the origin is inside a solid cell).
 //  - raycast(): in the descend loop, at node level L the group test (lod.hpp step 1) comes
 //    before the child test, and the collapsed child test (step 3) before descending (step 4).
 //    A leaf that is empty is skipped as one empty cell of its size (2 sc for a group, sc for
@@ -46,7 +46,7 @@
 //    exit-face selection and the next-voxel step; the pop to the deepest common node level
 //    is unchanged (levels stay node levels). steps counts loop iterations as before.
 //  - raycastReference(): the same voxel-by-voxel march, but a voxel is solid when
-//    lodQuery(tree, view, v).solid; the hit reports that cell (cellMin, level, attr) with the
+//    lodQuery(tree, view, v).solid; the hit reports that cell (cellMin, level, record, attr) with the
 //    t and normal of the voxel where the march met it (the first voxel of the cell along the
 //    ray, so t is the cell entry).
 //  The tie rule and the agreement promise above hold with "voxel" read as "(cell, lodLevel)".
@@ -73,6 +73,8 @@ struct RayHit {
     VoxelAttr attr{};
     uint32_t steps = 0; // traversal iterations (cost metric), filled by both functions
     uint32_t lodLevel = 0; // e of the hit cell (voxel is its min corner); 0 without LOD
+    uint32_t lodRecord = 0; // lodLevel > 0: the cell's LodRecord index (lod.hpp, Appearance);
+                            // attr is then lodRecordAttr of it ({} if the view has no records)
 };
 
 RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod = nullptr);

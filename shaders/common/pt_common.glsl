@@ -240,4 +240,45 @@ uint tvLightMaterial(TvLight light) {
     return light.voxelZMat >> 16;
 }
 
+// Surface of a hit (pt_common.hpp, Surface; the C++ surfaceOf). A hit is (lodLevel, id) with id
+// = its surface id: level 0 is the VoxelAttr word, level > 0 the LodRecord index.
+struct TvSurface {
+    vec3 albedo;
+    vec3 emission;
+    uint storedNormal;
+    uint material;
+};
+
+// voxel::LodRecord albedo: r | g << 10 | b << 20, each 10 bits; decode float(x) / 1023.0.
+vec3 tvUnpackLodAlbedo(uint p) {
+    return vec3(float(p & 1023u), float((p >> 10u) & 1023u), float((p >> 20u) & 1023u)) / 1023.0;
+}
+
+// voxel::LodRecord emission (RGB9E5): r | g << 9 | b << 18 | e << 27; channel = mantissa *
+// 2^(e - 24), exact (ldexp).
+vec3 tvUnpackRgb9e5(uint p) {
+    const int e = int(p >> 27u) - 24;
+    return vec3(ldexp(float(p & 511u), e),
+                ldexp(float((p >> 9u) & 511u), e),
+                ldexp(float((p >> 18u) & 511u), e));
+}
+
+TvSurface tvSurface(TvMaterialRef materials, TvLodRecordRef records, uint level, uint id) {
+    TvSurface s;
+    if (level == 0u) {
+        const uint m = min(id & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+        s.albedo = materials.m[m].albedo;
+        s.emission = materials.m[m].emission;
+        s.storedNormal = id >> 16u;
+        s.material = m;
+    } else {
+        const uvec4 r = records.r[id];
+        s.albedo = tvUnpackLodAlbedo(r.x);
+        s.emission = tvUnpackRgb9e5(r.y);
+        s.storedNormal = r.z & 0xFFFFu;
+        s.material = min(r.z >> 16u, TV_MAX_MATERIALS - 1u);
+    }
+    return s;
+}
+
 #endif // TV_PT_COMMON_GLSL

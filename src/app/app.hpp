@@ -66,7 +66,8 @@ struct AppOptions {
     // across). The overlay shows "lod: on (bias F, F8)" / "lod: off (F8)". Every M4..M6 check
     // (--pt-reference, --temporal-check, --denoise-check, --taa-check, the four --cache-*
     // checks) forces LOD off, so it tests what it tested before; --verify keeps the setting
-    // (the CPU side uses buildLod(tree) with the frame's camera and lodScale).
+    // (the CPU side uses buildLod(tree, lodMaterials(materials)) with the frame's camera and
+    // lodScale).
     bool lod = true;
     float lodBias = 1.0f;
     // --stability-check: still-camera flicker guard for TAA (the fdb147c jitter fix) and, with

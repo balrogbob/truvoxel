@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 
@@ -18,6 +19,8 @@ uint32_t floatBits(float value) { return std::bit_cast<uint32_t>(value); }
 float bitsFloat(uint32_t bits) { return std::bit_cast<float>(bits); }
 
 } // namespace
+
+static_assert(offsetof(FrameUniforms, lodRecords) == 200);
 
 const char* debugViewName(DebugView view) {
     switch (view) {
@@ -83,7 +86,10 @@ VisibilityTexel packVisibility(const DecodedVisibility& v) {
     texel.x = vx | (vy << 16);
     texel.y = vz | (encodeFace(v.normal) << 16) | lod | steps | kHitBit;
     texel.z = floatBits(v.t);
-    texel.w = static_cast<uint32_t>(v.material) | (static_cast<uint32_t>(v.storedNormal) << 16);
+    // Surface id (pt_common.hpp, Surface): the LodRecord index for a LOD cell, else the attr.
+    texel.w = v.lodLevel > 0
+                  ? v.lodRecord
+                  : static_cast<uint32_t>(v.material) | (static_cast<uint32_t>(v.storedNormal) << 16);
     return texel;
 }
 
@@ -96,8 +102,12 @@ DecodedVisibility unpackVisibility(const VisibilityTexel& texel) {
     v.lodLevel = (texel.y >> 19) & 15u;
     v.steps = (texel.y >> 23) & 255u;
     v.t = bitsFloat(texel.z);
-    v.material = static_cast<uint16_t>(texel.w & 0xFFFFu);
-    v.storedNormal = static_cast<uint16_t>(texel.w >> 16);
+    if (v.lodLevel > 0) {
+        v.lodRecord = texel.w;
+    } else {
+        v.material = static_cast<uint16_t>(texel.w & 0xFFFFu);
+        v.storedNormal = static_cast<uint16_t>(texel.w >> 16);
+    }
     return v;
 }
 

@@ -561,6 +561,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lodScale =
         params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
     uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
+    uniforms.lodRecords = params.lod.enabled ? scene.lodRecords() : 0;
 
     // The previous path-traced frame's uniforms. Copied into this slot after this frame's own,
     // so the path tracer and TAA read the previous camera from this slot's buffer.

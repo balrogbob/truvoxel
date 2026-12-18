@@ -13,12 +13,13 @@
 //   miss            -> L = primaryMissRadiance(frame, normalize(dir0)); done
 //   hit, face == 0  -> L = 0 (camera inside a solid voxel); done
 //   x = hit cell's min corner, e = its lodLevel (s = 1 << e; M7, below), ng = face normal,
-//   mat = material, sn = stored normal, p = cameraPosition + dir0 * t
-//   L += emission[mat]                                     (light seen directly)
+//   S = surface of the hit (Surface below: the material's, or the LOD cell's blended record),
+//   sn = S.storedNormal, p = cameraPosition + dir0 * t
+//   L += S.emission                                        (light seen directly)
 //   for depth = 1 .. maxBounces:
 //     draw exactly 9 numbers in this order (always all 9, used or not):
 //       s0 s1 (sun cone)  l0 l1 (light select, alias)  l2 (face)  l3 l4 (point)  b0 b1 (bounce)
-//     albedo = materials[mat].albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p, s)
+//     albedo = S.albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p, s)
 //     Sun NEE (no MIS; the sun disk is never added to escaped bounce rays):
 //       if any(sunRadiance > 0):
 //         l = sampleCone(sunDirection, sunCosAngle, s0, s1)
@@ -43,7 +44,7 @@
 //       trace (o, wi) with tMax TV_FAR (wi is unit, so t is a distance in voxels)
 //       miss            -> L += beta * skyRadiance(frame, wi); stop
 //       hit, face == 0  -> stop
-//       hit cell y (lodLevel ey), face ny, material m2, Le2 = emission[m2]:
+//       hit cell y (lodLevel ey), face ny, surface S2, Le2 = S2.emission:
 //         ey == 0 (a voxel): as M4:
 //           nF = facingFaceCount(y, o); cosL = -dot(wi, ny); dist2 = t * t
 //           if luminance(Le2) > 0 and lightCount > 0 and nF > 0 and cosL > 0:
@@ -51,13 +52,13 @@
 //             L += beta * Le2 * misPower(dot(wi, ns) / pi, pdfLight)
 //         ey > 0 (a collapsed cell; NEE never counts it, so weight 1):
 //           if luminance(Le2) > 0 and -dot(wi, ny) > 0: L += beta * Le2
-//         x = y, e = ey, ng = ny, mat = m2, sn = its stored normal, p = o + wi * t
+//         x = y, e = ey, ng = ny, S = S2, sn = S2.storedNormal, p = o + wi * t
 //   A sample with any non-finite or negative component is replaced by 0 (every return path,
 //   including the primary miss and the camera-inside case).
 //   maxBounces == 0 therefore shows only emission and the primary sky: no direct light.
 //
 // Level of detail (M7, voxel/lod.hpp): every trace above uses the frame's LodView, so hits
-// are cells; "cell (x, s) contains v" is x <= v < x + s on every axis. Light sampling stays
+// are cells, whose surface is the blend of the voxels visible in them (lod.hpp, Appearance); "cell (x, s) contains v" is x <= v < x + s on every axis. Light sampling stays
 // per voxel. The combined estimator is still unbiased for the simplified scene: a direction
 // that reaches a light voxel at level 0 is weighted by MIS as before, one that reaches an
 // emissive collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD
@@ -70,6 +71,7 @@
 
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv::pt {
 
@@ -158,6 +160,31 @@ bool sampleVoxelLight(ivec3 voxel, vec3 p, float u0, float u1, float u2, vec3& p
 // (u0 has 24 bits, so with more than 2^24 lights not every column is reachable; the light list
 // is per scene until M9 sectors split it.)
 uint32_t aliasSelect(const GpuLight* lights, uint32_t count, float u0, float u1);
+
+// Surface of a hit: what every consumer of a hit's appearance reads (the estimator above,
+// cache refresh, denoiser demodulation, debug views), so a LOD cell looks the same in all.
+// A hit is named by (lodLevel, id) with id = its surface id (visibility w, gpu_types.hpp):
+//   lodLevel == 0: id = VoxelAttr word; m = min(id & 0xFFFF, kMaxMaterials - 1):
+//     albedo = materials[m].albedo, emission = materials[m].emission,
+//     storedNormal = id >> 16, material = m
+//   lodLevel > 0: id = LodRecord index; r = records[id]:
+//     albedo = voxel::unpackLodAlbedo(r.albedo), emission = voxel::unpackRgb9e5(r.emission),
+//     storedNormal = r.normalMaterial & 0xFFFF,
+//     material = min(r.normalMaterial >> 16, kMaxMaterials - 1)
+// GLSL mirror (pt_common.glsl): TvSurface tvSurface(TvMaterialRef, TvLodRecordRef, uint level,
+// uint id), with tvUnpackLodAlbedo / tvUnpackRgb9e5 decoding exactly as lod.hpp (float(x) /
+// 1023.0; float(mantissa) * exp2(float(e) - 24.0), both exact in float).
+struct Surface {
+    vec3 albedo{};
+    vec3 emission{};
+    uint16_t storedNormal = 0;
+    uint16_t material = 0;
+};
+Surface surfaceOf(const GpuMaterial* materials, const voxel::LodRecord* records,
+                  uint32_t lodLevel, uint32_t id);
+// The surface id of a CPU hit (voxel::RayHit): lodLevel > 0 ? hit.lodRecord
+// : hit.attr.material | hit.attr.normal << 16.
+uint32_t surfaceId(uint32_t lodLevel, uint32_t lodRecord, voxel::VoxelAttr attr);
 
 // Light voxel and material of a list entry.
 ivec3 lightVoxel(const GpuLight& light);

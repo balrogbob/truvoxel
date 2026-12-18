@@ -51,8 +51,8 @@ bool shadingHit(uvec4 v) {
 
 // Demodulated illumination of a history entry: (mean - Le) / albedo, per channel, clamped
 // at zero.
-vec3 demodulated(TvHistory h, TvMaterial m) {
-    return max(vec3(0.0), (h.mean - m.emission) / max(m.albedo, vec3(0.001)));
+vec3 demodulated(TvHistory h, vec3 albedo, vec3 emission) {
+    return max(vec3(0.0), (h.mean - emission) / max(albedo, vec3(0.001)));
 }
 
 void main() {
@@ -69,11 +69,11 @@ void main() {
         return;
     }
 
-    const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
-    const TvMaterial material = TvMaterialRef(pc.materials).m[mat];
+    const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                  tvVisLodLevel(vis), vis.w);
     const TvHistory h = TvHistoryRef(pc.history).h[uint(pixel.y) * f.width + uint(pixel.x)];
-    const vec3 illum = demodulated(h, material);
-    const float albedoLum = max(tvLuminance(material.albedo), 0.001);
+    const vec3 illum = demodulated(h, S.albedo, S.emission);
+    const float albedoLum = max(tvLuminance(S.albedo), 0.001);
 
     float var;
     if (h.n >= 4.0) {
@@ -87,7 +87,7 @@ void main() {
         // (measured on the terrain fresh-history check: ratio 1.20 unweighted, 1.13 on 3x3,
         // 0.91 with this variant).
         const ivec3 face = tvVisNormal(vis);
-        const vec3 nP = tvShadingNormal(tvVisStoredNormal(vis), face);
+        const vec3 nP = tvShadingNormal(S.storedNormal, face);
         precise vec3 pP = tvHitPointAt(f, uvec2(pixel), tvVisT(vis));
         const float fpP = tvPixelFootprintAt(f, length(pP - f.cameraPosition));
         float m1 = 0.0;
@@ -101,13 +101,13 @@ void main() {
                 const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
                 if (!shadingHit(qv) || tvVisNormal(qv) != face)
                     continue;
-                const uint qm = min(tvVisMaterial(qv), TV_MAX_MATERIALS - 1u);
-                const TvMaterial qMaterial = TvMaterialRef(pc.materials).m[qm];
+                const TvSurface qS = tvSurface(TvMaterialRef(pc.materials),
+                                               TvLodRecordRef(f.lodRecords), tvVisLodLevel(qv), qv.w);
                 const TvHistory qh = TvHistoryRef(pc.history).h[uint(q.y) * f.width + uint(q.x)];
-                const float l = tvLuminance(demodulated(qh, qMaterial));
+                const float l = tvLuminance(demodulated(qh, qS.albedo, qS.emission));
                 float w = 1.0;
                 if (dx != 0 || dy != 0) {
-                    const vec3 nQ = tvShadingNormal(tvVisStoredNormal(qv), tvVisNormal(qv));
+                    const vec3 nQ = tvShadingNormal(qS.storedNormal, tvVisNormal(qv));
                     precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qv));
                     const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
                     const float wp = exp(-abs(dot(nP, pQ - pP)) / (fpP + 1e-3));

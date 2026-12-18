@@ -57,6 +57,8 @@ VisibilityTexel packHit(const tv::voxel::RayHit& hit) {
     d.normal = hit.normal;
     d.steps = hit.steps;
     d.t = hit.t;
+    d.lodLevel = hit.lodLevel;
+    d.lodRecord = hit.lodRecord;
     d.material = hit.attr.material;
     d.storedNormal = hit.attr.normal;
     return tv::packVisibility(d);
@@ -630,6 +632,7 @@ TV_TEST(VisibilityLodLevelRoundTrip) {
     d.t = 3.25f;
     d.material = 9;
     d.storedNormal = 0x4321;
+    d.lodRecord = 0x2345u;
     for (uint32_t e = 0; e < 16; ++e) {
         d.lodLevel = e;
         d.steps = 100 + e;
@@ -640,8 +643,15 @@ TV_TEST(VisibilityLodLevelRoundTrip) {
         TV_CHECK_EQ(back.lodLevel, e);
         TV_CHECK_EQ(back.steps, 100 + e);
         TV_CHECK(back.t == d.t);
-        TV_CHECK_EQ(back.material, d.material);
-        TV_CHECK_EQ(back.storedNormal, d.storedNormal);
+        // Level 0 keeps the attribute; a LOD cell (w = its record index) keeps the record.
+        if (e == 0) {
+            TV_CHECK_EQ(back.material, d.material);
+            TV_CHECK_EQ(back.storedNormal, d.storedNormal);
+        } else {
+            TV_CHECK_EQ(back.lodRecord, d.lodRecord);
+            TV_CHECK_EQ(back.material, uint16_t(0));
+            TV_CHECK_EQ(back.storedNormal, uint16_t(0));
+        }
     }
     // Steps clamp at 255 and do not spill into the hit bit or the lodLevel field.
     d.lodLevel = 15;
@@ -1119,8 +1129,8 @@ TV_TEST(TraversalCheckWithLodSpan) {
     tv::fillCameraUniforms(camera, 64, 36, frame);
     frame.lodScale = tv::voxel::lodScale(4.0f, frame.tanHalfFovY, frame.height);
     TV_REQUIRE(frame.lodScale > 0.0f);
-    const std::vector<tv::voxel::NodeLod> lod = tv::voxel::buildLod(tree);
-    const tv::voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+    const tv::voxel::LodData lod = tv::voxel::buildLod(tree);
+    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, lod.records};
 
     std::vector<VisibilityTexel> texels(static_cast<size_t>(frame.width) * frame.height);
     uint64_t lodTexels = 0;
@@ -1136,6 +1146,7 @@ TV_TEST(TraversalCheckWithLodSpan) {
             d.lodLevel = hit.lodLevel;
             d.material = hit.attr.material;
             d.storedNormal = hit.attr.normal;
+            d.lodRecord = hit.lodRecord;
             texels[static_cast<size_t>(y) * frame.width + x] = tv::packVisibility(d);
             if (hit.hit && hit.lodLevel > 0)
                 ++lodTexels;
@@ -1143,7 +1154,7 @@ TV_TEST(TraversalCheckWithLodSpan) {
     }
     TV_REQUIRE(lodTexels > 0);
 
-    const TraversalCheckResult r = tv::checkTraversal(tree, frame, texels.data(), 1, lod);
+    const TraversalCheckResult r = tv::checkTraversal(tree, frame, texels.data(), 1, &lod);
     TV_CHECK_EQ(r.checked, uint64_t(64 * 36));
     TV_CHECK_EQ(r.mismatches, uint64_t(0));
     TV_CHECK(r.passed());
@@ -1151,16 +1162,64 @@ TV_TEST(TraversalCheckWithLodSpan) {
     TV_CHECK_EQ(r.gpuHits, r.cpuHits);
 
     // Corrupt the lod level of one LOD hit: the cell reported is not the cell the ray meets.
+    size_t corrupted = 0;
+    VisibilityTexel good{};
     for (size_t i = 0; i < texels.size(); ++i) {
         DecodedVisibility d = tv::unpackVisibility(texels[i]);
         if (!d.hit || d.lodLevel == 0)
             continue;
+        corrupted = i;
+        good = texels[i];
         d.lodLevel += 1;
         texels[i] = tv::packVisibility(d);
         break;
     }
-    const TraversalCheckResult bad = tv::checkTraversal(tree, frame, texels.data(), 1, lod);
+    const TraversalCheckResult bad = tv::checkTraversal(tree, frame, texels.data(), 1, &lod);
     TV_CHECK(bad.mismatches >= 1);
     TV_CHECK(!bad.passed());
     TV_CHECK(!bad.firstMismatch.empty());
+
+    // Restore that texel and corrupt its record (the surface id) instead: a mismatch too.
+    texels[corrupted] = good;
+    DecodedVisibility recordBad = tv::unpackVisibility(good);
+    recordBad.lodRecord += 1;
+    texels[corrupted] = tv::packVisibility(recordBad);
+    const TraversalCheckResult badRecord = tv::checkTraversal(tree, frame, texels.data(), 1, &lod);
+    TV_CHECK(!badRecord.passed());
+}
+
+TV_TEST(VisibilityLodRecordIsSurfaceId) {
+    // At lodLevel > 0 the texel's w is the LodRecord index and unpack restores it (the attr
+    // fields are not stored there); at level 0 w is the attribute word, as before.
+    DecodedVisibility d;
+    d.hit = true;
+    d.voxel = ivec3{100, 200, 300};
+    d.normal = ivec3{0, 0, 1};
+    d.t = 7.5f;
+    d.steps = 12;
+    d.lodLevel = 4;
+    d.lodRecord = 0x1ABCDEu;
+    const VisibilityTexel texel = tv::packVisibility(d);
+    TV_CHECK_EQ(texel.w, 0x1ABCDEu);
+    const DecodedVisibility back = tv::unpackVisibility(texel);
+    TV_CHECK(back.hit);
+    TV_CHECK(back.voxel == d.voxel);
+    TV_CHECK(back.normal == d.normal);
+    TV_CHECK_EQ(back.lodLevel, 4u);
+    TV_CHECK_EQ(back.lodRecord, 0x1ABCDEu);
+    TV_CHECK_EQ(back.material, uint16_t(0));
+    TV_CHECK_EQ(back.storedNormal, uint16_t(0));
+    TV_CHECK(back.t == d.t);
+    TV_CHECK_EQ(back.steps, 12u);
+
+    // Level 0 keeps material | storedNormal << 16 in w, and lodRecord stays 0.
+    d.lodLevel = 0;
+    d.material = 6;
+    d.storedNormal = 0xBEEF;
+    const VisibilityTexel voxelTexel = tv::packVisibility(d);
+    TV_CHECK_EQ(voxelTexel.w, 6u | (0xBEEFu << 16));
+    const DecodedVisibility voxelBack = tv::unpackVisibility(voxelTexel);
+    TV_CHECK_EQ(voxelBack.material, uint16_t(6));
+    TV_CHECK_EQ(voxelBack.storedNormal, uint16_t(0xBEEF));
+    TV_CHECK_EQ(voxelBack.lodRecord, 0u);
 }

@@ -24,6 +24,7 @@ struct TvPathScene {
     TvNodeRef nodes;
     TvAttrRef attrs;
     TvMaterialRef materials;
+    TvLodRecordRef records;   // LodRecord[] of this frame (frame.lodRecords; read at level > 0)
     TvLightRef lights;
     TvCacheParamsRef cache;
     uint rootLevel;
@@ -47,18 +48,17 @@ bool tvCellContains(ivec3 x, int s, ivec3 v) {
 
 // Radiance added by the bounces from a surface point: `L0` is the radiance already accumulated
 // (pathtrace: the emission of the first surface; refresh: 0), beta starts at 1. The surface is
-// cell (x0, lvl0) with face normal ngi0 (non-zero), material mat0, stored normal sn0, point p0.
+// cell (x0, lvl0) with face normal ngi0 (non-zero), surface S0 (tvSurface), point p0.
 // Draws exactly 9 numbers per bounce from rng. Returns L.
 vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint lvl0, ivec3 ngi0,
-                       uint mat0, uint sn0, vec3 p0, inout TvRng rng) {
+                       TvSurface S0, vec3 p0, inout TvRng rng) {
     const TvFrameUniforms f = sc.f;
     vec3 L = L0;
     vec3 beta = vec3(1.0);
     ivec3 x = x0;
     uint lvl = lvl0;
     ivec3 ngi = ngi0;
-    uint mat = mat0;
-    uint sn = sn0;
+    TvSurface S = S0;
     precise vec3 p = p0;
 
     for (uint depth = 1u; depth <= f.maxBounces; ++depth) {
@@ -69,8 +69,8 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
         }
 
         const int s = 1 << int(lvl);
-        const vec3 albedo = sc.materials.m[mat].albedo;
-        const vec3 ns = tvShadingNormal(sn, ngi);
+        const vec3 albedo = S.albedo;
+        const vec3 ns = tvShadingNormal(S.storedNormal, ngi);
         precise vec3 o = tvOffsetFromFace(x, ngi, p, s);
         const vec3 ng = vec3(ngi);
 
@@ -126,8 +126,8 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
         }
 
         // Emission of the bounce hit.
-        const uint m2 = min(hit.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
-        const vec3 Le2 = sc.materials.m[m2].emission;
+        const TvSurface S2 = tvSurface(sc.materials, sc.records, hit.level, hit.attr);
+        const vec3 Le2 = S2.emission;
         if (hit.level == 0u) {
             // A voxel: light reached by the bounce ray, with MIS against the light-selection pdf.
             const float nF = float(tvFacingFaceCount(hit.voxel, o));
@@ -173,8 +173,7 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
         x = hit.voxel;
         lvl = hit.level;
         ngi = hit.normal;
-        mat = m2;
-        sn = hit.attr >> 16;
+        S = S2;
         p = o + wi * hit.t;
     }
 

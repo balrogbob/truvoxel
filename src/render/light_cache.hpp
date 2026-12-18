@@ -70,7 +70,7 @@
 // Every cache pass uses 64-thread workgroups (1D) except pathtrace (8x8).
 //
 // Pixels (pathtrace.comp with kPtLightCache). For a pixel whose texel hit with face f != 0,
-// cell (x, e = texel lodLevel), material m: (slot, created) = lookupOrInsert(cacheKey(x, f, e));
+// cell (x, e = texel lodLevel), surface S (pt::surfaceOf(level e, texel w)): (slot, created) = lookupOrInsert(cacheKey(x, f, e));
 // if it has an entry:
 //   if (old = atomicExchange(entry.lastSeen, frameLo)) != frameLo: i = atomicAdd(
 //     visibleCount, 1); if i < w*h: visibleList[i] = slot; else (list full) the tag is
@@ -155,8 +155,8 @@
 //   mode 1: i < backgroundCount: slot = liveList[(backgroundStart + i) % liveCount]; result
 //     index 5*w*h + i; skipped (count 0) if entry.lastSeen is frameLo or frameLo + 1
 //     (refreshed in mode 0 or 2 this frame, or queued for the next).
-//   key -> cell x, face f (normal nf), level e (cacheKeyLevel), s = 1 << e. Material and
-//     stored normal: trace (with this frame's LOD view) from
+//   key -> cell x, face f (normal nf), level e (cacheKeyLevel), s = 1 << e. Surface S
+//     (pt::surfaceOf of the hit's surface id: albedo, emission, stored normal): trace (with this frame's LOD view) from
 //     facePoint(x, f, 0.5, 0.5, s) + nf * (0.5 * float(s)) along -nf with tMax float(s); if
 //     it misses or hits another cell than (x, e) (hit.voxel != x or hit.lodLevel != e: the
 //     voxel is gone, e.g. the scene changed, or the cell is no longer a leaf at this camera
@@ -170,7 +170,7 @@
 //     last batch (n then overstates its sample count until n > g * S).
 //   For s in 0 .. count-1: rng = pt::rngForSample(slot, s, frameLo, seed ^ kCacheSeedSalt);
 //     u = rngNext, v = rngNext; p = facePoint(x, f, u, v, s); then exactly the M4 bounce loop
-//     from depth 1 (9 numbers per bounce, same order) with cell (x, e), ng = nf, mat, sn, p
+//     from depth 1 (9 numbers per bounce, same order) with cell (x, e), ng = nf, S, p
 //     and L = 0,
 //     beta = 1, with the cache-ending rule above (refresh variant); sanitize like M4 (a
 //     non-finite or negative component makes the sample 0).

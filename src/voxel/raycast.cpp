@@ -140,6 +140,15 @@ void checkView(const VoxelTree& tree, const LodView& view) {
               tree.nodes().size());
 }
 
+// The attribute of a LOD hit on `record` (lodRecordAttr; {} when the view has no records).
+VoxelAttr lodAttr(const LodView& view, uint32_t record) {
+    if (view.records.empty())
+        return VoxelAttr{};
+    TV_ASSERT(record < view.records.size(), "LOD record %u out of %zu", record,
+              view.records.size());
+    return lodRecordAttr(view.records[record]);
+}
+
 } // namespace
 
 RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
@@ -185,6 +194,7 @@ RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax, const
                 r.normal = normal;
                 r.attr = cell.attr;
                 r.lodLevel = cell.level;
+                r.lodRecord = cell.record;
                 return r;
             }
         } else if (const auto start = tree.get(v)) {
@@ -268,8 +278,9 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView*
                         r.t = t;
                         r.voxel = gMin;
                         r.normal = normal;
-                        r.attr = unpackAttr(lodGroupRep(tree, lod->nodes, node, level, g));
                         r.lodLevel = 2 * level - 1;
+                        r.lodRecord = lodGroupRecord(lod->nodes[node], g);
+                        r.attr = lodAttr(*lod, r.lodRecord);
                         return r;
                     }
                     size = gSize;
@@ -302,8 +313,9 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView*
                     r.t = t;
                     r.voxel = childMin;
                     r.normal = normal;
-                    r.attr = unpackAttr(lod->nodes[slot].repAttr);
                     r.lodLevel = 2 * level - 2;
+                    r.lodRecord = lod->nodes[slot].recordBase;
+                    r.attr = lodAttr(*lod, r.lodRecord);
                     return r;
                 }
                 size = sc;

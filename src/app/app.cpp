@@ -557,15 +557,14 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
 // the GPU unique-voxel count with the CPU count of the same texels. Returns true when it passed.
 bool verifyLastFrame(const voxel::VoxelTree& tree, const VoxelRenderer& renderer,
                      const ImageReadback& readback, const AppOptions& options,
-                     bool countedLastFrame, std::span<const voxel::NodeLod> lodNodes) {
+                     bool countedLastFrame, const voxel::LodData* lod) {
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
     // The verified frame's own uniforms (lodScale included); the LOD data only when that frame used LOD.
     const FrameUniforms& frame = renderer.frameUniforms();
     const bool lodOnFrame = frame.lodNodes != 0 && frame.lodScale > 0.0f;
     TV_LOG_INFO("verify: level of detail %s", lodOnFrame ? "on" : "off");
-    const TraversalCheckResult result = checkTraversal(
-        tree, frame, texels, options.verifyStride,
-        lodOnFrame ? lodNodes : std::span<const voxel::NodeLod>{});
+    const TraversalCheckResult result =
+        checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr);
 
     TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing, %llu mismatches",
                 static_cast<unsigned long long>(result.checked), options.verifyStride,
@@ -1738,8 +1737,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                            cacheChecking || stabilityChecking || lodChecking;
     const bool verifying = options.verify;
     // --verify: the LOD data of the tree (the same tree the scene was uploaded from).
-    const std::vector<voxel::NodeLod> verifyLod =
-        verifying ? voxel::buildLod(tree) : std::vector<voxel::NodeLod>{};
+    const voxel::LodData verifyLod =
+        verifying ? voxel::buildLod(tree, lodMaterials(materials)) : voxel::LodData{};
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
     bool lastFrameCounted = false;
@@ -2155,7 +2154,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             runFailed = true;
         } else {
             if (verifying &&
-                !verifyLastFrame(tree, renderer, verifyReadback, options, lastFrameCounted, verifyLod))
+                !verifyLastFrame(tree, renderer, verifyReadback, options, lastFrameCounted, &verifyLod))
                 runFailed = true;
             if (screenshotting) {
                 const VkExtent2D shotExtent = screenshotReadback.extent();

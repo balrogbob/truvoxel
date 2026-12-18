@@ -15,7 +15,9 @@ struct TvHit {
     float t;
     ivec3 voxel;
     ivec3 normal;
-    uint attr;   // VoxelAttr as stored: material | normal << 16
+    uint attr;   // surface id (pt_common.hpp, Surface): level 0: VoxelAttr as stored
+                 // (material | normal << 16); level > 0: the LodRecord index (lod.hpp step 1:
+                 // groupRecord, step 3: the child's recordBase). Traversal never reads records.
     uint steps;  // loop iterations, including the finding one (clamped by the caller if needed)
     uint level;  // lodLevel e of the hit cell (RayHit::lodLevel); 0 for a voxel
 };
@@ -88,32 +90,6 @@ uint tvMaskRank(uvec4 n, uint i) {
     }
     uint j = i - 32u;
     return uint(bitCount(n.x)) + uint(bitCount(n.y & ((1u << j) - 1u)));
-}
-
-// groupChildMask(g) (lod.hpp) = 0x330033 << (2 gx + 8 gy + 32 gz) as two words (lo, hi). The
-// shifts used are 0, 2, 8, 10 (groups 0..3, bits 0..31 with no spill into the high word) and
-// 32, 34, 40, 42 (groups 4..7, all in the high word). The branches keep every shift below 32.
-uvec2 tvGroupMask(uint g) {
-    const uint shift = 2u * (g & 1u) + 8u * ((g >> 1u) & 1u) + 32u * (g >> 2u);
-    if (shift >= 32u) {
-        return uvec2(0u, 0x330033u << (shift - 32u));
-    }
-    return uvec2(0x330033u << shift, 0u);
-}
-
-// groupRep(N, g) (lod.hpp): C = collapsed & groupChildMask(g); E = C & exposed;
-// j = lowest set bit of (E != 0 ? E : C); slot = childBase + rankBelow(mask, j); level 1: the
-// voxel attribute, else the child's repAttr.
-// n = node N (mask, childBase), ln = its NodeLod. Only called when groups bit g is set, so C is
-// non-empty. The 64-bit sets are two 32-bit words: lo = bits 0..31, hi = bits 32..63.
-uint tvGroupRep(uvec4 n, TvNodeLod ln, TvAttrRef attrs, TvNodeLodRef lodNodes, int level, uint g) {
-    const uvec2 gm = tvGroupMask(g);
-    const uvec2 c = uvec2(ln.a.x & gm.x, ln.a.y & gm.y);          // collapsed & groupChildMask(g)
-    const uvec2 e = c & uvec2(ln.a.z, ln.a.w);                    // & exposed
-    const uvec2 s = (e.x != 0u || e.y != 0u) ? e : c;
-    const uint j = s.x != 0u ? uint(findLSB(s.x)) : 32u + uint(findLSB(s.y));
-    const uint slot = n.z + tvMaskRank(n, j);
-    return level == 1 ? attrs.a[slot] : lodNodes.l[slot].b.y;
 }
 
 // Same aligned cell of size 4^level (C++ sameCell).
@@ -260,7 +236,8 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                         r.t = t;
                         r.voxel = gmin;
                         r.normal = normal;
-                        r.attr = tvGroupRep(n, ln, attrs, lod.nodes, level, g);
+                        // lod.hpp step 1: groupRecord(N, g) = recordBase + 1 + popcount(groups below g).
+                        r.attr = ln.b.y + 1u + uint(bitCount(ln.b.x & ((1u << g) - 1u)));
                         r.level = uint(2 * level - 1);
                         return r;
                     }
@@ -300,7 +277,7 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                         r.t = t;
                         r.voxel = childMin;
                         r.normal = normal;
-                        r.attr = lod.nodes.l[slot].b.y;   // repAttr of the child
+                        r.attr = lod.nodes.l[slot].b.y;   // lod.hpp step 3: the child's recordBase
                         r.level = uint(2 * level - 2);
                         return r;
                     }

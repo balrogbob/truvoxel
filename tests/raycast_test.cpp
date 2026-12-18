@@ -838,6 +838,7 @@ namespace {
 
 using tv::voxel::buildLod;
 using tv::voxel::LodCell;
+using tv::voxel::LodData;
 using tv::voxel::LodView;
 using tv::voxel::lodQuery;
 using tv::voxel::NodeLod;
@@ -846,7 +847,7 @@ using tv::voxel::NodeLod;
 bool identicalHit(const RayHit& a, const RayHit& b) {
     return a.hit == b.hit && std::bit_cast<uint32_t>(a.t) == std::bit_cast<uint32_t>(b.t) &&
            a.voxel == b.voxel && a.normal == b.normal && a.attr == b.attr && a.steps == b.steps &&
-           a.lodLevel == b.lodLevel;
+           a.lodLevel == b.lodLevel && a.lodRecord == b.lodRecord;
 }
 
 // Checks one LOD hit against lodQuery: the hit names a solid cell of the simplified scene, its
@@ -862,6 +863,10 @@ std::string checkLodHit(const VoxelTree& tree, const LodView& view, const Ray& r
         return "hit (cell min, level) differs from lodQuery";
     if (!(cell.attr == h.attr))
         return "hit attr differs from lodQuery";
+    if (cell.record != h.lodRecord)
+        return "hit record differs from lodQuery";
+    if (h.lodLevel > 0 && h.lodRecord >= view.records.size())
+        return "hit record is out of range";
     if (!validNormal(h.normal, ray.direction, h.t, tol))
         return "normal is not a unit axis facing the ray";
     if (!(h.normal == ivec3{0, 0, 0})) {
@@ -979,10 +984,10 @@ TV_TEST(RaycastLodDisabledIsIdentical) {
     VoxelTree tree(4); // 256^3
     Rng sceneRng(0x10D0);
     populateSparse(tree, sceneRng);
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodData lodData = buildLod(tree);
     const vec3 camera{100.0f, 20.0f, 50.0f};
-    const LodView zeroScale{lodNodes, camera, 0.0f};
-    const LodView noNodes{std::span<const NodeLod>{}, camera, 1.0f};
+    const LodView zeroScale{lodData.nodes, camera, 0.0f, lodData.records};
+    const LodView noNodes{std::span<const NodeLod>{}, camera, 1.0f, {}};
 
     Rng rng(0x10D1);
     const float n = static_cast<float>(tree.extent());
@@ -1008,10 +1013,10 @@ TV_TEST(RaycastLodDisabledIsIdentical) {
 TV_TEST(RaycastLodAgreesWithReferenceBlobs) {
     VoxelTree tree(3); // 64^3
     tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{64, 64, 64}, 24.0f, 0.2f, 21);
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
-    const LodView near{lodNodes, vec3{32.0f, 32.0f, -60.0f}, 0.1f};
+    const LodData lodData = buildLod(tree);
+    const LodView near{lodData.nodes, vec3{32.0f, 32.0f, -60.0f}, 0.1f, lodData.records};
     checkSceneLod("blobs 64^3, camera near", tree, near, 0x1B01, 600);
-    const LodView far{lodNodes, vec3{32.0f, 32.0f, -200.0f}, 0.1f};
+    const LodView far{lodData.nodes, vec3{32.0f, 32.0f, -200.0f}, 0.1f, lodData.records};
     checkSceneLod("blobs 64^3, camera far", tree, far, 0x1B02, 600);
 }
 
@@ -1022,18 +1027,18 @@ TV_TEST(RaycastLodAgreesWithReferenceSparse) {
     // Large solid objects, so that enough rays hit (LOD cells are big only where it matters).
     tree.fillSphere(vec3{128.0f, 128.0f, 128.0f}, 60.0f, VoxelAttr{4, 0});
     tree.fillBox(ivec3{20, 150, 30}, ivec3{90, 200, 70}, VoxelAttr{6, 0});
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
-    const LodView outside{lodNodes, vec3{128.0f, 128.0f, 400.0f}, 0.1f};
+    const LodData lodData = buildLod(tree);
+    const LodView outside{lodData.nodes, vec3{128.0f, 128.0f, 400.0f}, 0.1f, lodData.records};
     checkSceneLod("sparse 256^3, camera outside", tree, outside, 0x1A01, 1200);
-    const LodView inside{lodNodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f};
+    const LodView inside{lodData.nodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f, lodData.records};
     checkSceneLod("sparse 256^3, camera inside", tree, inside, 0x1A02, 1200);
 }
 
 TV_TEST(RaycastLodOccludedMatchesHit) {
     VoxelTree tree(3);
     tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{64, 64, 64}, 24.0f, 0.2f, 22);
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
-    const LodView view{lodNodes, vec3{32.0f, 32.0f, -120.0f}, 0.1f};
+    const LodData lodData = buildLod(tree);
+    const LodView view{lodData.nodes, vec3{32.0f, 32.0f, -120.0f}, 0.1f, lodData.records};
     Rng rng(0x0CC2);
     const float n = static_cast<float>(tree.extent());
     int mismatches = 0;
@@ -1057,10 +1062,10 @@ TV_TEST(RaycastLodMixedLevels) {
     populateSparse(tree, sceneRng);
     tree.fillSphere(vec3{128.0f, 128.0f, 128.0f}, 60.0f, VoxelAttr{4, 0});
     tree.fillBox(ivec3{20, 150, 30}, ivec3{90, 200, 70}, VoxelAttr{6, 0});
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodData lodData = buildLod(tree);
     // Camera beside one part of the scene: near hits are voxels (lodLevel 0), far hits are cells
     // of several sizes, odd (groups) and even (node cells) alike.
-    const LodView view{lodNodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f};
+    const LodView view{lodData.nodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f, lodData.records};
     const LevelHistogram levels =
         checkSceneLod("sparse 256^3, camera beside one part", tree, view, 0x7A12, 1500);
 
@@ -1083,9 +1088,9 @@ TV_TEST(RaycastLodRootLevel1) {
     VoxelTree tree(1); // 4^3: the root is a level-1 node, its groups are 2^3 voxels
     tree.fillBox(ivec3{0, 0, 0}, ivec3{2, 4, 4}, VoxelAttr{3, 0});
     tree.set(ivec3{3, 3, 3}, VoxelAttr{5, 0});
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodData lodData = buildLod(tree);
     // Large scale and a camera 30 voxels away: every root group (size 2) is a leaf.
-    const LodView view{lodNodes, vec3{-30.0f, 2.0f, 2.0f}, 1.0f};
+    const LodView view{lodData.nodes, vec3{-30.0f, 2.0f, 2.0f}, 1.0f, lodData.records};
     const LevelHistogram levels = checkSceneLod("root level 1, groups are leaves", tree, view, 0x0A01, 800);
     TV_CHECK(levels[1] > 0); // lodLevel 2 * 1 - 1: the root's groups
 }
@@ -1101,11 +1106,11 @@ TV_TEST(RaycastLodRootLevel8Sparse) {
         targets.push_back(vec3{static_cast<float>(c.x) + 64.0f, static_cast<float>(c.y) + 64.0f,
                                static_cast<float>(c.z) + 64.0f});
     }
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodData lodData = buildLod(tree);
     // The camera about 1500 voxels from the boxes: at scale 0.1 cells up to ~150 voxels are
     // leaves there, so the boxes show as LOD cells (a box much smaller than the cells at its
     // distance is correctly simplified away). Rays are aimed at the boxes.
-    const LodView view{lodNodes, vec3{30000.0f, 30000.0f, 28500.0f}, 0.1f};
+    const LodView view{lodData.nodes, vec3{30000.0f, 30000.0f, 28500.0f}, 0.1f, lodData.records};
     const LevelHistogram levels = checkRaysLod(
         "sparse 65536^3, three boxes", tree, view, 0x8A01, 300,
         [&targets](Rng& rng, float) { return aimedRay(rng, targets); });
@@ -1114,11 +1119,11 @@ TV_TEST(RaycastLodRootLevel8Sparse) {
 
 TV_TEST(RaycastLodEmptyTree) {
     VoxelTree tree(3); // 64^3, no voxels
-    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodData lodData = buildLod(tree);
     // A scale so small that no cell is a leaf: the traversal must equal the plain one exactly.
-    const LodView noLeaves{lodNodes, vec3{10.0f, 10.0f, -50.0f}, 1e-9f};
+    const LodView noLeaves{lodData.nodes, vec3{10.0f, 10.0f, -50.0f}, 1e-9f, lodData.records};
     // A large scale and a far camera: every cell that can be a leaf is one, and still nothing hits.
-    const LodView big{lodNodes, vec3{32.0f, 32.0f, -200.0f}, 1.0f};
+    const LodView big{lodData.nodes, vec3{32.0f, 32.0f, -200.0f}, 1.0f, lodData.records};
     Rng rng(0xE0D1);
     const float n = static_cast<float>(tree.extent());
     int mismatches = 0;

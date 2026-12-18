@@ -65,13 +65,12 @@ vec3 estimate(uvec2 pixel, TvPathScene sc, vec3 dir0, uvec4 vis, uint cacheMode)
     TvRng rng = tvRngForSample(pixel.x, pixel.y, pc.sampleIndex, f.seed);
     ivec3 x = tvVisVoxel(vis);
     const uint lvl = tvVisLodLevel(vis);   // cell exponent of the first hit (M7)
-    uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
-    uint sn = tvVisStoredNormal(vis);
+    const TvSurface S = tvSurface(sc.materials, sc.records, lvl, vis.w);   // M7: LOD cells blend
     precise float t = tvVisT(vis);
     precise vec3 p = f.cameraPosition + dir0 * t;
 
-    const vec3 Le = sc.materials.m[mat].emission;   // light seen directly
-    return tvPathFromSurface(sc, cacheMode, Le, x, lvl, ngi, mat, sn, p, rng);
+    const vec3 Le = S.emission;   // light seen directly
+    return tvPathFromSurface(sc, cacheMode, Le, x, lvl, ngi, S, p, rng);
 }
 
 // History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
@@ -163,8 +162,8 @@ void main() {
     const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
     TvCacheParamsRef cp = TvCacheParamsRef(pc.cache);
     const uint wh = f.width * f.height;
-    const uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
-    const vec3 Le = TvMaterialRef(pc.materials).m[mat].emission;
+    const vec3 Le = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                              tvVisLodLevel(vis), vis.w).emission;
 
     // Light cache, Pixels rule: a hit face with a converged entry (floor(n) >= kCacheShowSamples)
     // is shown, not traced. A hit face with an entry below that falls back to the M5 path with
@@ -238,7 +237,8 @@ void main() {
         vec3 dir0;
         tvCameraRay(f, pixel, origin, dir0);
         TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
-                                           TvMaterialRef(pc.materials), TvLightRef(pc.lights),
+                                           TvMaterialRef(pc.materials),
+                                           TvLodRecordRef(f.lodRecords), TvLightRef(pc.lights),
                                            cp, pc.rootLevel, tvLodFromFrame(f));
         const vec3 Ls = tvSanitize(estimate(pixel, sc, dir0, vis, cacheMode));
         const float lum = tvLuminance(Ls);

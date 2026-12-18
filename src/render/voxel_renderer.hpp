@@ -142,7 +142,8 @@ struct PathTraceSettings {
 
 // Level of detail (M7, voxel/lod.hpp). FrameUniforms::lodScale = enabled ?
 // voxel::lodScale(bias, tanHalfFovY, renderExtent.height) : 0; lodNodes = enabled ?
-// scene.lod() : 0. Applies to every view (the debug views show the simplified scene too).
+// scene.lod() : 0; lodRecords = enabled ? scene.lodRecords() : 0. Applies to every view (the
+// debug views show the simplified scene too).
 struct LodSettings {
     bool enabled = true;
     float bias = 1.0f;   // cell width on screen, in pixels, at which a cell becomes a leaf

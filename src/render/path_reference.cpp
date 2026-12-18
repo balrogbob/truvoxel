@@ -36,6 +36,25 @@ bool insideCell(ivec3 cell, int32_t size, ivec3 v) {
            v.z >= cell.z && v.z < cell.z + size;
 }
 
+// The LodView of a frame with the given level-of-detail data (disabled when lod is null).
+voxel::LodView lodView(const voxel::LodData* lod, const FrameUniforms& frame) {
+    voxel::LodView view;
+    view.camera = frame.cameraPosition;
+    view.scale = frame.lodScale;
+    if (lod != nullptr) {
+        view.nodes = lod->nodes;
+        view.records = lod->records;
+    }
+    return view;
+}
+
+// Surface of a hit (pt_common.hpp): the material's for a voxel, the LOD cell's record otherwise.
+pt::Surface surfaceOfHit(std::span<const GpuMaterial, kMaxMaterials> materials,
+                         const voxel::LodView& view, const voxel::RayHit& hit) {
+    return pt::surfaceOf(materials.data(), view.records.data(), hit.lodLevel,
+                         pt::surfaceId(hit.lodLevel, hit.lodRecord, hit.attr));
+}
+
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
 vec3 traceUnchecked(const voxel::VoxelTree& tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
@@ -53,11 +72,10 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
     ivec3 x = first.voxel;
     uint32_t e = first.lodLevel; // exponent of the current surface cell (s = 1 << e)
     ivec3 ng = first.normal;
-    uint16_t mat = first.attr.material;
-    uint16_t sn = first.attr.normal;
+    pt::Surface S = surfaceOfHit(materials, view, first);
     vec3 p = primary.origin + dir0 * first.t;
 
-    vec3 L = materials[mat].emission; // light seen directly
+    vec3 L = S.emission; // light seen directly
     vec3 beta{1.0f};
     const uint32_t lightCount = uint32_t(lights.lights.size());
 
@@ -73,8 +91,8 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
         const float b0 = pt::rngNext(rng);
         const float b1 = pt::rngNext(rng);
 
-        const vec3 albedo = materials[mat].albedo;
-        const vec3 ns = pt::shadingNormal(sn, ng);
+        const vec3 albedo = S.albedo;
+        const vec3 ns = pt::shadingNormal(S.storedNormal, ng);
         const vec3 ngf(ng);
         const int32_t s = int32_t(1) << e;
         const vec3 o = pt::offsetFromFace(x, ng, p, s);
@@ -131,8 +149,8 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
         if (hit.normal == ivec3{}) // started inside a solid voxel
             break;
 
-        const uint16_t m2 = hit.attr.material;
-        const vec3 Le2 = materials[m2].emission;
+        const pt::Surface S2 = surfaceOfHit(materials, view, hit);
+        const vec3 Le2 = S2.emission;
         const vec3 ny(hit.normal);
         const float lumLe = pt::luminance(Le2);
         if (hit.lodLevel == 0) {
@@ -154,8 +172,7 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
         x = hit.voxel;
         e = hit.lodLevel;
         ng = hit.normal;
-        mat = m2;
-        sn = hit.attr.normal;
+        S = S2;
         p = o + wi * hit.t;
     }
     return L;
@@ -166,8 +183,8 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
 vec3 tracePathSample(const voxel::VoxelTree& tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                     uint32_t py, uint32_t sampleIndex, std::span<const voxel::NodeLod> lod) {
-    const voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+                     uint32_t py, uint32_t sampleIndex, const voxel::LodData* lod) {
+    const voxel::LodView view = lodView(lod, frame);
     const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view);
     return finiteNonNegative(L) ? L : vec3{};
 }
@@ -175,7 +192,7 @@ vec3 tracePathSample(const voxel::VoxelTree& tree,
 PtImage renderReference(const voxel::VoxelTree& tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
-                        uint32_t threads, std::span<const voxel::NodeLod> lod) {
+                        uint32_t threads, const voxel::LodData* lod) {
     TV_ASSERT(samples >= 1, "samples=%u", samples);
 
     PtImage image;
