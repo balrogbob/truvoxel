@@ -50,6 +50,9 @@ enum class Access : uint8_t {
     ColorAttachment, // color attachment written (load/store) in a graphics pass
     TransferSrc,
     TransferDst,
+    IndirectRead,    // buffer read as indirect dispatch arguments (DRAW_INDIRECT stage, INDIRECT_COMMAND_READ).
+                     // Also allowed once more in the same pass next to ComputeRead or ComputeWrite on the
+                     // same buffer: the pass's barrier then covers both (stages and accesses combined).
     Present,         // swapchain image handed to presentation (valid only as an import's final access)
 };
 
@@ -61,9 +64,11 @@ enum class Access : uint8_t {
 //   ColorAttachment COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_READ|WRITE     / COLOR_ATTACHMENT_OPTIMAL
 //   TransferSrc     ALL_TRANSFER / TRANSFER_READ                              / TRANSFER_SRC_OPTIMAL
 //   TransferDst     ALL_TRANSFER / TRANSFER_WRITE                             / TRANSFER_DST_OPTIMAL
+//   IndirectRead    DRAW_INDIRECT / INDIRECT_COMMAND_READ                     / UNDEFINED (buffers only)
 //   Present         BOTTOM_OF_PIPE / 0                                        / PRESENT_SRC_KHR
 //   None            NONE / 0                                                  / UNDEFINED
-// Buffers ignore layouts and accept only ComputeRead, ComputeWrite, TransferSrc, TransferDst.
+// Buffers ignore layouts and accept only ComputeRead, ComputeWrite, TransferSrc, TransferDst,
+// IndirectRead.
 
 // Handles are valid only until the next reset(): `generation` is checked on every lookup
 // (fatal on a stale handle).
@@ -147,7 +152,8 @@ public:
                               VkDeviceAddress address, Access initial, Access final);
 
     // setup runs immediately and declares the pass's resource uses; execute runs inside
-    // RenderGraph::execute. A resource may be used once per pass.
+    // RenderGraph::execute. A resource may be used once per pass (a buffer may also be used
+    // once as IndirectRead next to ComputeRead or ComputeWrite, see Access::IndirectRead).
     void addPass(const char* name, const std::function<void(PassBuilder&)>& setup,
                  std::function<void(PassContext&)> execute);
 

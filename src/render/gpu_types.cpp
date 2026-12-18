@@ -30,6 +30,7 @@ const char* debugViewName(DebugView view) {
     case DebugView::Face: return "face";
     case DebugView::PathTraced: return "path";
     case DebugView::History: return "history";
+    case DebugView::Cache: return "cache";
     }
     return "unknown";
 }

@@ -24,9 +24,11 @@ enum class DebugView : uint32_t {
     PathTraced = 7, // path tracer with temporal reuse, denoiser and TAA (M4/M5)
     History = 8,    // path-traced history length per pixel: n / historyCap as a heat map
                     // (0 blue .. cap red; misses black)
+    Cache = 9,      // light cache (M6) per pixel: the hit face's entry n / cacheCap as a heat
+                    // map (0 blue .. cap red); magenta: no entry; misses black
 };
-inline constexpr uint32_t kDebugViewCount = 9;
-const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path", "history"
+inline constexpr uint32_t kDebugViewCount = 10;
+const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path", "history", "cache"
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
@@ -128,12 +130,13 @@ struct ShadePush {
     uint64_t frame;        // FrameUniforms*
     uint64_t materials;    // GpuMaterial[kMaxMaterials]
     uint64_t history;      // GpuHistory[width * height] (History view only; else any address)
+    uint64_t cache;        // GpuCacheParams* (Cache view only; else any address)
     uint32_t visibility;   // storage image index (read)
     uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written)
     float historyCap;      // History view: n / historyCap is the heat-map value
     uint32_t reserved;
 };
-static_assert(sizeof(ShadePush) == 40);
+static_assert(sizeof(ShadePush) == 48);
 
 // Emissive-voxel light list entry with its alias-table column (render/light_list.hpp). 16 bytes.
 // Selecting a light: i = min(uint(u0 * count), count - 1); i = (u1 < aliasProb) ? i : aliasIndex.
@@ -178,12 +181,14 @@ struct PathTracePush {
     uint32_t flags;        // kPt* below
     uint32_t sampleIndex;  // traced frames since the last history reset (RNG stream index)
     float historyCap;      // >= 1
+    uint64_t cache;        // GpuCacheParams* when kPtLightCache (render/light_cache.hpp)
 };
-static_assert(sizeof(PathTracePush) == 96);
+static_assert(sizeof(PathTracePush) == 104);
 inline constexpr uint32_t kPtTraceSample = 1u;  // trace one sample per pixel and add it
 inline constexpr uint32_t kPtResetHistory = 2u; // ignore all previous history (n starts at 0)
 inline constexpr uint32_t kPtSameCamera = 4u;   // camera unchanged except jitter: no reprojection
 inline constexpr uint32_t kPtHavePrev = 8u;     // historyPrev/prevVisibility/prevFrame are valid
+inline constexpr uint32_t kPtLightCache = 16u;  // use the light cache (render/light_cache.hpp)
 
 // Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
 // remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.
@@ -213,6 +218,100 @@ struct TaaPush {
 };
 static_assert(sizeof(TaaPush) == 64);
 inline constexpr uint32_t kTaaHavePrev = 1u; // historyIn and prevFrame are valid
+
+// --- Light cache (M6, render/light_cache.hpp has the full specification) ---------------------
+
+// One hash-table entry: the reflected radiance leaving one voxel face, averaged over the face.
+// 32 bytes, scalar layout. key 0 = empty slot (a cleared table is all zero, so every field of a
+// freshly claimed slot starts at 0).
+struct GpuCacheEntry {
+    uint64_t key;      // cacheKey(voxel, face code): voxelKey | face << 48 (face 1..6)
+    vec3 mean;         // running mean of reflected-radiance samples (emission excluded)
+    float var;         // plain-weighted mean square deviation of lum(sample) from mean
+    float n;           // effective sample count, <= cacheCap
+    uint32_t lastSeen; // low 32 bits of the frame number that last saw (or created) the entry
+};
+static_assert(sizeof(GpuCacheEntry) == 32);
+
+// Refresh result of one work item (written by cache_refresh.comp, applied by
+// cache_commit.comp). 24 bytes.
+struct GpuCacheResult {
+    vec3 sum;          // sum of the samples
+    float sumLum2;     // sum of luminance(sample)^2
+    uint32_t slot;     // entry index
+    uint32_t count;    // samples taken (0 = skipped: nothing to apply)
+};
+static_assert(sizeof(GpuCacheResult) == 24);
+
+// GPU-written counters (persistent, GpuOnly, also the indirect dispatch arguments). 80 bytes.
+// Indirect argument offsets: visibleDispatch 16, backgroundDispatch 28, carryDispatch 60.
+struct GpuCacheCounters {
+    uint32_t liveCount;          // entries in the live list (= occupied slots)
+    uint32_t visibleCount;       // visible-list appends this frame (may exceed its capacity;
+                                 // only the first width*height are stored and refreshed)
+    uint32_t insertFailed;       // inserts this frame that found no free slot within the probe
+                                 // limit
+    uint32_t resets;             // change detections this frame
+    uint32_t visibleDispatch[3]; // cache_args: (ceil(min(visibleCount, w*h) / 64), 1, 1)
+    uint32_t backgroundDispatch[3]; // cache_args: (ceil(backgroundCount / 64), 1, 1)
+    uint32_t backgroundStart;    // live-list index of this frame's background window
+    uint32_t backgroundCount;    // its length
+    uint32_t rebuildCount;       // live entries appended by the current rebuild
+    uint32_t carryNext;          // carry-list appends this frame (refreshed next frame)
+    uint32_t carryCount;         // cache_args: min(carryNext of the previous frame, 4*w*h)
+    uint32_t carryDispatch[3];   // cache_args: (ceil(carryCount / 64), 1, 1)
+    uint32_t visibleDropped;     // visible-list appends dropped this frame (list full)
+    uint32_t carryDropped;       // carry-list appends dropped this frame (list full)
+};
+static_assert(sizeof(GpuCacheCounters) == 80);
+static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
+
+// Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
+// the two FrameUniforms (offset 384). 80 bytes.
+struct GpuCacheParams {
+    uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
+    uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order
+    uint64_t visibleList;  // uint32_t[width * height]: slots seen this frame
+    uint64_t results;      // GpuCacheResult[5 * width * height + backgroundMax]
+    uint64_t counters;     // GpuCacheCounters*
+    uint32_t mask;         // capacity - 1 (capacity a power of two)
+    uint32_t flags;        // kCache* below
+    float cap;             // cacheCap: largest effective sample count (>= 16)
+    uint32_t samples;      // refresh samples per entry per frame (1..16)
+    uint32_t backgroundMax; // largest background window
+    uint32_t frameLo;      // lastSeen tag: uint32_t(frame number + 1), so never the 0 of a
+                           // freshly claimed entry (for 2^32 - 1 frames)
+    uint64_t carryIn;      // uint32_t[4 * width * height]: slots read by last frame's refresh
+                           // (refreshed this frame, mode 2)
+    uint64_t carryOut;     // uint32_t[4 * width * height]: slots read by this frame's refresh
+};
+static_assert(sizeof(GpuCacheParams) == 80);
+inline constexpr uint32_t kCacheDetect = 1u; // change detection on (render/light_cache.hpp)
+
+// Push constants of the cache passes (shaders/cache_*.comp). 64 bytes.
+struct CachePush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t params;       // GpuCacheParams*
+    uint64_t nodes;        // voxel::Node[]
+    uint64_t attrs;        // voxel::VoxelAttr[]
+    uint64_t materials;    // GpuMaterial[kMaxMaterials]
+    uint64_t lights;       // GpuLight[lightCount]
+    uint32_t rootLevel;
+    uint32_t mode;         // refresh/commit: 0 visible list, 1 background window, 2 carry list
+    uint64_t rebuild;      // cache_rebuild: GpuCacheRebuild* (else any address)
+};
+static_assert(sizeof(CachePush) == 64);
+
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 464
+// when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
+struct GpuCacheRebuild {
+    uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)
+    uint64_t liveList;     // destination uint32_t[capacity]
+    uint32_t mask;         // capacity - 1 (same capacity as the source)
+    uint32_t maxAge;       // keep entries with (frameLo - lastSeen) <= maxAge (uint arithmetic)
+    uint32_t reserved[2];
+};
+static_assert(sizeof(GpuCacheRebuild) == 32);
 
 // Visibility buffer texel (R32G32B32A32_UINT), one per pixel:
 //   x = voxel.x | voxel.y << 16
@@ -257,6 +356,11 @@ constexpr uint64_t voxelKey(ivec3 v) {
 // counted as new, stop; failure -> re-examine the returned value at the same slot.
 constexpr uint64_t hashSlotValue(ivec3 v, uint32_t epoch) {
     return voxelKey(v) | (uint64_t(epoch & 0xFFFFu) << 48);
+}
+// Light cache key of a voxel face: voxelKey | face << 48, face the visibility face code 1..6
+// (never 0, so a key is never 0).
+constexpr uint64_t cacheKey(ivec3 v, uint32_t face) {
+    return voxelKey(v) | (uint64_t(face & 7u) << 48);
 }
 
 } // namespace tv

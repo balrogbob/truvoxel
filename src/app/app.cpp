@@ -31,13 +31,17 @@
 #include "render/denoise.hpp"
 #include "render/graph.hpp"
 #include "render/gpu_types.hpp"
+#include "render/light_cache.hpp"
 #include "render/light_list.hpp"
 #include "render/path_reference.hpp"
+#include "render/pt_common.hpp"
 #include "render/pt_compare.hpp"
 #include "render/readback.hpp"
+#include "render/reprojection.hpp"
 #include "render/traversal_check.hpp"
 #include "render/voxel_renderer.hpp"
 #include "render/voxel_scene.hpp"
+#include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 #include "world/scenes.hpp"
 
@@ -85,8 +89,35 @@ constexpr double kTaaCheckYawDeg = 0.25;       // per frame
 constexpr double kTaaCheckSunSizeDeg = kMinSunSizeDeg; // smallest disk: radiance about 2.4e5
 constexpr float kTaaCheckSunMin = 1000.0f;     // an hdr pixel this bright shows the sun in view
 constexpr float kHalfMax = 65504.0f;
+// Light cache checks (M6; the criteria are in render/light_cache.hpp).
+constexpr uint32_t kCacheRefMaxFrames = 4096;     // --cache-reference N
+constexpr uint32_t kCacheRefMinFrames = 16;
+constexpr uint32_t kCacheRefDefaultSpp = 128;     // CPU reference samples unless --pt-reference-spp
+constexpr uint32_t kCacheNoiseMinFrames = 8;      // --cache-noise-check F
+constexpr uint32_t kCacheNoiseMaxFrames = 256;
+constexpr uint32_t kCacheNoisePhases = 4;         // F frames each: cache, then plain
+constexpr uint32_t kCacheNoiseSeeds[2] = {1, 2};  // a seed change resets the cache and the history
+constexpr uint32_t kCacheRevisitTurnFrame = 48;   // --cache-revisit-check: turn +180 degrees
+constexpr uint32_t kCacheRevisitBackFrame = 56;   // ... and back to the first camera here
+constexpr uint32_t kCacheRevisitFrames = 57;
+constexpr uint32_t kCacheShadowChangeFrame = 48;  // --cache-shadow-check: occluder variant 1 here
+constexpr uint32_t kCacheShadowFrames = 60;
+constexpr uint32_t kCacheShadowDefaultSpp = 64;
+constexpr double kCacheShadowSunAzimuthDeg = 0.0;
+constexpr double kCacheShadowSunElevationDeg = 70.0;
+constexpr int32_t kOccluderFloorTopY = 30001;     // top voxel layer of the occluder scene's floor
+constexpr float kTFar = 3.0e38f;                  // TV_FAR (shaders/common/gpu_types.glsl)
+constexpr float kCacheFurnaceValue = 2.0f;        // Le / (1 - a) for world::Furnace (Le 1, a 0.5)
+constexpr uint32_t kCacheCapMin = 16;             // --cache-cap
+constexpr uint32_t kCacheCapMax = 65535;
+constexpr uint32_t kCacheSamplesMax = 16;         // --cache-samples
 
-static_assert(kDebugViewCount <= 9, "the debug views are bound to the keys 1..9");
+// The keys of the debug views, in view order: 1..9 then 0 (view 9 = cache).
+constexpr std::array<Key, kDebugViewCount> kViewKeys = {
+    Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+    Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0};
+
+static_assert(kDebugViewCount <= 10, "the debug views are bound to the keys 1..9 and 0");
 
 // Must match the push-constant block in shaders/present.frag (std430; textCells at offset 8).
 struct PresentPush {
@@ -120,8 +151,12 @@ struct FrameSync {
                  "                [--verify-stride N] [--screenshot PATH] [--bounces N] [--spp N]\n"
                  "                [--sun AZ,EL] [--sun-size DEG] [--pt-reference N]\n"
                  "                [--pt-reference-spp M] [--denoise on|off] [--taa on|off]\n"
-                 "                [--history N] [--temporal-check | --denoise-check N\n"
-                 "                [--denoise-check-ratio R] | --taa-check] [--help]\n");
+                 "                [--history N] [--cache on|off] [--cache-entries N]\n"
+                 "                [--cache-samples N] [--cache-detect on|off] [--cache-cap N]\n"
+                 "                [--temporal-check | --denoise-check N\n"
+                 "                [--denoise-check-ratio R] | --taa-check | --cache-reference N |\n"
+                 "                --cache-revisit-check | --cache-shadow-check |\n"
+                 "                --cache-noise-check F] [--help]\n");
     std::exit(2);
 }
 
@@ -136,10 +171,11 @@ void printUsage(std::FILE* out) {
                  "  --no-vsync         do not wait for vblank when presenting\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
-                 "  --scene NAME       terrain, blobs, spheres, box or furnace (default terrain)\n"
+                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights or occluder\n"
+                 "                     (default terrain)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048)\n"
                  "  --view NAME        shaded, normal, depth, steps, material, voxel, face, path or\n"
-                 "                     history (default path; keys 1-9 at runtime)\n"
+                 "                     history or cache (default path; keys 1-9 and 0 at runtime)\n"
                  "  --camera SPEC      x,y,z,yawDegrees,pitchDegrees, overriding the scene's view\n"
                  "  --count            count unique visible voxels on the GPU (default off; Tab toggles)\n"
                  "  --no-count         do not count unique visible voxels\n"
@@ -160,6 +196,13 @@ void printUsage(std::FILE* out) {
                  "  --taa on|off       path tracer TAA and sub-pixel jitter (default on; F6 toggles)\n"
                  "  --history N        history cap: samples per pixel kept by the path tracer, 1..%u\n"
                  "                     (default 512)\n"
+                 "  --cache on|off     world-space light cache (default on; F7 toggles); the M5 checks\n"
+                 "                     turn it off\n"
+                 "  --cache-entries N  cache table capacity, a power of two, 65536..67108864\n"
+                 "                     (default 2097152)\n"
+                 "  --cache-samples N  refresh samples per cache entry per frame, 1..16 (default 1)\n"
+                 "  --cache-detect on|off  change detection on the cache entries (default on)\n"
+                 "  --cache-cap N      effective samples per cache entry, 16..65535 (default 512)\n"
                  "  --pt-reference N   path-trace N spp (implies --view path, --spp N, --denoise off, --taa\n"
                  "                     off and a history cap of at least N), then compare the accumulation\n"
                  "                     with the CPU reference and exit 1 on failure; 16..%u. The first 3\n"
@@ -186,8 +229,22 @@ void printUsage(std::FILE* out) {
                  "                     least %u; the hdr image and the TAA history must be finite,\n"
                  "                     non-negative, at most 65504, and some hdr pixel must exceed 1000; exit 1\n"
                  "                     on failure\n"
-                 "  --verify, --pt-reference, --temporal-check, --denoise-check and --taa-check are\n"
-                 "                     mutually exclusive\n"
+                 "  --cache-reference N  path view, cache on, denoise and TAA off: N frames (16..4096,\n"
+                 "                     --frames defaults to N); the furnace must show 2 (Le / (1 - a)),\n"
+                 "                     other scenes match the CPU reference at 16 bounces (seed\n"
+                 "                     0x5EED0001, --pt-reference-spp samples, default 128); exit 1 on failure\n"
+                 "  --cache-revisit-check  still view; the camera turns 180 degrees for 8 frames and\n"
+                 "                     back; the first frame back must match the still view; --frames 57\n"
+                 "  --cache-shadow-check  needs --scene occluder; sun at azimuth 0, elevation 70; the\n"
+                 "                     occluder moves at frame 48; shadows must follow the move; --frames\n"
+                 "                     60 (CPU reference with --pt-reference-spp, default 64)\n"
+                 "  --cache-noise-check F  four phases of F frames, still camera: cache on with seed 1,\n"
+                 "                     cache on with seed 2, cache off with seed 1, cache off with seed 2;\n"
+                 "                     relative noise of the two cached and of the two plain phases; passes\n"
+                 "                     if the cached noise is at most 0.9 of the plain noise; F 8..256;\n"
+                 "                     --frames is 4 F\n"
+                 "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check and the\n"
+                 "                     --cache-* checks are mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
@@ -331,6 +388,9 @@ struct OverlayInfo {
     bool denoise;            // denoiser on for this frame (F5 / --denoise)
     bool taa;                // TAA on for this frame (F6 / --taa)
     uint32_t historyCap;     // --history N
+    const LightCacheStats& cache; // renderer.cacheStats()
+    bool cacheOn;            // the cache is used for this frame
+    bool cacheDetect;        // --cache-detect
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -339,7 +399,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
     text.clear();
     text.setBackground(true); // dark box behind every overlay cell, for readability over HDR
     uint32_t row = 0;
-    text.print(1, row++, DebugText::Yellow, "TruVoxel M5 - path tracing");
+    text.print(1, row++, DebugText::Yellow, "TruVoxel M6 - light cache");
     text.print(1, row++, DebugText::White, "device: %s", o.context.properties().deviceName);
     text.print(1, row++, DebugText::White, "window: %ux%u  render: %ux%u", o.window.width,
                o.window.height, o.render.width, o.render.height);
@@ -413,8 +473,27 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
     text.print(1, row++, o.denoise ? DebugText::Green : DebugText::Grey,
                "denoise: %s (F5)  taa: %s (F6)  history cap: %u (--history)", o.denoise ? "on" : "off",
                o.taa ? "on" : "off", o.historyCap);
+    if (o.cacheOn) {
+        if (!o.cache.valid) {
+            text.print(1, row++, DebugText::Grey, "light cache: pending (F7 toggles)");
+        } else {
+            // Dropped list appends (a list was full): shown on the line only when non-zero.
+            char droppedText[64] = "";
+            if (o.cache.visibleDropped != 0 || o.cache.carryDropped != 0)
+                std::snprintf(droppedText, sizeof droppedText, "  dropped visible %u carry %u",
+                              o.cache.visibleDropped, o.cache.carryDropped);
+            text.print(1, row++, DebugText::Green,
+                       "light cache: %u / %u live  visible %u  resets %u  insert failures %u  "
+                       "rebuilds %u  (detect %s, F7)%s",
+                       o.cache.liveCount, o.cache.capacity, o.cache.visibleCount, o.cache.resets,
+                       o.cache.insertFailed, o.cache.rebuilds, o.cacheDetect ? "on" : "off",
+                       droppedText);
+        }
+    } else {
+        text.print(1, row++, DebugText::Grey, "light cache: off (F7)");
+    }
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  right-drag look");
-    text.print(1, row++, DebugText::Grey, "1-9 view  Tab count  F1 overlay  F5 denoise  F6 TAA  Esc quit");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  Esc quit");
 
     text.setBackground(false);
 }
@@ -723,6 +802,240 @@ bool runTaaCheck(const AppOptions& options, const VoxelRenderer& renderer, Uploa
     return passed;
 }
 
+// Light cache helpers (M6). Readbacks are copied out, so a check can hold two frames.
+std::vector<VisibilityTexel> copyTexels(const ImageReadback& readback) {
+    const VkExtent2D extent = readback.extent();
+    const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
+    return std::vector<VisibilityTexel>(texels,
+                                        texels + static_cast<size_t>(extent.width) * extent.height);
+}
+
+// The history of the last path-traced frame (device idle): the shown mean, lum2 and n per pixel.
+// `image` (optional) receives the mean and lum2 as a PtImage.
+std::vector<GpuHistory> downloadHistory(const VoxelRenderer& renderer, Uploader& uploader,
+                                        PtImage* image = nullptr) {
+    PtImage local;
+    PtImage& out = image != nullptr ? *image : local;
+    std::vector<float> counts;
+    renderer.readHistoryNow(uploader, out, &counts);
+    std::vector<GpuHistory> history(counts.size());
+    for (size_t i = 0; i < counts.size(); ++i) {
+        history[i].mean = out.mean[i];
+        history[i].lum2 = out.lumSecondMoment[i];
+        history[i].n = counts[i];
+    }
+    return history;
+}
+
+double millisecondsPer(std::chrono::steady_clock::time_point from,
+                       std::chrono::steady_clock::time_point to, uint32_t frames) {
+    return std::chrono::duration<double, std::milli>(to - from).count() / frames;
+}
+
+// --cache-reference N: the cached image of the last frame against the analytic furnace value, or
+// against the CPU reference with kCacheReferenceBounces bounces. Returns true when it passed.
+bool runCacheReference(const AppOptions& options, const voxel::VoxelTree& tree,
+                       std::span<const GpuMaterial, kMaxMaterials> materials, const LightList& lights,
+                       const VoxelRenderer& renderer, Uploader& uploader,
+                       const ImageReadback& visibilityReadback, bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("cache-reference: the last frame was not rendered");
+        return false;
+    }
+    const std::vector<GpuHistory> history = downloadHistory(renderer, uploader);
+    const std::vector<VisibilityTexel> texels = copyTexels(visibilityReadback);
+    const bool furnace = static_cast<world::SceneKind>(options.scene) == world::SceneKind::Furnace;
+
+    CacheReferenceResult result;
+    if (furnace) {
+        result = checkCacheReference(visibilityReadback.extent().width, texels, history, nullptr,
+                                     vec3(kCacheFurnaceValue, kCacheFurnaceValue, kCacheFurnaceValue));
+        TV_LOG_INFO("cache-reference: %u frames, analytic value %.4f (Le / (1 - a))", options.frames,
+                    static_cast<double>(kCacheFurnaceValue));
+    } else {
+        // The renderer clamps the GPU's bounces to 8 (FrameUniforms::maxBounces), and the CPU
+        // reference reads that value, so the reference's bounce count is set here.
+        FrameUniforms frame = renderer.frameUniforms();
+        frame.seed = kPtReferenceSeed;
+        frame.maxBounces = kCacheReferenceBounces;
+        const uint32_t samples =
+            options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kCacheRefDefaultSpp;
+        const auto start = std::chrono::steady_clock::now();
+        const PtImage reference = renderReference(tree, materials, lights, frame, samples);
+        const double cpuSeconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        TV_LOG_INFO("cache-reference: %u frames, CPU reference %u spp, %u bounces (seed 0x%08X) in %.3f s",
+                    options.frames, reference.samples, kCacheReferenceBounces,
+                    static_cast<unsigned>(kPtReferenceSeed), cpuSeconds);
+        result = checkCacheReference(visibilityReadback.extent().width, texels, history,
+                                     &reference.mean, vec3(0.0f, 0.0f, 0.0f));
+    }
+
+    const double hitPixels = static_cast<double>(result.hitPixels);
+    TV_LOG_INFO("cache-reference: hit pixels %llu, showing the cache %llu (fraction %.4f, need 0.95)",
+                static_cast<unsigned long long>(result.hitPixels),
+                static_cast<unsigned long long>(result.showing),
+                result.hitPixels != 0 ? static_cast<double>(result.showing) / hitPixels : 0.0);
+    if (furnace) {
+        TV_LOG_INFO("cache-reference: z-test failures %llu",
+                    static_cast<unsigned long long>(result.failedZ));
+    } else {
+        TV_LOG_INFO("cache-reference: relative bias r %.4f g %.4f b %.4f (limit 0.03), tile RMSE %.4f "
+                    "(limit 0.05)",
+                    result.bias[0], result.bias[1], result.bias[2], result.tileRmse);
+    }
+    if (!result.failure.empty()) TV_LOG_ERROR("cache-reference: %s", result.failure.c_str());
+    const bool passed = result.passed();
+    TV_LOG_INFO("cache-reference: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// --cache-revisit-check: the first frame back at the still camera against the history captured
+// after the still frames (before), both shown means. Returns true when it passed.
+bool runCacheRevisit(const VoxelRenderer& renderer, Uploader& uploader,
+                     const ImageReadback& visibilityReadback, const std::vector<GpuHistory>& before,
+                     bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("cache-revisit: the last frame was not rendered");
+        return false;
+    }
+    if (before.empty()) {
+        TV_LOG_ERROR("cache-revisit: the still view was not captured (the window closed early?)");
+        return false;
+    }
+    const std::vector<GpuHistory> after = downloadHistory(renderer, uploader);
+    if (after.size() != before.size()) {
+        TV_LOG_ERROR("cache-revisit: history sizes differ (%zu and %zu)", before.size(), after.size());
+        return false;
+    }
+    const std::vector<VisibilityTexel> texels = copyTexels(visibilityReadback);
+    const CacheRevisitResult result =
+        checkCacheRevisit(visibilityReadback.extent().width, texels, before, after);
+
+    TV_LOG_INFO("cache-revisit: frame %u (camera back): %llu hit pixels, showing the cache %llu "
+                "(fraction %.4f, need 0.95)",
+                kCacheRevisitBackFrame, static_cast<unsigned long long>(result.hitPixels),
+                static_cast<unsigned long long>(result.showing),
+                result.hitPixels != 0 ? static_cast<double>(result.showing) /
+                                            static_cast<double>(result.hitPixels)
+                                      : 0.0);
+    TV_LOG_INFO("cache-revisit: tile RMSE against the still view %.4f (limit 0.05)", result.tileRmse);
+    if (!result.failure.empty()) TV_LOG_ERROR("cache-revisit: %s", result.failure.c_str());
+    const bool passed = result.passed();
+    TV_LOG_INFO("cache-revisit: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// --cache-shadow-check: after the occluder moved to variant 1, the shown luminance of the last
+// frame's floor pixels against the CPU reference of the moved scene, split into the four shadow
+// regions. Shadows are CPU rays from each hit point towards the sun, against the variant-0 tree
+// (before the move) and the variant-1 tree (after it). Returns true when it passed.
+bool runCacheShadow(const AppOptions& options, const voxel::VoxelTree& treeBefore,
+                    const voxel::VoxelTree& treeAfter,
+                    std::span<const GpuMaterial, kMaxMaterials> movedMaterials,
+                    const LightList& movedLights, const VoxelRenderer& renderer, Uploader& uploader,
+                    const ImageReadback& visibilityReadback, bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("cache-shadow: the last frame was not rendered");
+        return false;
+    }
+    const FrameUniforms frame = renderer.frameUniforms();
+    const VkExtent2D extent = visibilityReadback.extent();
+    const size_t pixels = static_cast<size_t>(extent.width) * extent.height;
+    PtImage image;
+    const std::vector<GpuHistory> history = downloadHistory(renderer, uploader, &image);
+    const std::vector<VisibilityTexel> texels = copyTexels(visibilityReadback);
+    if (texels.size() != pixels || history.size() != pixels) {
+        TV_LOG_ERROR("cache-shadow: texel or history count does not match the render size");
+        return false;
+    }
+
+    std::vector<uint8_t> floor(pixels, 0);
+    std::vector<uint8_t> shadowBefore(pixels, 0);
+    std::vector<uint8_t> shadowAfter(pixels, 0);
+    const vec3 sun = frame.sunDirection;
+    uint64_t floorPixels = 0;
+    for (uint32_t py = 0; py < extent.height; ++py) {
+        for (uint32_t px = 0; px < extent.width; ++px) {
+            const size_t i = static_cast<size_t>(py) * extent.width + px;
+            const DecodedVisibility d = unpackVisibility(texels[i]);
+            if (!d.hit || d.normal == ivec3{0, 0, 0}) continue;
+            floor[i] = (d.normal == ivec3{0, 1, 0} && d.voxel.y == kOccluderFloorTopY) ? 1 : 0;
+            floorPixels += floor[i];
+            const vec3 p = hitPoint(frame, px, py, d.t);
+            const vec3 origin = pt::offsetFromFace(d.voxel, d.normal, p);
+            shadowBefore[i] = voxel::raycast(treeBefore, voxel::Ray{origin, sun}, kTFar).hit ? 1 : 0;
+            shadowAfter[i] = voxel::raycast(treeAfter, voxel::Ray{origin, sun}, kTFar).hit ? 1 : 0;
+        }
+    }
+
+    FrameUniforms reference = frame;
+    reference.seed = kPtReferenceSeed;
+    reference.maxBounces = kCacheReferenceBounces;
+    const uint32_t samples =
+        options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kCacheShadowDefaultSpp;
+    const auto start = std::chrono::steady_clock::now();
+    const PtImage moved = renderReference(treeAfter, movedMaterials, movedLights, reference, samples);
+    const double cpuSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    const CacheShadowResult result =
+        checkCacheShadow(history, moved.mean, floor, shadowBefore, shadowAfter);
+    static constexpr const char* kRegionNames[4] = {"now lit", "now shadowed", "unchanged lit",
+                                                    "unchanged shadowed"};
+    TV_LOG_INFO("cache-shadow: %ux%u, %u frames, occluder moved at frame %u, floor pixels %llu, "
+                "CPU reference %u spp, %u bounces in %.3f s",
+                extent.width, extent.height, options.frames, kCacheShadowChangeFrame,
+                static_cast<unsigned long long>(floorPixels), moved.samples, kCacheReferenceBounces,
+                cpuSeconds);
+    for (int r = 0; r < 4; ++r) {
+        TV_LOG_INFO("cache-shadow: %s: %llu pixels, relative luminance error %+.4f (limit 0.10 "
+                    "when >= 64 pixels)",
+                    kRegionNames[r], static_cast<unsigned long long>(result.regionPixels[r]),
+                    result.relError[r]);
+    }
+    if (!result.failure.empty()) TV_LOG_ERROR("cache-shadow: %s", result.failure.c_str());
+    const bool passed = result.passed();
+    TV_LOG_INFO("cache-shadow: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// Per-phase data of --cache-noise-check: the shown mean and the visibility of the phase's last frame.
+struct CacheNoisePhase {
+    bool captured = false;
+    uint32_t samples = 0;             // history n of the phase's last frame (smallest over pixels)
+    std::vector<vec3> mean;           // shown mean of the phase's last frame
+    std::vector<VisibilityTexel> texels;
+    double msPerFrame = 0.0;          // wall clock per frame of the phase (device idle at its end)
+};
+
+// --cache-noise-check F: the phases are cache on with seed 1 and 2, then cache off with seed 1 and
+// 2 (a seed change resets the cache and the history). relativeNoise of the two cached phases gives
+// noiseCache, of the two plain phases noisePlain; passes if noiseCache <= 0.9 * noisePlain.
+// Logs both, their ratio and the wall clock per frame of each phase. Returns true when it passed.
+bool runCacheNoise(const AppOptions& options, const std::vector<CacheNoisePhase>& phases) {
+    for (size_t p = 0; p < phases.size(); ++p) {
+        if (!phases[p].captured) {
+            TV_LOG_ERROR("cache-noise: phase %zu was not rendered (the window closed early?)", p + 1);
+            return false;
+        }
+    }
+    const double noiseCache = relativeNoise(phases[0].texels, phases[0].mean, phases[1].mean);
+    const double noisePlain = relativeNoise(phases[2].texels, phases[2].mean, phases[3].mean);
+    const bool passed = noiseCache <= 0.9 * noisePlain; // false for NaN
+    TV_LOG_INFO("cache-noise: %u frames per phase; relative noise cache %.4f (seeds %u and %u), "
+                "plain %.4f (seeds %u and %u)",
+                options.cacheNoiseCheck, noiseCache, kCacheNoiseSeeds[0], kCacheNoiseSeeds[1],
+                noisePlain, kCacheNoiseSeeds[0], kCacheNoiseSeeds[1]);
+    TV_LOG_INFO("cache-noise: ratio %.4f (limit 0.9)", noisePlain > 0.0 ? noiseCache / noisePlain : 0.0);
+    TV_LOG_INFO("cache-noise: wall clock per frame: cache seed %u %.3f ms, seed %u %.3f ms; plain seed "
+                "%u %.3f ms, seed %u %.3f ms (not a GPU timing on every driver)",
+                kCacheNoiseSeeds[0], phases[0].msPerFrame, kCacheNoiseSeeds[1], phases[1].msPerFrame,
+                kCacheNoiseSeeds[0], phases[2].msPerFrame, kCacheNoiseSeeds[1], phases[3].msPerFrame);
+    TV_LOG_INFO("cache-noise: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
@@ -764,7 +1077,7 @@ AppOptions parseOptions(int argc, char** argv) {
             const char* value = takeValue(argc, argv, i);
             world::SceneKind kind{};
             if (!world::parseSceneKind(value, kind))
-                usageError(std::string(arg) + " expects terrain, blobs, spheres, box or furnace, got '" + value + "'");
+                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights or occluder, got '" + value + "'");
             opts.scene = static_cast<uint32_t>(kind);
         } else if (std::strcmp(arg, "--scene-size") == 0) {
             const uint32_t size = parseUnsigned(arg, takeValue(argc, argv, i), kMinSceneSize, kMaxSceneSize);
@@ -840,21 +1153,48 @@ AppOptions parseOptions(int argc, char** argv) {
             ratioGiven = true;
         } else if (std::strcmp(arg, "--taa-check") == 0) {
             opts.taaCheck = true;
+        } else if (std::strcmp(arg, "--cache") == 0) {
+            opts.lightCache = parseOnOff(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--cache-entries") == 0) {
+            const uint32_t entries = parseUnsigned(arg, takeValue(argc, argv, i), kCacheMinEntries, kCacheMaxEntries);
+            if ((entries & (entries - 1)) != 0)
+                usageError(std::string(arg) + " must be a power of two, got '" + std::to_string(entries) + "'");
+            opts.cacheEntries = entries;
+        } else if (std::strcmp(arg, "--cache-samples") == 0) {
+            opts.cacheSamples = parseUnsigned(arg, takeValue(argc, argv, i), 1, kCacheSamplesMax);
+        } else if (std::strcmp(arg, "--cache-detect") == 0) {
+            opts.cacheDetect = parseOnOff(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--cache-cap") == 0) {
+            opts.cacheCap = parseUnsigned(arg, takeValue(argc, argv, i), kCacheCapMin, kCacheCapMax);
+        } else if (std::strcmp(arg, "--cache-reference") == 0) {
+            opts.cacheReference = parseUnsigned(arg, takeValue(argc, argv, i), kCacheRefMinFrames, kCacheRefMaxFrames);
+        } else if (std::strcmp(arg, "--cache-revisit-check") == 0) {
+            opts.cacheRevisitCheck = true;
+        } else if (std::strcmp(arg, "--cache-shadow-check") == 0) {
+            opts.cacheShadowCheck = true;
+        } else if (std::strcmp(arg, "--cache-noise-check") == 0) {
+            opts.cacheNoiseCheck = parseUnsigned(arg, takeValue(argc, argv, i), kCacheNoiseMinFrames, kCacheNoiseMaxFrames);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
     }
 
+    const bool cacheChecks = opts.cacheReference != 0 || opts.cacheRevisitCheck ||
+                             opts.cacheShadowCheck || opts.cacheNoiseCheck != 0;
     const int modes = (opts.verify ? 1 : 0) + (opts.ptReference != 0 ? 1 : 0) +
                       (opts.temporalCheck ? 1 : 0) + (opts.denoiseCheck != 0 ? 1 : 0) +
-                      (opts.taaCheck ? 1 : 0);
+                      (opts.taaCheck ? 1 : 0) + (opts.cacheReference != 0 ? 1 : 0) +
+                      (opts.cacheRevisitCheck ? 1 : 0) + (opts.cacheShadowCheck ? 1 : 0) +
+                      (opts.cacheNoiseCheck != 0 ? 1 : 0);
     if (modes > 1)
-        usageError("--verify, --pt-reference, --temporal-check, --denoise-check and --taa-check are "
-                   "mutually exclusive");
+        usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check and the "
+                   "--cache-* checks are mutually exclusive");
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
-    if (opts.ptReferenceSpp != 0 && opts.ptReference == 0 && opts.denoiseCheck == 0)
-        usageError("--pt-reference-spp requires --pt-reference or --denoise-check");
+    if (opts.ptReferenceSpp != 0 && opts.ptReference == 0 && opts.denoiseCheck == 0 &&
+        opts.cacheReference == 0 && !opts.cacheShadowCheck && opts.cacheNoiseCheck == 0)
+        usageError("--pt-reference-spp requires --pt-reference, --denoise-check, --cache-reference, "
+                   "--cache-shadow-check or --cache-noise-check");
     if (opts.ptReference != 0) {
         // The render size is the --render-size, or the window size when it is not given (the
         // framebuffer is at least the window size, so this is a safe lower bound).
@@ -881,6 +1221,10 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.taa = false;
         opts.historyCap = std::max(opts.historyCap, opts.ptReference);
     }
+
+    // The M5 checks test the per-pixel path tracer, so the light cache is off for them.
+    if (opts.ptReference != 0 || opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck)
+        opts.lightCache = false;
 
     if (opts.temporalCheck) {
         if (framesGiven && opts.frames < kTemporalMinFrames)
@@ -912,12 +1256,51 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.sunSize = static_cast<float>(kTaaCheckSunSizeDeg);
     }
 
+    // The light cache checks (M6): path view, cache on, denoise and TAA off, a still camera
+    // except where stated (the revisit turns it, the shadow check moves the occluder).
+    if (cacheChecks) {
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.denoise = false;
+        opts.taa = false;
+        opts.lightCache = true;
+    }
+    if (opts.cacheReference != 0) {
+        if (framesGiven && opts.frames < opts.cacheReference)
+            usageError("--cache-reference " + std::to_string(opts.cacheReference) + " needs --frames of at least " +
+                       std::to_string(opts.cacheReference) + ", got " + std::to_string(opts.frames));
+        if (!framesGiven) opts.frames = opts.cacheReference;
+    }
+    if (opts.cacheRevisitCheck) {
+        if (framesGiven && opts.frames != kCacheRevisitFrames)
+            usageError("--cache-revisit-check needs --frames " + std::to_string(kCacheRevisitFrames) +
+                       ", got " + std::to_string(opts.frames));
+        opts.frames = kCacheRevisitFrames;
+    }
+    if (opts.cacheShadowCheck) {
+        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Occluder))
+            usageError("--cache-shadow-check needs --scene occluder");
+        if (framesGiven && opts.frames != kCacheShadowFrames)
+            usageError("--cache-shadow-check needs --frames " + std::to_string(kCacheShadowFrames) +
+                       ", got " + std::to_string(opts.frames));
+        opts.frames = kCacheShadowFrames;
+        opts.hasSun = true;
+        opts.sun[0] = static_cast<float>(kCacheShadowSunAzimuthDeg);
+        opts.sun[1] = static_cast<float>(kCacheShadowSunElevationDeg);
+    }
+    if (opts.cacheNoiseCheck != 0) {
+        const uint32_t frames = kCacheNoisePhases * opts.cacheNoiseCheck; // four phases of F frames
+        if (framesGiven && opts.frames != frames)
+            usageError("--cache-noise-check " + std::to_string(opts.cacheNoiseCheck) + " needs --frames " +
+                       std::to_string(frames) + " (4 F), got " + std::to_string(opts.frames));
+        opts.frames = frames;
+    }
+
     const bool needsLastFrame = opts.verify || !opts.screenshot.empty();
     if (needsLastFrame && framesGiven && opts.frames == 0)
         usageError("--verify and --screenshot need at least one frame; --frames 0 is not allowed with them");
     // A verify or screenshot run needs a last frame to read back, so it defaults to a few frames.
     if (needsLastFrame && !framesGiven && opts.ptReference == 0 && !opts.temporalCheck &&
-        opts.denoiseCheck == 0)
+        opts.denoiseCheck == 0 && !cacheChecks)
         opts.frames = kVerifyFrames;
     // --verify always counts unique voxels so the GPU count can be compared (--no-count does not
     // turn that off).
@@ -946,7 +1329,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     windowDesc.width = static_cast<int>(options.width);
     windowDesc.height = static_cast<int>(options.height);
     Window window(windowDesc);
-    window.setTitle("TruVoxel M5 - path tracing");
+    window.setTitle("TruVoxel M6 - light cache");
 
     ContextDesc contextDesc;
     contextDesc.enableValidation = options.validation;
@@ -1014,6 +1397,19 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 static_cast<unsigned long long>(gpuScene.voxelCount()),
                 static_cast<unsigned long long>(gpuScene.nodeCount()));
 
+    // --cache-shadow-check: the occluder moved (variant 1). Its tree, materials and light list are
+    // built as at startup and uploaded mid-run; the variant-0 tree stays for the shadow masks.
+    voxel::VoxelTree movedTree(8);
+    std::array<GpuMaterial, kMaxMaterials> movedMaterials{};
+    LightList movedLights;
+    if (options.cacheShadowCheck) {
+        const world::SceneInfo movedInfo = world::buildScene(movedTree, sceneKind, options.sceneSize, 1);
+        defaultMaterials(movedMaterials);
+        movedLights = buildLightList(movedTree, movedMaterials);
+        TV_LOG_INFO("cache-shadow: variant 1 built (%s), uploaded at frame %u", movedInfo.description.c_str(),
+                    kCacheShadowChangeFrame);
+    }
+
     // Wait stage for the swapchain's acquire semaphore. The first use of the swapchain image is
     // the present-pass colour attachment, so the layout transition only has to wait for colour
     // output; the compute passes that precede it may run before the image is acquired.
@@ -1073,16 +1469,30 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool temporalChecking = options.temporalCheck;
     const bool denoiseChecking = options.denoiseCheck != 0;
     const bool taaChecking = options.taaCheck;
-    const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking;
-    const bool denoiseLocked = referencing || denoiseChecking || taaChecking;
-    const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking;
+    // The light cache checks (M6) fix the view and the camera the same way; their own camera
+    // script (revisit) and occluder move (shadow) are below.
+    const bool cacheReferencing = options.cacheReference != 0;
+    const bool cacheRevisiting = options.cacheRevisitCheck;
+    const bool cacheShadowing = options.cacheShadowCheck;
+    const bool cacheNoising = options.cacheNoiseCheck != 0;
+    const bool cacheChecking = cacheReferencing || cacheRevisiting || cacheShadowing || cacheNoising;
+    const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking || cacheChecking;
+    const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking;
+    const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking || cacheChecking;
     const bool verifying = options.verify;
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
     bool lastFrameCounted = false;
     bool temporalRecorded = false;
+    bool lightCacheOn = options.lightCache;  // F7 toggles (scripted modes lock it)
+    // --cache-revisit-check: the camera the still frames use, restored exactly at the end.
+    const Camera revisitStart = camera;
+    std::vector<GpuHistory> revisitBefore;   // history of the last still frame
+    std::vector<CacheNoisePhase> noisePhases(kCacheNoisePhases); // --cache-noise-check: F-frame phases
+    std::chrono::steady_clock::time_point noisePhaseStart{};     // set with startTime
 
     const auto startTime = std::chrono::steady_clock::now();
+    noisePhaseStart = startTime;
     auto lastFrameTime = startTime;
     auto statsTime = startTime;
     uint32_t statsFrames = 0;
@@ -1122,6 +1532,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (frameNumber >= kFramesInFlight) deletions.collect(frameNumber - kFramesInFlight);
         pipelines.pollHotReload(deletions, frameNumber);
 
+        // --cache-shadow-check: the occluder moves to variant 1 before frame kCacheShadowChangeFrame.
+        // The upload blocks until it is on the GPU; the previous buffers may still be read by the
+        // frames before this one.
+        if (cacheShadowing && frameNumber == kCacheShadowChangeFrame)
+            gpuScene.upload(movedTree, movedMaterials, movedLights, uploader, deletions, frameNumber - 1);
+
         uint32_t imageIndex = 0;
         const VkResult acquired = swapchain.acquire(frame.imageAvailable, imageIndex);
         if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -1155,6 +1571,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // --taa-check: the camera turns a quarter degree per frame from frame kTaaCheckTurnFrame on.
         if (taaChecking && frameNumber >= kTaaCheckTurnFrame)
             camera.yaw += static_cast<float>(kTaaCheckYawDeg * kDegToRad);
+        // --cache-revisit-check: turned 180 degrees from frame kCacheRevisitTurnFrame, back to the
+        // first camera (exactly) at frame kCacheRevisitBackFrame.
+        if (cacheRevisiting && frameNumber >= kCacheRevisitBackFrame) {
+            camera = revisitStart;
+        } else if (cacheRevisiting && frameNumber >= kCacheRevisitTurnFrame) {
+            camera.yaw = revisitStart.yaw + static_cast<float>(kPi);
+        }
         // --temporal-check: the camera steps once, at frame kTemporalMoveFrame, to the right by a
         // fraction of the scene size (along the right vector before the turn) and turns 1 degree.
         const bool temporalFrame = temporalChecking && frameNumber == kTemporalMoveFrame;
@@ -1164,12 +1587,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             camera.yaw += static_cast<float>(kTemporalYawDeg * kDegToRad);
         }
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
-            if (!scripted && window.keyPressed(static_cast<Key>(static_cast<uint32_t>(Key::Num1) + i)))
-                view = i;
+            if (!scripted && window.keyPressed(kViewKeys[i])) view = i;
         }
         if (!referencing && window.keyPressed(Key::Tab)) counting = !counting;
         if (!denoiseLocked && window.keyPressed(Key::F5)) denoiseOn = !denoiseOn;
         if (!taaLocked && window.keyPressed(Key::F6)) taaOn = !taaOn;
+        if (!scripted && window.keyPressed(Key::F7)) lightCacheOn = !lightCacheOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
 
         // Only reset the fence once we know work will be submitted for it.
@@ -1214,6 +1637,16 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         params.pathTrace.denoise = denoiseOn;
         params.pathTrace.taa = taaOn;
         params.pathTrace.historyCap = options.historyCap;
+        // --cache-noise-check: phase p = frameNumber / F; phases 0 and 1 (cache on) and 2 and 3
+        // (cache off) use seeds 1 and 2 in turn. A seed change resets the cache and the history.
+        const uint32_t noisePhase =
+            cacheNoising ? static_cast<uint32_t>(frameNumber / options.cacheNoiseCheck) : 0;
+        params.pathTrace.lightCache = cacheNoising ? noisePhase < 2 : lightCacheOn;
+        params.pathTrace.cacheEntries = options.cacheEntries;
+        params.pathTrace.cacheSamples = options.cacheSamples;
+        params.pathTrace.cacheDetect = options.cacheDetect;
+        params.pathTrace.cacheCap = options.cacheCap;
+        if (cacheNoising) params.pathTrace.seed = kCacheNoiseSeeds[noisePhase % 2];
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
         // must reset the accumulation.
@@ -1228,7 +1661,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
-            if (verifying)
+            if (verifying || cacheChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
             if (screenshotting)
@@ -1243,6 +1676,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             verifyReadback.addPass(graph, "temporal_readback", visibility, renderExtent,
                                    static_cast<uint32_t>(sizeof(VisibilityTexel)));
         }
+        // --cache-noise-check: each phase's last frame's visibility, read once the device is idle
+        // (the last phase's is the lastFrame readback above).
+        if (cacheNoising && !lastFrame && (frameNumber + 1) % options.cacheNoiseCheck == 0)
+            verifyReadback.addPass(graph, "cache_noise_readback", visibility, renderExtent,
+                                   static_cast<uint32_t>(sizeof(VisibilityTexel)));
 
         // Overlay text is built after addPasses so the sample count shows this frame, and before
         // graph.execute, since the present pass reads its address.
@@ -1269,7 +1707,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    options.maxSamples,
                                    denoiseOn,
                                    taaOn,
-                                   options.historyCap};
+                                   options.historyCap,
+                                   renderer.cacheStats(),
+                                   params.pathTrace.lightCache,
+                                   options.cacheDetect};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -1369,6 +1810,27 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
         ++frameNumber;
 
+        // Idle the device at the frames the checks read back (the readbacks then belong to them).
+        if (cacheRevisiting && frameNumber == kCacheRevisitTurnFrame) {
+            context.waitIdle();
+            revisitBefore = downloadHistory(renderer, uploader);
+        }
+        // --cache-noise-check: at the end of each phase (frameNumber = p F, p = 1..4) the device is
+        // idle, so the history and the visibility readback are that phase's last frame.
+        if (cacheNoising && frameNumber % options.cacheNoiseCheck == 0) {
+            context.waitIdle();
+            const auto split = std::chrono::steady_clock::now();
+            CacheNoisePhase& phase = noisePhases[frameNumber / options.cacheNoiseCheck - 1];
+            PtImage image;
+            renderer.readHistoryNow(uploader, image);
+            phase.captured = true;
+            phase.samples = image.samples;
+            phase.mean = std::move(image.mean);
+            phase.texels = copyTexels(verifyReadback);
+            phase.msPerFrame = millisecondsPer(noisePhaseStart, split, options.cacheNoiseCheck);
+            noisePhaseStart = split;
+        }
+
         if (temporalFrame) {
             // Idle the device, so the history and the visibility readback are both this frame's.
             context.waitIdle();
@@ -1420,6 +1882,18 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                          lastFrameRecorded))
         runFailed = true;
     if (taaChecking && !runTaaCheck(options, renderer, uploader, taaReadback, lastFrameRecorded))
+        runFailed = true;
+    if (cacheReferencing && !runCacheReference(options, tree, materials, lights, renderer, uploader,
+                                               verifyReadback, lastFrameRecorded))
+        runFailed = true;
+    if (cacheRevisiting &&
+        !runCacheRevisit(renderer, uploader, verifyReadback, revisitBefore, lastFrameRecorded))
+        runFailed = true;
+    if (cacheShadowing &&
+        !runCacheShadow(options, tree, movedTree, movedMaterials, movedLights, renderer, uploader,
+                        verifyReadback, lastFrameRecorded))
+        runFailed = true;
+    if (cacheNoising && !runCacheNoise(options, noisePhases))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the

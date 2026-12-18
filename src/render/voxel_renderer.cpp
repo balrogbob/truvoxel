@@ -1,7 +1,9 @@
 #include "render/voxel_renderer.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "gpu/resources.hpp"
 #include "gpu/upload.hpp"
 #include "render/denoise.hpp"
+#include "render/light_cache.hpp"
 #include "render/path_reference.hpp"
 #include "render/reprojection.hpp"
 #include "render/voxel_scene.hpp"
@@ -33,6 +36,24 @@ constexpr double kPiDouble = 3.14159265358979323846;
 constexpr const char* kHistoryNames[2] = {"voxel_history_0", "voxel_history_1"};
 constexpr const char* kVisHistoryNames[2] = {"voxel_vis_history_0", "voxel_vis_history_1"};
 constexpr const char* kTaaHistoryNames[2] = {"voxel_taa_history_0", "voxel_taa_history_1"};
+constexpr const char* kCacheEntryNames[2] = {"voxel_cache_entries_0", "voxel_cache_entries_1"};
+constexpr const char* kCacheLiveNames[2] = {"voxel_cache_live_0", "voxel_cache_live_1"};
+constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache_carry_1"};
+
+// Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
+// cache parameters of the frame and the rebuild target.
+constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                  // 384
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 464
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);    // 496
+static_assert(kCacheParamsOffset == 384 && kCacheRebuildOffset == 464 && kUniformBytes == 496);
+constexpr uint32_t kCacheGroupSize = 64;        // 1D cache passes (see light_cache.hpp)
+constexpr uint64_t kCacheMinBackground = 256;   // backgroundMax = max(this, pixels / 16)
+constexpr uint64_t kCacheSmallTableSpacing = 8; // frames between rebuilds of a too-small table
+constexpr VkDeviceSize kVisibleDispatchOffset = offsetof(GpuCacheCounters, visibleDispatch);
+constexpr VkDeviceSize kBackgroundDispatchOffset = offsetof(GpuCacheCounters, backgroundDispatch);
+constexpr VkDeviceSize kCarryDispatchOffset = offsetof(GpuCacheCounters, carryDispatch);
+static_assert(kVisibleDispatchOffset == 16 && kBackgroundDispatchOffset == 28 &&
+              kCarryDispatchOffset == 60);
 
 // Floats per pixel in a GpuHistory: mean.xyz, lum2, n (checked against the struct size).
 constexpr size_t kHistoryFloats = 5;
@@ -124,6 +145,89 @@ Buffer createPersistent(const Context& context, DeviceAllocator& allocator, uint
     return createBuffer(context, allocator, desc);
 }
 
+// Arguments of the cache passes that are the same for every pass of a frame.
+struct CacheCommon {
+    VkDeviceAddress frame;
+    VkDeviceAddress nodes;
+    VkDeviceAddress attrs;
+    VkDeviceAddress materials;
+    VkDeviceAddress lights;
+    uint32_t rootLevel;
+};
+
+CachePush cachePush(const CacheCommon& common, VkDeviceAddress params, uint32_t mode,
+                    VkDeviceAddress rebuild) {
+    CachePush push{};
+    push.frame = common.frame;
+    push.params = params;
+    push.nodes = common.nodes;
+    push.attrs = common.attrs;
+    push.materials = common.materials;
+    push.lights = common.lights;
+    push.rootLevel = common.rootLevel;
+    push.mode = mode;
+    push.rebuild = rebuild;
+    return push;
+}
+
+// Binds a cache pipeline and pushes its constants (the passes' execute functions call this).
+void recordCache(VkCommandBuffer cmd, BindlessHeap& heap, PipelineManager& pipelines,
+                 PipelineHandle pipeline, const CachePush& push) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pipeline));
+    heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+    heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof push));
+}
+
+// The counters of a cache frame (host-visible copy), read after its fence.
+GpuCacheCounters readCacheCounters(const void* mapped) {
+    GpuCacheCounters raw{};
+    std::memcpy(&raw, mapped, sizeof raw);
+    return raw;
+}
+
+LightCacheStats decodeCacheStats(const GpuCacheCounters& counters, uint64_t frameNumber,
+                                 uint32_t capacity, uint32_t rebuilds, uint32_t maxAge) {
+    LightCacheStats out;
+    out.valid = true;
+    out.frameNumber = frameNumber;
+    out.capacity = capacity;
+    out.liveCount = counters.liveCount;
+    out.visibleCount = counters.visibleCount;
+    out.insertFailed = counters.insertFailed;
+    out.resets = counters.resets;
+    out.visibleDropped = counters.visibleDropped;
+    out.carryDropped = counters.carryDropped;
+    out.rebuilds = rebuilds;
+    out.maxAge = maxAge;
+    return out;
+}
+
+// Copies a counters-sized region into a readback buffer and makes it visible to the host once
+// the frame's fence has signalled (as stats_copy does for the stats buffer).
+void recordReadbackCopy(VkCommandBuffer cmd, VkBuffer source, VkBuffer readback, VkDeviceSize bytes) {
+    VkBufferCopy region{};
+    region.size = bytes;
+    vkCmdCopyBuffer(cmd, source, readback, 1, &region);
+
+    VkBufferMemoryBarrier2 barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback;
+    barrier.offset = 0;
+    barrier.size = bytes;
+
+    VkDependencyInfo dependency{};
+    dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dependency.bufferMemoryBarrierCount = 1;
+    dependency.pBufferMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 // Hands a persistent buffer to the deletion queue (in-flight frames may still use it).
 void retirePersistent(Buffer& buffer, const Context& context, DeviceAllocator& allocator,
                       DeletionQueue& deletions, uint64_t frameNumber) {
@@ -177,11 +281,43 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     taaDesc.shader = "taa.comp";
     m_taa = pipelines.createCompute(taaDesc);
 
+    const auto cachePipeline = [&pipelines](const char* shader) {
+        ComputePipelineDesc desc;
+        desc.shader = shader;
+        return pipelines.createCompute(desc);
+    };
+    m_cacheBegin = cachePipeline("cache_begin.comp");
+    m_cacheArgs = cachePipeline("cache_args.comp");
+    m_cacheRefresh = cachePipeline("cache_refresh.comp");
+    m_cacheCommit = cachePipeline("cache_commit.comp");
+    m_cacheRebuild = cachePipeline("cache_rebuild.comp");
+    m_cacheRebuildFinish = cachePipeline("cache_rebuild_finish.comp");
+    m_cacheMaxAge = kCacheMaxAge;
+    {
+        // Largest buffer the device allows: one table, the results and the lists are all
+        // single buffers (Vulkan 1.1 maxMemoryAllocationSize, Vulkan 1.3 maxBufferSize).
+        VkPhysicalDeviceVulkan13Properties props13{};
+        props13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        VkPhysicalDeviceVulkan11Properties props11{};
+        props11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+        props11.pNext = &props13;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &props11;
+        vkGetPhysicalDeviceProperties2(context.physicalDevice(), &props2);
+        m_maxBufferBytes = std::min<uint64_t>(props11.maxMemoryAllocationSize, props13.maxBufferSize);
+        // Largest power of two entries with entries * sizeof(GpuCacheEntry) <= the limit.
+        const uint64_t fit = std::min<uint64_t>(m_maxBufferBytes / sizeof(GpuCacheEntry), kCacheMaxEntries);
+        m_maxTableEntries = fit == 0 ? 0u : static_cast<uint32_t>(std::bit_floor(fit));
+    }
+    m_framesInFlight = framesInFlight;
+
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
-        // This frame's uniforms, then a copy of the previous path-traced frame's (at +192).
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +192),
+        // then the cache parameters (kCacheParamsOffset) and rebuild target (kCacheRebuildOffset).
         BufferDesc uniformsDesc;
-        uniformsDesc.size = 2 * sizeof(FrameUniforms);
+        uniformsDesc.size = kUniformBytes;
         uniformsDesc.usage = 0; // read through its device address only
         uniformsDesc.memory = MemoryUsage::Upload;
         uniformsDesc.name = "voxel frame uniforms";
@@ -193,6 +329,20 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
         readbackDesc.memory = MemoryUsage::Readback;
         readbackDesc.name = "voxel stats readback";
         slot.statsReadback = createBuffer(context, allocator, readbackDesc);
+
+        BufferDesc cacheReadbackDesc;
+        cacheReadbackDesc.size = sizeof(GpuCacheCounters);
+        cacheReadbackDesc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        cacheReadbackDesc.memory = MemoryUsage::Readback;
+        cacheReadbackDesc.name = "voxel cache counters readback";
+        slot.cacheReadback = createBuffer(context, allocator, cacheReadbackDesc);
+
+        BufferDesc cacheSourceDesc;
+        cacheSourceDesc.size = sizeof(GpuCacheParams);
+        cacheSourceDesc.usage = 0; // read through its device address only
+        cacheSourceDesc.memory = MemoryUsage::Upload;
+        cacheSourceDesc.name = "voxel cache rebuild source";
+        slot.cacheSource = createBuffer(context, allocator, cacheSourceDesc);
     }
 
     BufferDesc statsDesc;
@@ -208,10 +358,20 @@ VoxelRenderer::~VoxelRenderer() {
     for (Slot& slot : m_slots) {
         destroyBuffer(m_context, m_allocator, slot.uniforms);
         destroyBuffer(m_context, m_allocator, slot.statsReadback);
+        destroyBuffer(m_context, m_allocator, slot.cacheReadback);
+        destroyBuffer(m_context, m_allocator, slot.cacheSource);
     }
     destroyBuffer(m_context, m_allocator, m_hashSet);
     destroyBuffer(m_context, m_allocator, m_stats);
     for (uint32_t i = 0; i < 2; ++i) {
+        destroyBuffer(m_context, m_allocator, m_cacheEntries[i]);
+        destroyBuffer(m_context, m_allocator, m_cacheLive[i]);
+    }
+    destroyBuffer(m_context, m_allocator, m_cacheCounters);
+    destroyBuffer(m_context, m_allocator, m_cacheVisible);
+    destroyBuffer(m_context, m_allocator, m_cacheResults);
+    for (uint32_t i = 0; i < 2; ++i) {
+        destroyBuffer(m_context, m_allocator, m_cacheCarry[i]);
         destroyBuffer(m_context, m_allocator, m_history[i]);
         destroyBuffer(m_context, m_allocator, m_visHistory[i]);
         destroyBuffer(m_context, m_allocator, m_taaHistory[i]);
@@ -228,6 +388,37 @@ void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
     } else {
         m_lastStats = VoxelFrameStats{}; // valid == false: the slot's last frame did not count
     }
+
+    // Light cache counters of this slot's last cache frame (readbacks from before the last reset
+    // are stale and ignored). The first readback after a rebuild adapts maxAge: still at least
+    // 3/8 of the capacity halves it (down to kCacheMinAge), under 1/8 doubles it (up to
+    // kCacheMaxAge); see render/light_cache.hpp.
+    if (s.cacheCounted && s.cacheFrame >= m_cacheResetFrame) {
+        const GpuCacheCounters counters = readCacheCounters(s.cacheReadback.mapped());
+        if (m_rebuildAwaitingRead && s.cacheFrame >= m_lastRebuildFrame) {
+            const uint64_t live8 = 8ull * counters.liveCount;
+            const uint64_t capacity = m_cacheCapacity;
+            if (live8 >= 3ull * capacity) {
+                if (m_cacheMaxAge > kCacheMinAge) {
+                    m_cacheMaxAge = std::max(kCacheMinAge, m_cacheMaxAge / 2);
+                } else {
+                    // Still 3/8 full after a rebuild at the minimum age: the table is too small.
+                    m_tableTooSmall = true;
+                    if (!m_warnedTableSmall) {
+                        m_warnedTableSmall = true;
+                        TV_LOG_WARN("light cache table too small for this scene: raise --cache-entries "
+                                    "(rebuilds at most every %llu frames)",
+                                    static_cast<unsigned long long>(kCacheSmallTableSpacing));
+                    }
+                }
+            } else if (live8 < capacity) {
+                m_cacheMaxAge = std::min(kCacheMaxAge, m_cacheMaxAge * 2);
+            }
+            m_rebuildAwaitingRead = false;
+        }
+        m_cacheStats = decodeCacheStats(counters, s.cacheFrame, m_cacheCapacity, m_cacheRebuilds,
+                                        m_cacheMaxAge);
+    }
 }
 
 ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& scene, ImageHandle hdr,
@@ -242,8 +433,30 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const bool counting = params.countUnique;
     const PathTraceSettings& pt = params.pathTrace;
     const bool historyView = params.view == DebugView::History;
+    const bool cacheView = params.view == DebugView::Cache;
     // Path traced views keep history; the colour passes (denoise, TAA) belong to PathTraced.
-    const bool pathView = params.view == DebugView::PathTraced || historyView;
+    // The Cache view is path traced too (pathtrace runs for it; shade draws it from the cache).
+    const bool pathView = params.view == DebugView::PathTraced || historyView || cacheView;
+    // The light cache passes run in the path traced views while the cache is on (M6).
+    // Render-size buffers of the cache (results: 5 per pixel + the background window; carry
+    // lists: 4 per pixel). If they do not fit the device's buffer limit, the cache is off for
+    // this size.
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    const uint64_t backgroundMax =
+        pt.cacheBackground != 0 ? pt.cacheBackground : std::max(kCacheMinBackground, pixels / 16);
+    const uint64_t resultCount = 5 * pixels + backgroundMax;
+    const uint64_t cacheLargest = std::max<uint64_t>(resultCount * sizeof(GpuCacheResult),
+                                                     4 * pixels * sizeof(uint32_t));
+    const bool cacheFitsDevice = m_maxTableEntries != 0 && cacheLargest <= m_maxBufferBytes;
+    if (pathView && pt.lightCache && !cacheFitsDevice && !m_warnedResultsSize) {
+        m_warnedResultsSize = true;
+        TV_LOG_WARN("light cache off at %ux%u: its results buffer (%llu bytes) exceeds the device "
+                    "buffer limit (%llu bytes)",
+                    width, height, static_cast<unsigned long long>(cacheLargest),
+                    static_cast<unsigned long long>(m_maxBufferBytes));
+    }
+    const bool cacheActive = pathView && pt.lightCache && cacheFitsDevice;
+    const bool cacheShade = cacheActive && cacheView;
     const bool denoise = params.view == DebugView::PathTraced && pt.denoise;
     const bool taa = params.view == DebugView::PathTraced && pt.taa;
 
@@ -355,7 +568,6 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 retirePersistent(m_visHistory[i], m_context, m_allocator, m_deletions, m_frameNumber);
                 retirePersistent(m_taaHistory[i], m_context, m_allocator, m_deletions, m_frameNumber);
             }
-            const uint64_t pixels = static_cast<uint64_t>(width) * height;
             for (uint32_t i = 0; i < 2; ++i) {
                 m_history[i] = createPersistent(m_context, m_allocator, pixels * sizeof(GpuHistory),
                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -403,15 +615,152 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         m_lastSettings = pt;
     }
 
+    // Light cache state (M6): buffers at the current sizes, resets, and the eviction decision.
+    const uint32_t cacheCap = std::clamp<uint32_t>(pt.cacheCap, 16u, 65535u);
+    const uint32_t cacheSamples = std::clamp<uint32_t>(pt.cacheSamples, 1u, 16u);
+    const uint32_t srcTable = m_cacheCur;  // the table before any rebuild
+    uint32_t cacheDst = m_cacheCur;        // the table this frame uses (after a rebuild)
+    const uint32_t carryOut = m_cacheCarryOut; // carry list this frame's refresh appends to
+    bool cacheReset = false;               // fill the table and the counters this frame
+    bool carryFresh = false;               // carry lists recreated: their last count is stale
+    bool rebuild = false;                  // evict: rebuild into the other table this frame
+    GpuCacheParams cacheParams{};          // written at kCacheParamsOffset
+    GpuCacheRebuild cacheRebuild{};        // written at kCacheRebuildOffset when rebuild
+    if (cacheActive) {
+        uint32_t capacity = std::bit_ceil(std::clamp(pt.cacheEntries, kCacheMinEntries, kCacheMaxEntries));
+        if (capacity > m_maxTableEntries) {
+            if (!m_warnedEntriesClamp) {
+                m_warnedEntriesClamp = true;
+                TV_LOG_WARN("light cache table clamped from %u to %u entries: one table (32 bytes per "
+                            "entry) must fit the device buffer limit (%llu bytes)",
+                            capacity, m_maxTableEntries, static_cast<unsigned long long>(m_maxBufferBytes));
+            }
+            capacity = m_maxTableEntries;
+        }
+        bool created = false;
+        if (!m_cacheEntries[0] || capacity != m_cacheCapacity) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                retirePersistent(m_cacheEntries[i], m_context, m_allocator, m_deletions, m_frameNumber);
+                retirePersistent(m_cacheLive[i], m_context, m_allocator, m_deletions, m_frameNumber);
+                m_cacheEntries[i] = createPersistent(
+                    m_context, m_allocator, static_cast<uint64_t>(capacity) * sizeof(GpuCacheEntry),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    kCacheEntryNames[i]);
+                m_cacheLive[i] = createPersistent(m_context, m_allocator,
+                                                  static_cast<uint64_t>(capacity) * sizeof(uint32_t),
+                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kCacheLiveNames[i]);
+            }
+            m_cacheCapacity = capacity;
+            m_cacheCur = 0;
+            cacheDst = 0;
+            m_cacheMaxAge = kCacheMaxAge;
+            m_tableTooSmall = false;
+            created = true;
+        }
+        if (!m_cacheCounters) {
+            m_cacheCounters = createPersistent(
+                m_context, m_allocator, sizeof(GpuCacheCounters),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                "voxel cache counters");
+            created = true;
+        }
+        if (!m_cacheVisible || pixels != m_cachePixels || resultCount != m_cacheResultCount) {
+            retirePersistent(m_cacheVisible, m_context, m_allocator, m_deletions, m_frameNumber);
+            retirePersistent(m_cacheResults, m_context, m_allocator, m_deletions, m_frameNumber);
+            for (uint32_t i = 0; i < 2; ++i) {
+                retirePersistent(m_cacheCarry[i], m_context, m_allocator, m_deletions, m_frameNumber);
+                m_cacheCarry[i] = createPersistent(m_context, m_allocator, 4 * pixels * sizeof(uint32_t),
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kCacheCarryNames[i]);
+            }
+            m_cacheVisible = createPersistent(m_context, m_allocator, pixels * sizeof(uint32_t),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "voxel cache visible");
+            m_cacheResults = createPersistent(m_context, m_allocator, resultCount * sizeof(GpuCacheResult),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "voxel cache results");
+            m_cachePixels = pixels;
+            m_cacheResultCount = resultCount;
+            // The new carry lists hold no slots of the last frame: its appends must not be read.
+            carryFresh = true;
+        }
+
+        // Resets: a new table or counters, the cache switched on (the previous frame did not run
+        // the cache passes), or a change of what the light is made of (sameResetKey: sun, sky,
+        // bounces, seed; and cacheCap, cacheSamples). Scene generation does not reset.
+        const bool keyChanged = !sameResetKey(uniforms, m_cacheKey) || cacheCap != m_cacheLastCap ||
+                                cacheSamples != m_cacheLastSamples;
+        cacheReset = created || !m_cacheLastActive || keyChanged;
+        if (cacheReset) {
+            m_cacheResetFrame = m_frameNumber;
+            m_cacheStats.valid = false;
+            m_rebuildAwaitingRead = false; // a fresh table: no maxAge adaptation from old readbacks
+        }
+
+        // Eviction: the table is at least half full (last readback) and no rebuild ran in the
+        // last kFramesInFlight + 1 frames. Not in a reset frame (the counts are then stale).
+        const bool periodOk =
+            m_cacheRebuilds == 0 ||
+            (m_tableTooSmall ? m_frameNumber - m_lastRebuildFrame >= kCacheSmallTableSpacing
+                             : m_frameNumber - m_lastRebuildFrame > m_framesInFlight + 1ull);
+        rebuild = !cacheReset && m_cacheStats.valid && 2ull * m_cacheStats.liveCount >= capacity &&
+                  periodOk;
+        if (rebuild) {
+            cacheDst = 1u - m_cacheCur;
+            ++m_cacheRebuilds;
+            m_lastRebuildFrame = m_frameNumber;
+            m_rebuildAwaitingRead = true;
+        }
+
+        // Per-frame parameters of the table this frame uses (after the rebuild).
+        cacheParams.entries = m_cacheEntries[cacheDst].address;
+        cacheParams.liveList = m_cacheLive[cacheDst].address;
+        cacheParams.visibleList = m_cacheVisible.address;
+        cacheParams.results = m_cacheResults.address;
+        cacheParams.counters = m_cacheCounters.address;
+        cacheParams.mask = capacity - 1;
+        cacheParams.flags = pt.cacheDetect ? kCacheDetect : 0u;
+        cacheParams.cap = static_cast<float>(cacheCap);
+        cacheParams.samples = cacheSamples;
+        cacheParams.backgroundMax = static_cast<uint32_t>(backgroundMax);
+        cacheParams.frameLo = static_cast<uint32_t>(m_frameNumber + 1); // never 0 (see gpu_types.hpp)
+        cacheParams.carryIn = m_cacheCarry[1u - carryOut].address;
+        cacheParams.carryOut = m_cacheCarry[carryOut].address;
+        if (rebuild) {
+            // The source table is described by its own block (the frame's parameters point at
+            // the new table for the passes after the rebuild).
+            GpuCacheParams source = cacheParams;
+            source.entries = m_cacheEntries[srcTable].address;
+            source.liveList = m_cacheLive[srcTable].address;
+            std::memcpy(slot.cacheSource.mapped(), &source, sizeof source);
+
+            cacheRebuild.entries = m_cacheEntries[cacheDst].address;
+            cacheRebuild.liveList = m_cacheLive[cacheDst].address;
+            cacheRebuild.mask = capacity - 1;
+            cacheRebuild.maxAge = std::max(m_cacheMaxAge, kCacheMinAge);
+        }
+    }
+
     std::memcpy(slot.uniforms.mapped(), &uniforms, sizeof uniforms);
     std::memcpy(static_cast<uint8_t*>(slot.uniforms.mapped()) + sizeof(FrameUniforms), &prevCopy,
                 sizeof prevCopy);
+    if (cacheActive) {
+        std::memcpy(static_cast<uint8_t*>(slot.uniforms.mapped()) + kCacheParamsOffset, &cacheParams,
+                    sizeof cacheParams);
+    }
+    if (rebuild) {
+        std::memcpy(static_cast<uint8_t*>(slot.uniforms.mapped()) + kCacheRebuildOffset, &cacheRebuild,
+                    sizeof cacheRebuild);
+    }
     m_lastUniforms = uniforms;
 
     slot.counted = counting;
     slot.frameNumber = m_frameNumber;
     slot.width = width;
     slot.height = height;
+    slot.cacheCounted = cacheActive;
+    if (cacheActive) {
+        slot.cacheFrame = m_frameNumber;
+        m_lastCacheSlot = m_slot;
+    }
 
     const VkDeviceAddress frameAddr = slot.uniforms.address;
     const VkDeviceAddress prevAddr = frameAddr + sizeof(FrameUniforms);
@@ -457,6 +806,38 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         }
     }
 
+    // Light cache buffers (M6). The table of this frame (after a rebuild, the new one) and, in a
+    // rebuild frame, the source table. The counters are imported with their last use (the
+    // cache_copy transfer), like the stats buffer; the others are written by the cache passes.
+    BufferHandle cEntries{};
+    BufferHandle cLive{};
+    BufferHandle cSrcEntries{};
+    BufferHandle cSrcLive{};
+    BufferHandle cCounters{};
+    BufferHandle cVisible{};
+    BufferHandle cResults{};
+    BufferHandle cCarryIn{};
+    BufferHandle cCarryOut{};
+    if (cacheActive) {
+        const auto importWrite = [&](const char* name, const Buffer& b) {
+            return graph.importBuffer(name, b.handle, b.size, b.address, Access::ComputeWrite,
+                                      Access::ComputeWrite);
+        };
+        cEntries = importWrite("voxel_cache_entries", m_cacheEntries[cacheDst]);
+        cLive = importWrite("voxel_cache_live", m_cacheLive[cacheDst]);
+        if (rebuild) {
+            cSrcEntries = importWrite("voxel_cache_src_entries", m_cacheEntries[srcTable]);
+            cSrcLive = importWrite("voxel_cache_src_live", m_cacheLive[srcTable]);
+        }
+        cCounters = graph.importBuffer("voxel_cache_counters", m_cacheCounters.handle,
+                                       m_cacheCounters.size, m_cacheCounters.address,
+                                       Access::TransferSrc, Access::TransferSrc);
+        cVisible = importWrite("voxel_cache_visible", m_cacheVisible);
+        cResults = importWrite("voxel_cache_results", m_cacheResults);
+        cCarryIn = importWrite("voxel_cache_carry_in", m_cacheCarry[1u - carryOut]);
+        cCarryOut = importWrite("voxel_cache_carry_out", m_cacheCarry[carryOut]);
+    }
+
     // Colour images. Without denoise and TAA the path tracer writes hdr directly; otherwise
     // into pt_raw, which TAA (denoise off) or nothing else (denoise on) reads.
     const bool directHdr = pathView && !denoise && !taa;
@@ -488,8 +869,16 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const PipelineHandle taaPipeline = m_taa;
     const VkDeviceAddress lightsAddr = scene.lights();
     const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetHistory : 0u) |
-                           (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u);
+                           (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u) |
+                           (cacheActive ? kPtLightCache : 0u);
     const float historyCap = static_cast<float>(std::max<uint32_t>(pt.historyCap, 1u));
+    const VkDeviceAddress cacheParamsAddr = frameAddr + kCacheParamsOffset;
+    const VkDeviceAddress cacheRebuildAddr = frameAddr + kCacheRebuildOffset;
+    const VkDeviceAddress cacheSourceAddr = slot.cacheSource.address;
+    const CacheCommon common{frameAddr, nodesAddr, attrsAddr, materialsAddr, lightsAddr, rootLevel};
+    const uint32_t cacheGroups = (m_cacheCapacity + kCacheGroupSize - 1) / kCacheGroupSize;
+    const VkDeviceSize cacheEntryBytes =
+        static_cast<VkDeviceSize>(m_cacheCapacity) * sizeof(GpuCacheEntry);
 
     if (counting) {
         graph.addPass(
@@ -536,6 +925,88 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
         });
 
+    if (cacheActive && (cacheReset || carryFresh)) {
+        // A reset clears the table and every counter. A carry recreation only clears carryNext
+        // (so the next frame reads no carry slots); the table and the live count stay.
+        graph.addPass(
+            "cache_reset",
+            [&](PassBuilder& pass) {
+                if (cacheReset) pass.use(cEntries, Access::TransferDst);
+                pass.use(cCounters, Access::TransferDst);
+            },
+            [cEntries, cCounters, cacheEntryBytes, cacheReset](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                if (cacheReset) {
+                    vkCmdFillBuffer(cmd, ctx.buffer(cEntries), 0, cacheEntryBytes, 0);
+                    vkCmdFillBuffer(cmd, ctx.buffer(cCounters), 0, sizeof(GpuCacheCounters), 0);
+                } else {
+                    vkCmdFillBuffer(cmd, ctx.buffer(cCounters), offsetof(GpuCacheCounters, carryNext),
+                                    sizeof(uint32_t), 0);
+                }
+            });
+    }
+
+    if (rebuild) {
+        graph.addPass(
+            "cache_rebuild_clear",
+            [&](PassBuilder& pass) {
+                pass.use(cEntries, Access::TransferDst);
+                pass.use(cCounters, Access::TransferDst);
+            },
+            [cEntries, cCounters, cacheEntryBytes](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdFillBuffer(cmd, ctx.buffer(cEntries), 0, cacheEntryBytes, 0);
+                vkCmdFillBuffer(cmd, ctx.buffer(cCounters), offsetof(GpuCacheCounters, rebuildCount),
+                                sizeof(uint32_t), 0);
+                // The carry list holds slots of the source table: nothing is carried into this frame.
+                vkCmdFillBuffer(cmd, ctx.buffer(cCounters), offsetof(GpuCacheCounters, carryNext),
+                                sizeof(uint32_t), 0);
+            });
+
+        const PipelineHandle rebuildPipe = m_cacheRebuild;
+        const PipelineHandle finishPipe = m_cacheRebuildFinish;
+        graph.addPass(
+            "cache_rebuild",
+            [&](PassBuilder& pass) {
+                pass.use(cSrcEntries, Access::ComputeRead);
+                pass.use(cSrcLive, Access::ComputeRead);
+                pass.use(cEntries, Access::ComputeWrite);
+                pass.use(cLive, Access::ComputeWrite);
+                pass.use(cCounters, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, rebuildPipe, common, cacheSourceAddr, cacheRebuildAddr,
+             cacheGroups](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                recordCache(cmd, heap, pipelines, rebuildPipe,
+                            cachePush(common, cacheSourceAddr, 0, cacheRebuildAddr));
+                vkCmdDispatch(cmd, cacheGroups, 1, 1);
+            });
+
+        graph.addPass(
+            "cache_rebuild_finish",
+            [&](PassBuilder& pass) { pass.use(cCounters, Access::ComputeWrite); },
+            [&heap, &pipelines, finishPipe, common, cacheParamsAddr,
+             cacheRebuildAddr](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                recordCache(cmd, heap, pipelines, finishPipe,
+                            cachePush(common, cacheParamsAddr, 0, cacheRebuildAddr));
+                vkCmdDispatch(cmd, 1, 1, 1);
+            });
+    }
+
+    if (cacheActive) {
+        const PipelineHandle beginPipe = m_cacheBegin;
+        graph.addPass(
+            "cache_begin",
+            [&](PassBuilder& pass) { pass.use(cCounters, Access::ComputeWrite); },
+            [&heap, &pipelines, beginPipe, common, cacheParamsAddr](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                recordCache(cmd, heap, pipelines, beginPipe,
+                            cachePush(common, cacheParamsAddr, 0, 0));
+                vkCmdDispatch(cmd, 1, 1, 1);
+            });
+    }
+
     if (pathView) {
         const ImageHandle ptOut = directHdr ? hdr : ptRaw;
         graph.addPass(
@@ -546,10 +1017,17 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 pass.use(histR, Access::ComputeRead);
                 pass.use(histW, Access::ComputeWrite);
                 pass.use(ptOut, Access::ComputeWrite);
+                if (cacheActive) {
+                    pass.use(cEntries, Access::ComputeWrite);
+                    pass.use(cLive, Access::ComputeWrite);
+                    pass.use(cVisible, Access::ComputeWrite);
+                    pass.use(cCounters, Access::ComputeWrite);
+                }
             },
             [&heap, &pipelines, pathTrace, visibility, visHistR, histR, histW, ptOut, frameAddr,
              prevAddr, nodesAddr, attrsAddr, materialsAddr, lightsAddr, rootLevel, flags,
-             sampleIndex, historyCap, width, height](PassContext& ctx) {
+             sampleIndex, historyCap, width, height, cacheActive,
+             cacheParamsAddr](PassContext& ctx) {
                 VkCommandBuffer cmd = ctx.cmd();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pathTrace));
                 heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -570,10 +1048,74 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 push.flags = flags;
                 push.sampleIndex = sampleIndex;
                 push.historyCap = historyCap;
+                push.cache = cacheActive ? cacheParamsAddr : 0;
                 heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
                 vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
             });
+    }
+
+    if (cacheActive) {
+        const PipelineHandle argsPipe = m_cacheArgs;
+        graph.addPass(
+            "cache_args",
+            [&](PassBuilder& pass) { pass.use(cCounters, Access::ComputeWrite); },
+            [&heap, &pipelines, argsPipe, common, cacheParamsAddr](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                recordCache(cmd, heap, pipelines, argsPipe, cachePush(common, cacheParamsAddr, 0, 0));
+                vkCmdDispatch(cmd, 1, 1, 1);
+            });
+
+        // Refresh (mode 0: visible entries, mode 1: background window), then commit, each with
+        // the dispatch the counters give (indirect). Counters are written (inserts, resets) and
+        // read as dispatch arguments in the same pass.
+        const PipelineHandle refreshPipe = m_cacheRefresh;
+        const PipelineHandle commitPipe = m_cacheCommit;
+        // Dispatch order: visible (mode 0), carry (mode 2), background (mode 1).
+        const auto argsOffsetOf = [](uint32_t mode) {
+            return mode == 0 ? kVisibleDispatchOffset
+                             : (mode == 2 ? kCarryDispatchOffset : kBackgroundDispatchOffset);
+        };
+        for (uint32_t mode : {0u, 2u, 1u}) {
+            const VkDeviceSize argsOffset = argsOffsetOf(mode);
+            graph.addPass(
+                "cache_refresh",
+                [&](PassBuilder& pass) {
+                    if (mode == 0) pass.use(cVisible, Access::ComputeRead);
+                    if (mode == 2) pass.use(cCarryIn, Access::ComputeRead);
+                    pass.use(cCarryOut, Access::ComputeWrite);
+                    pass.use(cEntries, Access::ComputeWrite);
+                    pass.use(cLive, Access::ComputeWrite);
+                    pass.use(cResults, Access::ComputeWrite);
+                    pass.use(cCounters, Access::ComputeWrite);
+                    pass.use(cCounters, Access::IndirectRead);
+                },
+                [&heap, &pipelines, refreshPipe, common, cacheParamsAddr, cCounters, mode,
+                 argsOffset](PassContext& ctx) {
+                    VkCommandBuffer cmd = ctx.cmd();
+                    recordCache(cmd, heap, pipelines, refreshPipe,
+                                cachePush(common, cacheParamsAddr, mode, 0));
+                    vkCmdDispatchIndirect(cmd, ctx.buffer(cCounters), argsOffset);
+                });
+        }
+        for (uint32_t mode : {0u, 2u, 1u}) {
+            const VkDeviceSize argsOffset = argsOffsetOf(mode);
+            graph.addPass(
+                "cache_commit",
+                [&](PassBuilder& pass) {
+                    pass.use(cEntries, Access::ComputeWrite);
+                    pass.use(cResults, Access::ComputeRead);
+                    pass.use(cCounters, Access::ComputeWrite);
+                    pass.use(cCounters, Access::IndirectRead);
+                },
+                [&heap, &pipelines, commitPipe, common, cacheParamsAddr, cCounters, mode,
+                 argsOffset](PassContext& ctx) {
+                    VkCommandBuffer cmd = ctx.cmd();
+                    recordCache(cmd, heap, pipelines, commitPipe,
+                                cachePush(common, cacheParamsAddr, mode, 0));
+                    vkCmdDispatchIndirect(cmd, ctx.buffer(cCounters), argsOffset);
+                });
+        }
     }
 
     if (denoise) {
@@ -705,9 +1247,11 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 pass.use(visibility, Access::ComputeRead);
                 pass.use(hdr, Access::ComputeWrite);
                 if (historyView) pass.use(histW, Access::ComputeRead);
+                if (cacheShade) pass.use(cEntries, Access::ComputeRead);
             },
             [&heap, &pipelines, shade, visibility, hdr, histW, historyView, frameAddr,
-             materialsAddr, historyCap, width, height](PassContext& ctx) {
+             materialsAddr, historyCap, width, height, cacheShade,
+             cacheParamsAddr](PassContext& ctx) {
                 VkCommandBuffer cmd = ctx.cmd();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(shade));
                 heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -719,6 +1263,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 push.visibility = ctx.storageIndex(visibility);
                 push.output = ctx.storageIndex(hdr);
                 push.historyCap = historyCap;
+                push.cache = cacheShade ? cacheParamsAddr : 0;
                 heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
                 vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
@@ -762,8 +1307,27 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             });
     }
 
+    if (cacheActive) {
+        const VkBuffer readback = slot.cacheReadback.handle;
+        graph.addPass(
+            "cache_copy",
+            [&](PassBuilder& pass) { pass.use(cCounters, Access::TransferSrc); },
+            [cCounters, readback](PassContext& ctx) {
+                recordReadbackCopy(ctx.cmd(), ctx.buffer(cCounters), readback,
+                                   sizeof(GpuCacheCounters));
+            });
+    }
+
     m_lastPathTraced = pathView;
     m_taaValid = taa; // TAA wrote taaHistory[writeIdx] this frame (false when TAA is off)
+    m_cacheCur = cacheDst;
+    m_cacheLastActive = cacheActive;
+    if (cacheActive) {
+        m_cacheKey = uniforms;
+        m_cacheLastCap = cacheCap;
+        m_cacheLastSamples = cacheSamples;
+        m_cacheCarryOut = 1u - carryOut; // this frame's carry list is next frame's carryIn
+    }
     return visibility;
 }
 
@@ -813,6 +1377,13 @@ bool VoxelRenderer::readTaaHistoryNow(Uploader& uploader, std::vector<float>& ou
         out[4 * i + 3] = halfBitsToFloat(y >> 16);
     }
     return true;
+}
+
+LightCacheStats VoxelRenderer::readCacheStatsNow() const {
+    if (m_lastCacheSlot >= m_slots.size()) return {};
+    const Slot& s = m_slots[m_lastCacheSlot];
+    return decodeCacheStats(readCacheCounters(s.cacheReadback.mapped()), s.cacheFrame,
+                            m_cacheCapacity, m_cacheRebuilds, m_cacheMaxAge);
 }
 
 VoxelFrameStats VoxelRenderer::readStatsNow() const {

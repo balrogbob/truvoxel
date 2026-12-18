@@ -31,6 +31,11 @@ struct AccessInfo {
     bool write;
 };
 
+// Union of two accesses of one buffer in one pass (their barrier covers both).
+AccessInfo combineAccess(const AccessInfo& a, const AccessInfo& b) {
+    return {a.stage | b.stage, a.access | b.access, a.layout, a.write || b.write};
+}
+
 constexpr AccessInfo accessInfo(Access access) {
     switch (access) {
     case Access::None:
@@ -58,6 +63,9 @@ constexpr AccessInfo accessInfo(Access access) {
     case Access::TransferDst:
         return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true};
+    case Access::IndirectRead:
+        return {VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, false};
     case Access::Present:
         return {VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                 false};
@@ -95,7 +103,8 @@ bool isSampledAccess(Access access) {
 
 bool isBufferAccess(Access access) {
     return access == Access::ComputeRead || access == Access::ComputeWrite ||
-           access == Access::TransferSrc || access == Access::TransferDst;
+           access == Access::TransferSrc || access == Access::TransferDst ||
+           access == Access::IndirectRead;
 }
 
 // Synchronization state of one virtual resource, as left by its uses so far this frame.
@@ -152,6 +161,7 @@ struct RenderGraph::Impl {
         bool isImage = false;
         uint32_t index = 0;
         Access access = Access::None;
+        Access second = Access::None; // buffers: the IndirectRead merged into this use (or None)
     };
 
     struct Pass {
@@ -257,9 +267,18 @@ void PassBuilder::use(BufferHandle buffer, Access access) {
     TV_ASSERT(isBufferAccess(access), "pass '%s': access not valid for a buffer",
               g.passes[m_pass].name.c_str());
     RenderGraph::Impl::Pass& pass = g.passes[m_pass];
-    for (const RenderGraph::Impl::PassUse& use : pass.uses) {
-        TV_ASSERT(!(!use.isImage && use.index == buffer.index),
-                  "pass '%s': buffer '%s' used more than once", pass.name.c_str(), buf.name.c_str());
+    for (RenderGraph::Impl::PassUse& use : pass.uses) {
+        if (use.isImage || use.index != buffer.index) continue;
+        // The one allowed second use: IndirectRead next to a compute read or write.
+        const bool computeUse = use.access == Access::ComputeRead || use.access == Access::ComputeWrite;
+        const bool computeNew = access == Access::ComputeRead || access == Access::ComputeWrite;
+        const bool mergeable = use.second == Access::None &&
+                               ((use.access == Access::IndirectRead && computeNew) ||
+                                (access == Access::IndirectRead && computeUse));
+        TV_ASSERT(mergeable, "pass '%s': buffer '%s' used more than once",
+                  pass.name.c_str(), buf.name.c_str());
+        use.second = access;
+        return;
     }
     pass.uses.push_back(RenderGraph::Impl::PassUse{false, buffer.index, access});
 }
@@ -600,7 +619,8 @@ void RenderGraph::execute(VkCommandBuffer cmd) {
         std::vector<VkBufferMemoryBarrier2> bufferBarriers;
 
         for (const Impl::PassUse& use : pass.uses) {
-            const AccessInfo next = accessInfo(use.access);
+            AccessInfo next = accessInfo(use.access);
+            if (use.second != Access::None) next = combineAccess(next, accessInfo(use.second));
             if (use.isImage) {
                 Impl::VImage& img = g.images[use.index];
                 if (!img.imported && !img.touched) {

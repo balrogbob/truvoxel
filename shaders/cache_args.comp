@@ -1,0 +1,62 @@
+#version 460
+
+// Light cache, dispatch arguments (render/light_cache.hpp, "Per frame"): one invocation computes
+// the visible and background dispatch sizes and this frame's background window. Dispatched as
+// (1, 1, 1); the other invocations of the workgroup return.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/gpu_types.glsl"
+#include "common/light_cache.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Must match tv::CachePush (src/render/gpu_types.hpp), 64 bytes, scalar layout.
+layout(push_constant, scalar) uniform CachePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t params;     // TvCacheParams*
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t lights;     // TvLight[lightCount]
+    uint rootLevel;
+    uint mode;           // unused here
+    uint64_t rebuild;    // cache_rebuild: TvCacheRebuild*
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    TvCacheParamsRef cp = TvCacheParamsRef(pc.params);
+    TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
+
+    // Visible list: the items refreshed in mode 0.
+    const uint visible = min(counters.visibleCount, f.width * f.height);
+    counters.visibleDispatch[0] = (visible + 63u) / 64u;
+    counters.visibleDispatch[1] = 1u;
+    counters.visibleDispatch[2] = 1u;
+
+    // Background window: cyclic over the live list, continuing after the previous frame's window.
+    const uint live = counters.liveCount;
+    const uint count = min(cp.p.backgroundMax, live);
+    const uint start = live > 0u ? (counters.backgroundStart + counters.backgroundCount) % live : 0u;
+    counters.backgroundStart = start;
+    counters.backgroundCount = count;
+    counters.backgroundDispatch[0] = (count + 63u) / 64u;
+    counters.backgroundDispatch[1] = 1u;
+    counters.backgroundDispatch[2] = 1u;
+
+    // Carry list: the entries the previous frame's refresh queued (carryIn, mode 2).
+    const uint carry = min(counters.carryNext, 4u * f.width * f.height);
+    counters.carryCount = carry;
+    counters.carryNext = 0u;
+    counters.carryDispatch[0] = (carry + 63u) / 64u;
+    counters.carryDispatch[1] = 1u;
+    counters.carryDispatch[2] = 1u;
+}

@@ -26,6 +26,7 @@ constexpr float kTerrainCameraPitch = -1.04719755f; // -60 degrees
 constexpr int32_t kFloorBaseY = 30000;       // lights scene: floor slab bottom
 constexpr int32_t kFloorThickness = 2;
 constexpr float kLightsCameraPitch = -0.61086524f; // -35 degrees
+constexpr float kOccluderCameraPitch = -0.95993109f; // -55 degrees
 
 // Writes `material` (no stored normal) over [minCorner, maxExclusive).
 void fillRegion(voxel::VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, uint16_t material) {
@@ -104,6 +105,19 @@ Camera boxCamera(ivec3 minCorner, ivec3 maxExclusive) {
 
 // Lights default view (see scenes.hpp): centre x, 0.45 * size above the floor top, 0.15 * size
 // in front of its -z edge, yaw 0, pitch -35 degrees.
+// Occluder default view (see scenes.hpp): centre x, 0.75 * size above the floor top, 0.45 * size
+// in front of its -z edge, yaw 0, pitch -55 degrees.
+Camera occluderCamera(ivec3 floorMin, uint32_t size) {
+    const float s = static_cast<float>(size);
+    Camera camera;
+    camera.position = vec3(static_cast<float>(kCentre),
+                           static_cast<float>(floorMin.y + kFloorThickness) + 0.75f * s,
+                           static_cast<float>(floorMin.z) - 0.45f * s);
+    camera.yaw = 0.0f;
+    camera.pitch = kOccluderCameraPitch;
+    return camera;
+}
+
 Camera lightsCamera(ivec3 floorMin, uint32_t size) {
     const float s = static_cast<float>(size);
     Camera camera;
@@ -153,6 +167,10 @@ bool parseSceneKind(const char* name, SceneKind& out) {
         out = SceneKind::Lights;
         return true;
     }
+    if (std::strcmp(name, "occluder") == 0) {
+        out = SceneKind::Occluder;
+        return true;
+    }
     return false;
 }
 
@@ -164,13 +182,15 @@ const char* sceneKindName(SceneKind kind) {
     case SceneKind::Box: return "box";
     case SceneKind::Furnace: return "furnace";
     case SceneKind::Lights: return "lights";
+    case SceneKind::Occluder: return "occluder";
     }
     return "unknown";
 }
 
-SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size) {
+SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint32_t variant) {
     TV_ASSERT(tree.rootLevel() == 8, "rootLevel=%u", tree.rootLevel());
     TV_ASSERT(size >= 64 && size <= 16384 && size % 64 == 0, "scene size=%u", size);
+    TV_ASSERT(kind != SceneKind::Occluder || variant <= 1, "occluder variant=%u", variant);
 
     const auto start = std::chrono::steady_clock::now();
     tree.clear();
@@ -321,6 +341,27 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size) {
         std::snprintf(text, sizeof text, "lights %ux%u floor, pillar, 4 emitters (%.2f m)", size,
                       size, static_cast<double>(meters));
         info.defaultCamera = lightsCamera(floorMin, size);
+        break;
+    }
+    case SceneKind::Occluder: {
+        // Floor slab of kWhite (no stored normals), 2 voxels thick.
+        const ivec3 floorMin(kCentre - half, kFloorBaseY, kCentre - half);
+        const ivec3 floorMax(floorMin.x + s, kFloorBaseY + kFloorThickness, floorMin.z + s);
+        fillRegion(tree, floorMin, floorMax, kWhite);
+
+        // Stone slab, size/4 square and 2 voxels thick, its lower face at size/4 above the
+        // floor top. Its x corner is offset by size/8 from the floor's -x edge and by the
+        // variant (0 = left half, 1 = right half); z is centred.
+        const int32_t slab = s / 4;
+        const int32_t slabY = floorMax.y + slab;
+        const int32_t slabX = floorMin.x + s / 8 + static_cast<int32_t>(variant) * half;
+        const int32_t slabZ = kCentre - slab / 2;
+        fillRegion(tree, ivec3(slabX, slabY, slabZ),
+                   ivec3(slabX + slab, slabY + kFloorThickness, slabZ + slab), kStone);
+
+        std::snprintf(text, sizeof text, "occluder %u floor, stone slab variant %u (%.2f m)", size,
+                      variant, static_cast<double>(meters));
+        info.defaultCamera = occluderCamera(floorMin, size);
         break;
     }
     case SceneKind::Spheres: {

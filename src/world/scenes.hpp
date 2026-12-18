@@ -20,8 +20,9 @@ enum class SceneKind : uint32_t {
     Box,     // closed room (M4 reference scene): see buildScene
     Furnace, // closed box, every wall albedo 0.5 and emission 1 (analytic path-tracer check)
     Lights,  // open court under sun and sky with emitters of very different power (M4 check)
+    Occluder, // floor under a floating slab whose position is the variant (M6 shadow check)
 };
-bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres", "box", "furnace", "lights"
+bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres", "box", "furnace", "lights", "occluder"
 const char* sceneKindName(SceneKind kind);
 
 struct SceneInfo {
@@ -61,6 +62,14 @@ struct SceneInfo {
 // (0.7, 0.35), kLampDim at (0.3, 0.7) and (0.75, 0.75) (seen from above and from the sides,
 // so 2-3 faces face most points; powers differ by ~20x). Calls
 // tree.compact() at the end.
-SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size);
+// Occluder (variant 0 or 1): floor slab of kWhite, x/z [32768 - size/2, 32768 + size/2),
+// y [30000, 30002), no stored normals; a kStone slab 2 voxels thick, size/4 x size/4 in x/z,
+// lower face at floor top + size/4, z range centred, x lower corner at
+// 32768 - size/2 + size/8 + variant * (size/2) (variant 0 left half, 1 right half: the two
+// shadows do not overlap for a sun within 30 degrees of the zenith in x). Default camera:
+// (centre x, floor top + 0.75 * size, 32768 - 0.45 * size), yaw 0, pitch -55 degrees (the
+// floor fills the view and both shadow positions are in it). Calls tree.compact().
+// `variant` is ignored by the other scenes.
+SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint32_t variant = 0);
 
 } // namespace tv::world

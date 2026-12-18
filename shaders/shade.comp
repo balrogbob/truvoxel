@@ -16,12 +16,13 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// Must match tv::ShadePush in src/render/gpu_types.hpp (40 bytes, scalar layout).
+// Must match tv::ShadePush in src/render/gpu_types.hpp (48 bytes, scalar layout).
 // The field is named outImage because `output` is a reserved word in GLSL.
 layout(push_constant, scalar) uniform ShadePush {
     uint64_t frame;      // TvFrameUniforms*
     uint64_t materials;  // TvMaterial[kMaxMaterials]
     uint64_t history;    // TvHistory[width * height] (History view only)
+    uint64_t cache;      // TvCacheParams* (Cache view with the cache on; else 0)
     uint visibility;     // storage image index (R32G32B32A32_UINT, read)
     uint outImage;       // storage image index (R16G16B16A16_SFLOAT, written)
     float historyCap;    // History view: n / historyCap is the heat-map value
@@ -83,6 +84,37 @@ vec3 heatRamp(float t) {
     if (s < 2.0)
         return mix(c1, c2, s - 1.0);
     return mix(c2, c3, s - 2.0);
+}
+
+// splitmix64 finalizer of a cache key (render/light_cache.hpp cacheHash; same as tvHash64 in
+// primary.comp).
+uint64_t tvCacheHash(uint64_t k) {
+    uint64_t z = k;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
+    return z ^ (z >> 31u);
+}
+
+// Light cache entry of (voxel, face) as the Pixels rule of render/light_cache.hpp looks it up:
+// probe 32 slots from the hash, stop at an empty slot. Returns false if there is no entry.
+bool cacheLookup(uint64_t cacheParams, ivec3 voxel, uint face, out float n) {
+    n = 0.0;
+    if (face == 0u)
+        return false;
+    const TvCacheParams cp = TvCacheParamsRef(cacheParams).p;
+    const uint64_t key = tvCacheKey(voxel, face);
+    const uint64_t h = tvCacheHash(key);
+    for (uint i = 0u; i < 32u; ++i) {
+        const uint slot = uint((h + uint64_t(i)) & uint64_t(cp.mask));
+        const TvCacheEntry e = TvCacheEntryRef(cp.entries).e[slot];
+        if (e.key == key) {
+            n = e.n;
+            return true;
+        }
+        if (e.key == uint64_t(0))
+            return false;
+    }
+    return false;
 }
 
 // Heat map for traversal steps: steps / 64 on the heat ramp (misses use the same scale).
@@ -175,6 +207,22 @@ void main() {
         const uint index = pixel.y * f.width + pixel.x;
         const float n = TvHistoryRef(pc.history).h[index].n;
         colour = heatRamp(pc.historyCap > 0.0 ? n / pc.historyCap : 0.0);
+        break;
+    }
+    case TV_VIEW_CACHE: {
+        // Misses black. Hit pixels: the hit face's entry n / cacheCap on the heat ramp; magenta
+        // when the face has no entry (or the cache is off, pc.cache == 0).
+        if (!hit)
+            break;
+        float n = 0.0;
+        const bool found = pc.cache != uint64_t(0) &&
+                           cacheLookup(pc.cache, tvVisVoxel(vis), tvEncodeFace(tvVisNormal(vis)), n);
+        if (!found) {
+            colour = vec3(1.0, 0.0, 1.0);
+            break;
+        }
+        const float cap = TvCacheParamsRef(pc.cache).p.cap;
+        colour = heatRamp(cap > 0.0 ? n / cap : 0.0);
         break;
     }
     case TV_VIEW_VOXEL_ID:

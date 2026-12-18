@@ -97,6 +97,7 @@ add_library(tv_scene STATIC
     src/render/pt_compare.cpp
     src/render/reprojection.cpp
     src/render/denoise.cpp
+    src/render/light_cache.cpp
     src/world/scenes.cpp
 )
 find_package(Threads REQUIRED)
@@ -159,6 +160,12 @@ tv_add_shaders(TARGET truvoxel
         shaders/atrous.comp
         shaders/remodulate.comp
         shaders/taa.comp
+        shaders/cache_begin.comp
+        shaders/cache_args.comp
+        shaders/cache_refresh.comp
+        shaders/cache_commit.comp
+        shaders/cache_rebuild.comp
+        shaders/cache_rebuild_finish.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -181,6 +188,7 @@ if(BUILD_TESTING)
         tests/light_list_test.cpp
         tests/reprojection_test.cpp
         tests/denoise_test.cpp
+        tests/light_cache_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
@@ -256,6 +264,23 @@ if(BUILD_TESTING)
     # The sun disk (0.115 degrees) must cover whole pixels for the check to see it: 640x360.
     add_test(NAME gpu_taa_check COMMAND truvoxel --render-size 640x360 --validation --scene terrain --scene-size 256
              --taa-check)
+    # M6: the light cache converges to the reference of the same scene. furnace: the analytic
+    # value 2 (every pixel shows the cache); box: the CPU reference at 16 bounces, per-channel
+    # bias and 8x8 tile error; revisit: the same view after turning away and back; shadow: a
+    # stone slab moves, shadows must follow within 10 %; noise: the cached image after 16 frames
+    # is at least 30 % less noisy than the plain path tracer at the same frame count.
+    add_test(NAME gpu_cache_furnace COMMAND truvoxel ${_pt_common} --scene furnace --scene-size 64
+             --cache-reference 256)
+    add_test(NAME gpu_cache_box COMMAND truvoxel ${_pt_common} --scene box --scene-size 64
+             --cache-reference 256)
+    add_test(NAME gpu_cache_revisit COMMAND truvoxel ${_pt_common} --scene box --scene-size 128
+             --cache-revisit-check)
+    add_test(NAME gpu_cache_shadow COMMAND truvoxel ${_pt_common} --scene occluder --scene-size 128
+             --cache-shadow-check)
+    add_test(NAME gpu_cache_noise COMMAND truvoxel ${_pt_common} --scene box --scene-size 64
+             --cache-noise-check 32)
+    set_tests_properties(gpu_cache_furnace gpu_cache_box gpu_cache_revisit gpu_cache_shadow
+                         gpu_cache_noise PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_temporal_terrain gpu_temporal_box gpu_denoise_box
                          gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
                          gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)

@@ -1,0 +1,126 @@
+#version 460
+
+// Light cache, refresh (render/light_cache.hpp, "Refresh"): work item i of mode 0 (visible list)
+// or mode 1 (background window) estimates the reflected radiance of one entry's face from
+// kSamples random points on it, with the M4 bounce loop (common/pt_path.glsl) whose bounce hits
+// look up or insert cache entries. Entries are only read here (and absent faces inserted); the
+// results are applied by cache_commit.comp.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/gpu_types.glsl"
+#include "common/camera.glsl"
+#include "common/voxel_traverse.glsl"
+#include "common/pt_common.glsl"
+#include "common/light_cache.glsl"
+#include "common/pt_path.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Must match tv::CachePush (src/render/gpu_types.hpp), 64 bytes, scalar layout.
+layout(push_constant, scalar) uniform CachePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t params;     // TvCacheParams*
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t lights;     // TvLight[lightCount]
+    uint rootLevel;
+    uint mode;           // 0 visible list, 1 background window, 2 carry list
+    uint64_t rebuild;    // cache_rebuild: TvCacheRebuild* (unused here)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    TvCacheParamsRef cp = TvCacheParamsRef(pc.params);
+    TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
+    TvCacheResultRef results = TvCacheResultRef(cp.p.results);
+    TvCacheEntryRef entries = TvCacheEntryRef(cp.p.entries);
+    const uint wh = f.width * f.height;
+
+    uint index;
+    uint slot;
+    bool skip = false;
+    if (pc.mode == 0u) {
+        if (i >= min(counters.visibleCount, wh)) {
+            return;
+        }
+        index = i;
+        slot = TvUintListRef(cp.p.visibleList).v[i];
+    } else if (pc.mode == 2u) {
+        if (i >= counters.carryCount) {
+            return;
+        }
+        index = wh + i;
+        // Written by the previous frame's refresh; the table may have been rebuilt since.
+        slot = TvUintListRef(cp.p.carryIn).v[i];
+    } else {
+        if (i >= counters.backgroundCount) {
+            return;
+        }
+        index = 5u * wh + i;
+        const uint live = counters.liveCount;
+        slot = TvUintListRef(cp.p.liveList).v[(counters.backgroundStart + i) % live];
+        // Refreshed this frame already (mode 0 or 2), or queued for the next frame.
+        const uint seen = entries.e[slot].lastSeen;
+        skip = seen == cp.p.frameLo || seen == cp.p.frameLo + 1u;
+    }
+
+    // Every item of the range writes its result; count 0 means commit does nothing.
+    TvCacheResult r;
+    r.sum = vec3(0.0);
+    r.sumLum2 = 0.0;
+    r.slot = slot;
+    r.count = 0u;
+
+    uint64_t key = 0ul;
+    uint face = 0u;
+    if (!skip) {
+        key = entries.e[slot].key;
+        face = tvCacheKeyFace(key);
+        // Empty slot (a carry slot of a rebuilt table): nothing to refresh.
+        skip = face < 1u || face > 6u;
+    }
+    if (!skip) {
+        const ivec3 x = tvCacheKeyVoxel(key);
+        const ivec3 nf = tvDecodeFace(face);
+
+        // Material and stored normal of the voxel: a short ray from just outside the face.
+        precise vec3 o0 = tvFacePoint(x, face, 0.5, 0.5) + vec3(nf) * 0.5;
+        const TvHit mh = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), pc.rootLevel,
+                                    o0, vec3(-nf), 1.0);
+        if (mh.hit && mh.voxel == x) {
+            const uint mat = min(mh.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+            const uint sn = mh.attr >> 16;
+            TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
+                                         TvMaterialRef(pc.materials), TvLightRef(pc.lights),
+                                         cp, pc.rootLevel);
+            vec3 sum = vec3(0.0);
+            float sumLum2 = 0.0;
+            // Young entries (new or just cut) take kCacheYoungBoost times the samples.
+            const uint count = cp.p.samples *
+                               (floor(entries.e[slot].n) < kCacheShowSamples ? kCacheYoungBoost : 1u);
+            for (uint s = 0u; s < count; ++s) {
+                TvRng rng = tvRngForSample(slot, s, cp.p.frameLo, f.seed ^ kCacheSeedSalt);
+                const float u = tvRngNext(rng);
+                const float v = tvRngNext(rng);
+                precise vec3 p = tvFacePoint(x, face, u, v);
+                const vec3 Ls = tvSanitize(
+                    tvPathFromSurface(sc, TV_PATH_CACHE_INSERT, vec3(0.0), x, nf, mat, sn, p, rng));
+                const float lum = tvLuminance(Ls);
+                sum += Ls;
+                sumLum2 += lum * lum;
+            }
+            r.sum = sum;
+            r.sumLum2 = sumLum2;
+            r.count = count;
+        }
+    }
+
+    results.r[index] = r;
+}

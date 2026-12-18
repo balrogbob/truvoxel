@@ -24,6 +24,13 @@
 //                  denoise on; render/denoise.hpp)
 //   "taa"          (view PathTraced with taa on) colour (pt_denoised or pt_raw) + TAA history
 //                  buffers -> hdr. Without TAA the last colour pass writes hdr directly.
+//   Light cache (M6, views PathTraced, History and Cache with lightCache on;
+//   render/light_cache.hpp has the order and what each pass does): "cache_rebuild_clear",
+//   "cache_rebuild", "cache_rebuild_finish" (eviction frames only) and "cache_begin" before
+//   "pathtrace"; "cache_args", "cache_refresh" (x3), "cache_commit" (x3) after it, before the
+//   denoiser; "cache_copy" (counters -> the slot's readback buffer) last. The Cache view runs
+//   the cache passes too and is drawn by shade.comp after them (pathtrace still runs for it,
+//   like History).
 //   "stats_copy"   (only if countUnique) copies the stats buffer into this slot's
 //                  host-visible readback buffer (stats TransferSrc), followed by a buffer
 //                  barrier COPY -> HOST|COPY (the COPY part orders the slot's next copy)
@@ -50,6 +57,27 @@
 //     maxSamples traced frames since the last reset or camera change.
 //   sampleIndex = frames traced since the last reset. frameUniforms().seed is
 //   PathTraceSettings::seed. Jitter: haltonJitter(frameNumber) when taa is on, else 0.
+//
+// Light cache buffers (GpuOnly, created on the first frame that uses the cache, recreated when
+// cacheEntries changes): two tables of GpuCacheEntry[cacheEntries] (the current one and the
+// rebuild target; STORAGE | TRANSFER_DST), two live lists uint32_t[cacheEntries], the
+// counters (GpuCacheCounters; STORAGE | TRANSFER_DST | TRANSFER_SRC | INDIRECT_BUFFER), the
+// visible list uint32_t[w*h], two carry lists uint32_t[4*w*h] (ping-pong, see
+// light_cache.hpp) and the results GpuCacheResult[5*w*h + backgroundMax] (the last
+// two recreated with the render size; that alone is not a reset). All are imported into each
+// cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
+// frames in flight are ordered by the graph like the M5 history.
+// GpuCacheParams (80 bytes) of the frame is written at offset 384 of the slot's uniform
+// buffer; GpuCacheRebuild wherever the renderer keeps it. Counters: 80 bytes, indirect
+// arguments at 16 (visible), 28 (background), 60 (carry).
+// backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).
+// Cache resets and eviction: render/light_cache.hpp. The cache view needs the cache on (it
+// shows magenta for every hit pixel otherwise).
+//
+// Device limits: a table larger than maxMemoryAllocationSize or maxBufferSize (Vulkan 1.3
+// properties) is clamped to the largest power of two that fits, with a warning; likewise the
+// results buffer limits the render size the cache supports (cache off beyond it, warned).
+// A reset also clears any pending rebuild bookkeeping (maxAge adaptation restarts).
 //
 // Hash set: uint64 slots, capacity = smallest power of two >= 2 * width * height (at least
 // 1024), insertion as described at hashSlotValue in gpu_types.hpp. Created on the first
@@ -96,6 +124,13 @@ struct PathTraceSettings {
     uint32_t historyCap = 512;                // 1..65535 effective samples per pixel
     bool denoise = true;                      // SVGF passes (render/denoise.hpp)
     bool taa = true;                          // TAA pass and sub-pixel jitter
+    // Light cache (M6, render/light_cache.hpp).
+    bool lightCache = true;
+    uint32_t cacheCap = 512;                  // 16..65535 effective samples per entry
+    uint32_t cacheSamples = 1;                // refresh samples per entry per frame, 1..16
+    bool cacheDetect = true;                  // change detection
+    uint32_t cacheEntries = 1u << 21;         // table capacity, power of two, 2^16..2^26
+    uint32_t cacheBackground = 0;             // background refreshes per frame (0 = auto)
 };
 
 struct VoxelFrameParams {
@@ -107,6 +142,22 @@ struct VoxelFrameParams {
     float time = 0.0f;
     vec3 sunDirection{0.4f, 0.8f, 0.3f}; // normalized by the renderer
     PathTraceSettings pathTrace;
+};
+
+// Light cache counters of the most recent frame whose readback completed (frames-in-flight
+// lag), for the overlay and the checks.
+struct LightCacheStats {
+    bool valid = false;
+    uint64_t frameNumber = 0;
+    uint32_t capacity = 0;
+    uint32_t liveCount = 0;
+    uint32_t visibleCount = 0;
+    uint32_t insertFailed = 0;
+    uint32_t resets = 0;
+    uint32_t visibleDropped = 0;
+    uint32_t carryDropped = 0;
+    uint32_t rebuilds = 0;       // total since the cache was created
+    uint32_t maxAge = 0;         // current eviction age
 };
 
 struct VoxelFrameStats {
@@ -142,6 +193,10 @@ public:
                           const VoxelFrameParams& params);
 
     const VoxelFrameStats& lastStats() const { return m_lastStats; }
+    const LightCacheStats& cacheStats() const { return m_cacheStats; }
+    // Reads the counters of the most recently submitted cache frame (call after waiting for
+    // the device).
+    LightCacheStats readCacheStatsNow() const;
     const FrameUniforms& frameUniforms() const { return m_lastUniforms; }
 
     // Reads the stats of the frame most recently submitted with countUnique (call after
@@ -166,10 +221,14 @@ public:
 
 private:
     struct Slot {
-        Buffer uniforms;       // FrameUniforms, MemoryUsage::Upload
+        Buffer uniforms;       // FrameUniforms x2 + GpuCacheParams + GpuCacheRebuild, Upload
         Buffer statsReadback;  // FrameStats, MemoryUsage::Readback
+        Buffer cacheReadback;  // GpuCacheCounters, MemoryUsage::Readback (M6)
+        Buffer cacheSource;    // GpuCacheParams of the rebuild source table, Upload (M6)
         bool counted = false;  // this slot's last frame copied stats back
+        bool cacheCounted = false; // this slot's last frame ran the cache passes (M6)
         uint64_t frameNumber = 0;
+        uint64_t cacheFrame = 0;   // frame number of the last cache frame in this slot
         uint32_t width = 0, height = 0;
     };
     const Context& m_context;
@@ -184,6 +243,12 @@ private:
     PipelineHandle m_atrous = kInvalidPipeline;
     PipelineHandle m_remodulate = kInvalidPipeline;
     PipelineHandle m_taa = kInvalidPipeline;
+    PipelineHandle m_cacheBegin = kInvalidPipeline;      // M6 light cache passes
+    PipelineHandle m_cacheArgs = kInvalidPipeline;
+    PipelineHandle m_cacheRefresh = kInvalidPipeline;
+    PipelineHandle m_cacheCommit = kInvalidPipeline;
+    PipelineHandle m_cacheRebuild = kInvalidPipeline;
+    PipelineHandle m_cacheRebuildFinish = kInvalidPipeline;
     Buffer m_history[2];           // GpuHistory per pixel, GpuOnly, STORAGE | TRANSFER_SRC
     Buffer m_visHistory[2];        // VisibilityTexel per pixel
     Buffer m_taaHistory[2];        // uvec2 per pixel
@@ -206,6 +271,36 @@ private:
     uint32_t m_hashEpoch = 0;  // epoch of the last counted frame (0 = set needs a clear)
     uint32_t m_lastCountedSlot = ~0u;
     VoxelFrameStats m_lastStats{};
+    LightCacheStats m_cacheStats{};
+    // Light cache (M6): see the top of the file.
+    Buffer m_cacheEntries[2];      // GpuCacheEntry[m_cacheCapacity], the two tables
+    Buffer m_cacheLive[2];         // uint32_t[m_cacheCapacity], their live lists
+    Buffer m_cacheCounters;        // GpuCacheCounters (also the indirect dispatch arguments)
+    Buffer m_cacheVisible;         // uint32_t[render pixels]
+    Buffer m_cacheResults;         // GpuCacheResult[m_cacheResultCount]
+    Buffer m_cacheCarry[2];        // uint32_t[render pixels] each: ping-pong carry lists
+    uint32_t m_cacheCarryOut = 0;  // carry list the next cache frame writes (carryIn is the other)
+    uint32_t m_cacheCur = 0;       // table (0 or 1) of the current table; rebuilds swap it
+    uint32_t m_cacheCapacity = 0;  // entries per table; 0 until the first cache frame
+    uint64_t m_cachePixels = 0;    // render pixels the visible list and results were sized for
+    uint64_t m_cacheResultCount = 0;
+    bool m_cacheLastActive = false; // the previous frame ran the cache passes
+    uint32_t m_cacheLastCap = 0;    // cacheCap and cacheSamples of the last cache frame
+    uint32_t m_cacheLastSamples = 0;
+    FrameUniforms m_cacheKey{};     // light-affecting uniforms of the last cache frame
+    uint64_t m_cacheResetFrame = 0; // frame of the last reset: earlier readbacks are ignored
+    uint32_t m_cacheMaxAge = 0;     // eviction age (kCacheMaxAge at start, see the top of the file)
+    uint32_t m_cacheRebuilds = 0;   // rebuilds since the cache was created
+    uint64_t m_lastRebuildFrame = 0;
+    bool m_rebuildAwaitingRead = false; // the maxAge adaptation waits for the next readback
+    uint32_t m_lastCacheSlot = ~0u;     // slot of the most recent cache frame
+    uint64_t m_maxBufferBytes = 0;      // largest buffer the device allows (Vulkan 1.1/1.3 limits)
+    uint32_t m_maxTableEntries = 0;     // largest power-of-two table within m_maxBufferBytes
+    bool m_tableTooSmall = false;       // a rebuild at kCacheMinAge still left >= 3/8 of the table
+    bool m_warnedEntriesClamp = false;  // device-limit warnings are logged once
+    bool m_warnedResultsSize = false;
+    bool m_warnedTableSmall = false;
+    uint32_t m_framesInFlight = 2;
     FrameUniforms m_lastUniforms{};
 };
 

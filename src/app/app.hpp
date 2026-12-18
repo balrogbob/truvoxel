@@ -22,7 +22,7 @@ struct AppOptions {
     uint32_t renderWidth = 0;    // --render-size WxH; 0 = follow the framebuffer
     uint32_t renderHeight = 0;
     uint32_t view = 7;           // DebugView (--view shaded|normal|depth|steps|material|voxel|face|path|
-                                 // history; default path; keys 1-9 at runtime)
+                                 // history|cache; default path; keys 1-9 and 0 at runtime)
     bool countUnique = false;    // --count enables exact unique-visible-voxel counting (also Tab
                                  // at runtime; --verify turns it on); --no-count disables it
     float exposure = 0.8f;       // --exposure X (0.01..100)
@@ -47,6 +47,15 @@ struct AppOptions {
     bool denoise = true;         // --denoise on|off (also key F5 at runtime)
     bool taa = true;             // --taa on|off (also key F6 at runtime)
     uint32_t historyCap = 512;   // --history N (1..65535)
+    // Light cache (M6, render/light_cache.hpp): --cache on|off (default on; key F7 toggles),
+    // --cache-entries N (power of two 65536..67108864), --cache-samples N (1..16, default 1),
+    // --cache-detect on|off (change detection, default on), --cache-cap N (16..65535,
+    // default 512). The "cache" debug view is key 0 (--view cache).
+    bool lightCache = true;
+    uint32_t cacheEntries = 1u << 21;
+    uint32_t cacheSamples = 1;
+    bool cacheDetect = true;
+    uint32_t cacheCap = 512;
     // --temporal-check: forces the path view and TAA off; renders 16 frames with a still
     // camera, then moves it by 0.02 * scene size voxels along the camera's right vector and
     // turns it 1 degree (yaw +), renders frame 16 with the moved camera and captures it
@@ -77,6 +86,36 @@ struct AppOptions {
     // tvHalfSafe; it guards range and finiteness of the TAA path on every driver. Logs the counts; failure makes the exit
     // code 1. Mutually exclusive with the other checks.
     bool taaCheck = false;
+    // Light cache checks (render/light_cache.hpp has the criteria). Each forces the path view,
+    // the cache on, denoise and TAA off, a still camera except where stated, and makes a
+    // failure exit code 1. The M5 checks (--pt-reference, --temporal-check, --denoise-check,
+    // --taa-check) force the cache off, so they test the per-pixel path tracer as before.
+    // --cache-reference N (16..4096): N frames (--frames defaults to N); then
+    //   checkCacheReference: the furnace scene against the analytic Le / (1 - a) (= 2 for
+    //   world::kFurnace), every other scene against the M4 CPU reference rendered with
+    //   kCacheReferenceBounces bounces and --pt-reference-spp M samples (default 128).
+    uint32_t cacheReference = 0;
+    // --cache-revisit-check: 48 still frames, capture the history ("before"); turn the camera
+    //   yaw +180 degrees for 8 frames; turn it back to exactly the first camera; capture the
+    //   first frame back ("after"); checkCacheRevisit. (--frames is fixed: 57.)
+    bool cacheRevisitCheck = false;
+    // --cache-shadow-check: scene occluder only (usage error otherwise), sun forced to azimuth
+    //   0, elevation 70 degrees. 48 frames with occluder variant 0, then the scene is rebuilt
+    //   with variant 1 and re-uploaded (GpuVoxelScene::upload; the cache is not reset), 12 more
+    //   frames; captures the history and visibility of the last frame; shadow masks by CPU
+    //   rays from each hit point towards the sun direction (voxel::raycast from
+    //   offsetFromFace, tMax TV_FAR) against the variant-0 and variant-1 trees; floor = the
+    //   hit is the floor's top face (+y); reference = M4 CPU reference of variant 1 with
+    //   kCacheReferenceBounces bounces and --pt-reference-spp M (default 64);
+    //   checkCacheShadow. (--frames is fixed: 60.)
+    bool cacheShadowCheck = false;
+    // --cache-noise-check F (8..256): four phases of F frames each, still camera: cache on
+    //   with seed 1, cache on with seed 2, cache off with seed 1, cache off with seed 2 (each
+    //   change resets the cache and the history), capturing the history mean after each;
+    //   relativeNoise of the two cache images and of the two plain images; passes if
+    //   noiseCache <= 0.9 * noisePlain (light_cache.hpp, relativeNoise). Logs both, their ratio and the wall-clock frame time
+    //   of each mode. (--frames is fixed: 4 * F.)
+    uint32_t cacheNoiseCheck = 0;
     // --pt-reference N (16..65536): render N path-traced samples per pixel (forces the path
     // view and --spp N, denoise and TAA off, history cap at least N; render size at least 8x8;
     // with no camera input; every pixel's history n must equal N). The first
@@ -88,7 +127,7 @@ struct AppOptions {
     // compare with comparePtImages (default options) and log the result; for the furnace
     // scene also compare the GPU image with the analytic constant sum_{d<=bounces} 0.5^d.
     // Any failure makes the exit code 1. --verify, --pt-reference, --temporal-check,
-    // --denoise-check and --taa-check are mutually exclusive.
+    // --denoise-check, --taa-check and the four --cache-* checks are mutually exclusive.
     uint32_t ptReference = 0;
     uint32_t ptReferenceSpp = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).

@@ -16,6 +16,7 @@
 #define TV_VIEW_FACE 6u
 #define TV_VIEW_PATH 7u
 #define TV_VIEW_HISTORY 8u
+#define TV_VIEW_CACHE 9u
 
 #define TV_MAX_MATERIALS 256u
 
@@ -124,7 +125,83 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvTaaRef {
 #define TV_PT_RESET_HISTORY 2u
 #define TV_PT_SAME_CAMERA 4u
 #define TV_PT_HAVE_PREV 8u
+#define TV_PT_LIGHT_CACHE 16u
 #define TV_TAA_HAVE_PREV 1u
+
+// Light cache (M6; see gpu_types.hpp and render/light_cache.hpp).
+struct TvCacheEntry {
+    uint64_t key;
+    vec3 mean;
+    float var;  // spread of lum(sample) around mean (light_cache.hpp, Commit)
+    float n;
+    uint lastSeen;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvCacheEntryRef {
+    TvCacheEntry e[];
+};
+struct TvCacheResult {
+    vec3 sum;
+    float sumLum2;
+    uint slot;
+    uint count;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TvCacheResultRef {
+    TvCacheResult r[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TvUintListRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvCacheCountersRef {
+    uint liveCount;
+    uint visibleCount;
+    uint insertFailed;
+    uint resets;
+    uint visibleDispatch[3];
+    uint backgroundDispatch[3];
+    uint backgroundStart;
+    uint backgroundCount;
+    uint rebuildCount;
+    uint carryNext;
+    uint carryCount;
+    uint carryDispatch[3];
+    uint visibleDropped;
+    uint carryDropped;
+};
+struct TvCacheParams {
+    uint64_t entries;
+    uint64_t liveList;
+    uint64_t visibleList;
+    uint64_t results;
+    uint64_t counters;
+    uint mask;
+    uint flags;
+    float cap;
+    uint samples;
+    uint backgroundMax;
+    uint frameLo;
+    uint64_t carryIn;
+    uint64_t carryOut;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvCacheParamsRef {
+    TvCacheParams p;
+};
+struct TvCacheRebuild {
+    uint64_t entries;
+    uint64_t liveList;
+    uint mask;
+    uint maxAge;
+    uint reserved0;
+    uint reserved1;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvCacheRebuildRef {
+    TvCacheRebuild r;
+};
+#define TV_CACHE_DETECT 1u
+// cacheKey (gpu_types.hpp): voxelKey | face << 48.
+uint64_t tvCacheKey(ivec3 v, uint face) {
+    return uint64_t(uint(v.x) & 0xFFFFu) | (uint64_t(uint(v.y) & 0xFFFFu) << 16) |
+           (uint64_t(uint(v.z) & 0xFFFFu) << 32) | (uint64_t(face & 7u) << 48);
+}
 
 // Visibility texel packing (see gpu_types.hpp).
 uint tvEncodeFace(ivec3 n) {
