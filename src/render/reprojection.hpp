@@ -18,13 +18,16 @@
 //         cur.jitter (the GPU's tvJitterCorrection: history lives at unjittered pixel
 //         centres; 0 whenever TAA is off, as in every CPU check); none unless
 //         insidePrevFrame(prev, q); taps = bilinearTaps(prev, q)
-//       each tap is kept if tapAccepted(prev, prevTexel(tap), tap, nf, p, tol, coarse);
+//       each tap is kept if tapAccepted(prev, prevTexel(tap), tap, nf, p, tol, coarse, water),
+//         water = this pixel is water (pt::isWaterSurface of its hit, M10);
 //       wAll = sum of all taps' weights, wKept = sum of kept taps' weights;
 //       none unless wKept > 0 and wKept >= kReprojectMinWeight * wAll (the taps nearest q
 //       must agree: a pixel whose own ray was blocked must not borrow a neighbour's history
 //       across a silhouette); otherwise with weights renormalised over the kept taps
 //       (w / wKept): mean = sum w * mean_i, lum2 = sum w * lum2_i,
-//       n = min(sum w * n_i, historyCap).
+//       n = min(sum w * n_i, historyCap); then, M10, n = min(n, kWaterHistoryCap) for a water
+//       pixel unless kPtSameCamera (a water surface is view dependent: its reflection and
+//       refraction move with the camera, so its history is short).
 // "Same surface" is therefore decided geometrically: the previous pixel saw a face whose plane
 // distance to p is within tol. At 2.5 mm per voxel a pixel covers many voxels at distance, so
 // requiring the identical voxel would reject almost all history on any motion. The distance
@@ -60,6 +63,9 @@ namespace tv {
 
 inline constexpr float kReprojectDistance = 1.5f;  // tolerance in voxels or pixel footprints
 inline constexpr float kReprojectMinWeight = 0.5f; // kept bilinear weight / total weight
+// M10: history count of a water pixel is capped at this unless the camera did not move
+// (kPtSameCamera); see the rule above. GLSL: TV_WATER_HISTORY_CAP (reproject.glsl).
+inline constexpr float kWaterHistoryCap = 4.0f;
 
 // cur.cameraPosition + cameraRay(cur, px, py).direction * t (precise, in this order).
 vec3 hitPoint(const FrameUniforms& frame, uint32_t px, uint32_t py, float t);
@@ -102,8 +108,12 @@ bool insidePrevFrame(const FrameUniforms& frame, vec2 q);
 //   coarse:  dot(nPrev, nf) >= 0 (integer face normals, so exact);
 // and its hit point q = hitPoint(prev, x, y, prevTexel t) satisfies |dot(q - p, nf)| <= tol
 // (point-to-plane distance; dot as in projectToPixel).
+// M10: the tap's water class must equal the pixel's (`water`, pt::isWaterSurface of the pixel's
+// hit): the class of the tap is pt::isWaterSurface(prev, instance, lodLevel, material), with
+// prev.waterMaterial (the previous frame's water material). A water pixel never takes ground
+// history and ground never takes water history, even where the water level moved by a voxel.
 bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
-                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse);
+                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, bool water);
 // M8: tapAccepted is the world pixel's rule and also requires the tap's texel to have
 // instance 0. For an object pixel (instance k = slot + 1, local face normal nf, local hit
 // point pL; `inst` = the current frame's instances[slot]) the object rule at the top of this

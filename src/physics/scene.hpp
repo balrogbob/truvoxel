@@ -147,6 +147,9 @@ public:
     // current pose: a force held over a whole frame gains energy on a stiff spring. Empty: none.
     using ForceHook = std::function<void(PhysicsScene&, float h)>;
     void setForceHook(ForceHook hook) { m_forceHook = std::move(hook); }
+    // Removes the force hook (as setForceHook with an empty function): no hook runs in the
+    // following steps until one is set again. Idempotent.
+    void clearForceHook();
     // addBody may reallocate the slots, so a RigidBody pointer from body() is invalidated by
     // addBody; a removed body's pointer dangles.
     RigidBody* body(uint32_t id);             // null if no body has this id

@@ -93,6 +93,8 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
     const uint i = pixel.y * w + pixel.x;
     const bool sameCamera = (pc.flags & TV_PT_SAME_CAMERA) != 0u;
     const TvFrameUniforms fp = TvFrameRef(pc.prevFrame).f;
+    // M10: the water class of this pixel (taps must match it) and of the history cap.
+    const bool water = tvWaterVis(f, vis);
 
     if (!tvVisHit(vis)) {
         if (!sameCamera || tvVisHit(TvVisBufRef(pc.prevVisibility).v[i])) {
@@ -169,7 +171,7 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
         const uvec4 prevTexel = TvVisBufRef(pc.prevVisibility).v[ti];
         bool accepted;
         if (inst == 0u) {
-            accepted = tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse);
+            accepted = tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse, water);
         } else {
             accepted = tvTapAcceptedObject(fp, prevTexel, tap, inst, nf, pL, tol, coarse, I);
         }
@@ -190,6 +192,11 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
     h.mean = mean * inv;
     h.lum2 = lum2 * inv;
     h.n = min(nSum * inv, pc.historyCap);
+    // M10: a water pixel is view dependent (its reflection and refraction change with the camera),
+    // so its history is capped unless the camera did not move (SAME_CAMERA).
+    if (water && !sameCamera) {
+        h.n = min(h.n, TV_WATER_HISTORY_CAP);
+    }
     return h;
 }
 

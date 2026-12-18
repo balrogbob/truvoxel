@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "render/camera.hpp"
+#include "render/pt_common.hpp"
 #include "voxel/object.hpp"
 
 namespace tv {
@@ -112,12 +113,15 @@ bool insidePrevFrame(const FrameUniforms& frame, vec2 q) {
 }
 
 bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
-                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse) {
+                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, bool water) {
     const DecodedVisibility d = unpackVisibility(prevTexel);
     if (!d.hit)
         return false;
     // M8: a world pixel never reuses an object hit's history.
     if (d.instance != 0)
+        return false;
+    // M10: the tap's water class (previous frame's water material) must equal the pixel's.
+    if (pt::isWaterSurface(prev, d.instance, d.lodLevel, d.material) != water)
         return false;
     return sameFaceAndPlane(prev, prevTexel, d, x, y, nf, p, tol, coarse);
 }

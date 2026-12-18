@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "core/math.hpp"
@@ -185,10 +186,36 @@ TV_TEST(Water_surfaceQuantization) {
     TV_CHECK_EQ(out.top(3, 0), 3u);
 }
 
+TV_TEST(Water_surfaceSkipsNonFiniteCells) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    WaterSim sim(ivec2{0, 0}, 3, 1);
+    sim.setGround(0, 0, nan);      // NaN ground: no water (and no NaN reaches a conversion)
+    sim.setDepth(0, 0, 2.0f);
+    sim.setGround(1, 0, 5.0f);     // a normal cell with water
+    sim.setDepth(1, 0, 2.0f);
+    sim.setGround(2, 0, 5.0f);     // infinite depth: no water
+    sim.setDepth(2, 0, inf);
+    // setDepth stores 0 for NaN and negative depths.
+    sim.setDepth(1, 0, nan);
+    sim.setDepth(1, 0, -3.0f);
+    TV_CHECK_EQ(sim.depthAt(1, 0), 0.0f);
+    sim.setDepth(1, 0, 2.0f);
+
+    tv::voxel::WaterSurface out;
+    sim.surface(out);
+    TV_CHECK(out.summaryValid);
+    TV_CHECK(!out.empty());
+    TV_CHECK(out.top(0, 0) <= out.bottom(0, 0));
+    TV_CHECK(out.top(2, 0) <= out.bottom(2, 0));
+    TV_CHECK(out.top(1, 0) > out.bottom(1, 0));
+    TV_CHECK_EQ(out.baseY, 5);
+}
+
 TV_TEST(Water_wakeBehindMovingHull) {
-    // Still water 10 deep over flat ground at 0; a hull 8 voxels thick (y in [8, 20)) spans the
-    // grid in z and moves at 60 voxels/s in +x. The hull's load pushes water aside: behind it
-    // the level is off the rest level by more than a voxel, and the volume is conserved.
+    // Still water 10 deep over flat ground at 0; a hull drawing 4 voxels (submerged part y in
+    // [6, 10)) spans the grid in z and moves at 60 voxels/s in +x. The hull's load pushes water
+    // aside: behind it the level is off the rest level by more than a voxel, and the volume is conserved.
     WaterSim sim(ivec2{0, 0}, 64, 8);
     for (uint32_t k = 0; k < sim.depth(); ++k)
         for (uint32_t i = 0; i < sim.width(); ++i) {
@@ -199,22 +226,53 @@ TV_TEST(Water_wakeBehindMovingHull) {
     const float dt = 1.0f / 60.0f;
     const float z0 = 0.0f, z1 = float(sim.depth()) * 4.0f;
     float boxX = 40.0f;
+    // Deviation from rest of the cells within 16 voxels behind the hull's rear face, measured
+    // during the first 0.8 s only (the bow wave, at sqrt(g h) ~ 198 voxels/s, needs ~1.1 s to
+    // reach the far wall at x = 256 and come back; the wake passes 1 voxel at ~0.7 s).
+    float wake = 0.0f;
     for (int frame = 0; frame < 120; ++frame) {
         sim.clearLoads();
-        tv::water::addBoxLoad(sim, vec3{boxX, 8.0f, z0}, vec3{boxX + 8.0f, 20.0f, z1});
+        const float rear = boxX; // the rear face of the box this step
+        tv::water::addBoxLoad(sim, vec3{rear, 6.0f, z0}, vec3{rear + 8.0f, 10.0f, z1});
         sim.step(dt);
+        if (frame < 48) {
+            for (uint32_t k = 0; k < sim.depth(); ++k)
+                for (uint32_t i = 0; i < sim.width(); ++i) {
+                    const float x1 = float(i + 1) * 4.0f;
+                    if (x1 > rear || x1 < rear - 16.0f)
+                        continue;
+                    wake = std::max(wake, std::fabs(sim.level(i, k) - 10.0f));
+                }
+        }
         boxX += 1.0f; // 60 voxels/s
     }
     TV_CHECK(std::fabs(sim.totalVolume() - v0) <= 1e-4 * v0);
+    TV_CHECK(wake > 1.0f);
+}
 
-    // Deviation of the level from rest over the cells behind the hull's rear face (x = boxX).
-    float wake = 0.0f;
+TV_TEST(Water_massConservationWithChurningLoads) {
+    // Loads change at every step (cleared, then new ones added at random cells) over a deep
+    // basin: loads move no water, so the volume is still conserved. Bad loads are ignored.
+    WaterSim sim(ivec2{0, 0}, 32, 32);
+    Lcg rng;
     for (uint32_t k = 0; k < sim.depth(); ++k)
         for (uint32_t i = 0; i < sim.width(); ++i) {
-            const float x1 = float(i + 1) * 4.0f;
-            if (x1 > boxX)
-                continue;
-            wake = std::max(wake, std::fabs(sim.level(i, k) - 10.0f));
+            sim.setGround(i, k, 2.0f * rng.next());
+            sim.setDepth(i, k, 40.0f);
         }
-    TV_CHECK(wake > 1.0f);
+    const double v0 = sim.totalVolume();
+    TV_REQUIRE(v0 > 0.0);
+    for (int s = 0; s < 600; ++s) {
+        sim.clearLoads();
+        for (int n = 0; n < 16; ++n) {
+            const uint32_t i = std::min(31u, uint32_t(rng.next() * 32.0f));
+            const uint32_t k = std::min(31u, uint32_t(rng.next() * 32.0f));
+            sim.addLoad(i, k, 20.0f * rng.next());
+        }
+        sim.addLoad(0, 0, std::numeric_limits<float>::quiet_NaN());
+        sim.addLoad(0, 0, -5.0f);
+        TV_CHECK(sim.load(0, 0) >= 0.0f);
+        sim.step(1.0f / 60.0f);
+    }
+    TV_CHECK(std::fabs(sim.totalVolume() - v0) <= 1e-4 * v0);
 }

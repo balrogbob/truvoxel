@@ -189,7 +189,8 @@ void main() {
                                       tvVisLodLevel(vis), vis.w);
         if (tvWaterVis(f, vis)) {
             // Water (M10, pt_common.hpp "Shaded view"): Fresnel-weighted sky reflection plus the
-            // lit material below; no light cache. Face normal n, incoming direction normalized.
+            // water voxel's own albedo (S.albedo) lit by the sun and ambient, not the material
+            // below; no light cache. Face normal n, incoming direction normalized.
             const vec3 d = normalize(dir);
             const vec3 n = vec3(tvVisNormal(vis));
             const float cosi = clamp(-dot(d, n), 0.0, 1.0);

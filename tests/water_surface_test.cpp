@@ -390,3 +390,137 @@ TV_TEST(WaterTransmittance) {
     tr = tv::voxel::waterTransmittance(w, vec3{-5, 1, 2}, vec3{0, -1, 0}, 2.0f);
     TV_CHECK(tr.x == 1.0f && tr.y == 1.0f && tr.z == 1.0f);
 }
+
+TV_TEST(WaterSummaryCache) {
+    WaterSurface w = grid2x2();
+    w.baseY = 10;
+    w.cells = {WaterSurface::pack(2, 5), WaterSurface::pack(0, 0), WaterSurface::pack(1, 9),
+               WaterSurface::pack(0, 0)};
+    TV_CHECK(!w.summaryValid);
+    // The scan (no cache): these are the values the accessors must keep giving.
+    const bool scanEmpty = w.empty();
+    const int32_t scanMin = w.minY();
+    const int32_t scanMax = w.maxY();
+    TV_CHECK(!scanEmpty && scanMin == 11 && scanMax == 19);
+
+    w.updateSummary();
+    TV_CHECK(w.summaryValid);
+    TV_CHECK(w.summaryEmpty == scanEmpty && w.summaryMinY == scanMin && w.summaryMaxY == scanMax);
+    TV_CHECK(w.empty() == scanEmpty && w.minY() == scanMin && w.maxY() == scanMax);
+
+    // While the cache is valid the accessors read it (a deliberately wrong value shows).
+    w.summaryMinY = 99;
+    TV_CHECK(w.minY() == 99);
+    // Invalidated: the accessors scan again.
+    w.summaryValid = false;
+    TV_CHECK(w.minY() == scanMin && w.maxY() == scanMax && w.empty() == scanEmpty);
+
+    // Dry and default surfaces.
+    WaterSurface dry = grid2x2();
+    dry.baseY = 10;
+    dry.cells = {WaterSurface::pack(2, 2), WaterSurface::pack(0, 0), WaterSurface::pack(9, 1),
+                 WaterSurface::pack(4, 4)};
+    dry.updateSummary();
+    TV_CHECK(dry.summaryValid && dry.summaryEmpty && dry.summaryMinY == 10 && dry.summaryMaxY == 10);
+    WaterSurface none;
+    none.updateSummary();
+    TV_CHECK(none.summaryValid && none.summaryEmpty && none.minY() == 0 && none.maxY() == 0);
+
+    // updateSummary matches the scan on random grids, and a raycast with the cache valid gives
+    // the same hit as without it.
+    std::mt19937 rng(4242u);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    for (int trial = 0; trial < 40; ++trial) {
+        WaterSurface r;
+        r.originX = -4;
+        r.originZ = 0;
+        r.width = 3;
+        r.depth = 5;
+        r.cellLog2 = 2;
+        r.baseY = static_cast<int32_t>(unit(rng) * 20.0f) - 10;
+        r.material = kWaterMaterial;
+        r.cells.resize(15);
+        for (auto& c : r.cells) {
+            const uint32_t bottom = static_cast<uint32_t>(unit(rng) * 6.0f);
+            const uint32_t height = unit(rng) < 0.4f ? 0u : 1u + static_cast<uint32_t>(unit(rng) * 9.0f);
+            c = WaterSurface::pack(bottom, bottom + height);
+        }
+        const bool e = r.empty();
+        const int32_t mn = r.minY();
+        const int32_t mx = r.maxY();
+        WaterSurface cached = r;
+        cached.updateSummary();
+        TV_CHECK(cached.summaryEmpty == e && cached.summaryMinY == mn && cached.summaryMaxY == mx);
+        for (int q = 0; q < 8; ++q) {
+            const vec3 o{unit(rng) * 30.0f - 12.0f, 20.0f + unit(rng) * 5.0f, unit(rng) * 30.0f - 6.0f};
+            const vec3 d{unit(rng) - 0.5f, -0.2f - unit(rng), unit(rng) - 0.5f};
+            const RayHit a = raycastWater(r, ray(o, d), 80.0f);
+            const RayHit b = raycastWater(cached, ray(o, d), 80.0f);
+            TV_CHECK(a.hit == b.hit && a.t == b.t && a.voxel == b.voxel && a.normal == b.normal);
+        }
+    }
+}
+
+TV_TEST(WaterRayNonFiniteAndShortCells) {
+    const WaterSurface w = grid2x2();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    // The valid ray hits (sanity), then each non-finite component misses.
+    TV_CHECK(raycastWater(w, ray(vec3{2, 10, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{nan, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{0, nan, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{0, -1, nan}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{nan, 10, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, nan, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, nan}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{inf, 10, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, -inf, 2}, vec3{0, 1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{inf, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{0, -inf, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(w, ray(vec3{2, 10, 2}, vec3{0, -1, 0}), nan).hit);
+    // A cells vector shorter than width * depth: miss, and no read past its end.
+    WaterSurface shortW = grid2x2();
+    shortW.cells.resize(3);
+    TV_CHECK(!raycastWater(shortW, ray(vec3{2, 10, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    TV_CHECK(!raycastWater(shortW, ray(vec3{-5, 2, 2}, vec3{1, 0, 0}), 100.0f).hit);
+    shortW.cells.clear();
+    TV_CHECK(!raycastWater(shortW, ray(vec3{2, 10, 2}, vec3{0, -1, 0}), 100.0f).hit);
+    shortW.updateSummary(); // must not read past the end either
+    TV_CHECK(shortW.summaryValid);
+}
+
+TV_TEST(WaterRayCellBorderTopFace) {
+    // Rays over column (0, 0) (top 4) that cross the top plane y = 8 of column (1, 0) within a
+    // few float ulps of its low x border (x = 4). Each enters the water of column (1, 0): through
+    // its side (y at the border <= 8) or its top, so each must hit. Rounding used to drop some:
+    // the side test rejected the border point (y0 > top) and the top test rejected the top
+    // crossing computed just before the border.
+    const WaterSurface w = grid2x2();
+    const float ulp = std::nextafter(4.0f, 5.0f) - 4.0f;
+    std::mt19937 rng(77u);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    int topHits = 0;
+    int total = 0;
+    for (int r = 0; r < 20000; ++r) {
+        const float ox = 2.0f + unit(rng);
+        const float slope = 0.5f + 1.5f * unit(rng);
+        const int k = static_cast<int>(unit(rng) * 13.0f) - 6; // crossing at x = 4 + k * ulp
+        const float xc = 4.0f + static_cast<float>(k) * ulp;
+        const vec3 o{ox, 8.0f + slope * (xc - ox), 2.0f};
+        vec3 d{1.0f, -slope, 0.0f};
+        const float len = std::sqrt(d.x * d.x + d.y * d.y);
+        d = vec3{d.x / len, d.y / len, 0.0f};
+        const RayHit h = raycastWater(w, Ray{o, d}, 100.0f);
+        ++total;
+        TV_CHECK(h.hit);
+        if (!h.hit)
+            continue;
+        TV_CHECK(h.voxel.x >= 4 && h.voxel.x <= 7 && h.voxel.z == 2);
+        TV_CHECK(h.voxel.y >= 0 && h.voxel.y <= 7);
+        TV_CHECK((h.normal == ivec3{-1, 0, 0}) || (h.normal == ivec3{0, 1, 0}));
+        if (h.normal == ivec3{0, 1, 0})
+            ++topHits;
+    }
+    TV_CHECK(total == 20000);
+    TV_CHECK(topHits > 0); // the top-face branch is exercised
+}

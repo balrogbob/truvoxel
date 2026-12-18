@@ -270,7 +270,7 @@ void printUsage(std::FILE* out) {
                  "                     frames use the sun azimuth turned by 90 degrees, so the switch to the\n"
                  "                     real sun must reset the accumulation. --frames defaults to N + 3 + 2\n"
                  "                     and must be at least N + 3 + 1; needs a render size of at least 8x8;\n"
-                 "                     camera input is ignored\n"
+                 "                     camera input is ignored; with --water it also needs --water-still\n"
                  "  --pt-reference-spp M  CPU reference samples per pixel, 16..%u (default N; needs\n"
                  "                     --pt-reference or --denoise-check)\n"
                  "  --temporal-check   path view, TAA off; the camera moves right by 0.02 x scene size and\n"
@@ -341,10 +341,12 @@ void printUsage(std::FILE* out) {
                  "                     groundY + 0.10 size (terrain) or 0.05 size (other scenes); window: P\n"
                  "                     pauses water and bodies, B toggles a hull moving across the water;\n"
                  "                     with --physics the bodies float (crates 0.5, rocks 2.5, lamps 0.8) and\n"
-                 "                     press on it; edits and bakes re-sample the ground under them\n"
-                 "  --water-level Y    the water level, absolute y (needs --water)\n"
+                 "                     press on it (the hull swings over the deepest strip of water in its\n"
+                 "                     reach); edits and bakes re-sample the ground under them\n"
+                 "  --water-level Y    the water level, absolute y (needs --water; refused with\n"
+                 "                     --water-check; warns when it floods no cell)\n"
                  "  --water-still      the water never steps (a static surface; needs --water; required\n"
-                 "                     with --pt-reference)\n"
+                 "                     with --pt-reference; the hull stays at its start pose)\n"
                  "  --water-check N    N frames (120..3600; --scene terrain, --scene-size 256 or more; implies\n"
                  "                     --water and --physics): crates and a rock dropped over the deepest\n"
                  "                     water, the hull moving; the volume drift, the wake, the floating crates,\n"
@@ -675,7 +677,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                    o.hullOn ? "on" : "off");
     }
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  click to capture mouse (look, edit)");
-    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  O spawn  P pause  Esc release mouse / quit");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  O spawn  P pause  B hull  Esc release mouse / quit");
 
     text.setBackground(false);
 }
@@ -1746,6 +1748,9 @@ constexpr float kHullSwing = 0.3f;             // swing amplitude, of the scene 
 constexpr float kWaterCheckDrop = 40.0f;       // voxels above the water level where the setup bodies start
 constexpr float kWaterCheckDepth = 40.0f;      // --water-check: the water at the drop site is at least this deep
 constexpr float kWaterCheckRockOffset = 64.0f; // the rock lies this far from the crate row (z)
+constexpr float kHullDraft = 0.5f * static_cast<float>(kHullHeight); // the hull's bottom is this far under the level
+constexpr float kWaterWetDepth = 4.0f;         // the hull wake's wet cells: depth >= 4 voxels
+constexpr float kHullWakeBand = 16.0f;         // ... within this many voxels of the hull's footprint
 constexpr float kTwoPi = 6.2831853f;
 
 // Water grid of a scene: origin (x, z) of the footprint and its cell size (log2).
@@ -1763,19 +1768,6 @@ float waterRestLevel(const AppOptions& options, world::SceneKind kind, int32_t g
     if (options.hasWaterLevel) return options.waterLevel;
     const float fraction = kind == world::SceneKind::Terrain ? kWaterTerrainLevel : kWaterSceneLevel;
     return static_cast<float>(groundY) + fraction * static_cast<float>(options.sceneSize);
-}
-
-// Largest |surface - rest| over the cells with a displayed depth (depth >= minDisplayDepth): the
-// wave height of the water surface itself, loads excluded (maxDeviation counts the body loads).
-float surfaceDeviation(const water::WaterSim& sim, float rest) {
-    float worst = 0.0f;
-    for (uint32_t k = 0; k < sim.depth(); ++k)
-        for (uint32_t i = 0; i < sim.width(); ++i) {
-            const float h = sim.depthAt(i, k);
-            if (h >= sim.settings().minDisplayDepth)
-                worst = std::max(worst, std::abs(sim.ground(i, k) + h - rest));
-        }
-    return worst;
 }
 
 // The --water-check drop site: the cell whose window (the cells
@@ -1827,7 +1819,10 @@ float islandDensity(bool water) { return water ? kIslandDensity : 0.0f; }
 
 // The kinematic hull (M10 --water): a box drawn as an object in the slot after the bodies (or the
 // demo objects), moving along x at the water level, half submerged. Its pressure is added to the
-// water by addBoxLoad before each water step. The clock counts simulated seconds (the steps).
+// water by addBoxLoad before each water step. The clock counts simulated seconds (the steps); the
+// load and the drawn pose of a frame both use the clock after that frame's last step. --water-still
+// never steps, so the hull stays at its clock-0 pose. The hull's z (the strip of water it swings
+// over) is chosen by chooseHullZ.
 struct Hull {
     std::unique_ptr<voxel::VoxelTree> shape;
     voxel::SceneObject object;     // transform = the current pose, prevTransform = the last frame's
@@ -1857,20 +1852,97 @@ voxel::RigidTransform hullTransform(const Hull& hull, float level) {
     return transform;
 }
 
+// The hull's footprint (x, z) of its box: the rectangle [x0, x1) x [z0, z1) at its centre p.
+struct Footprint {
+    float x0, z0, x1, z1;
+};
+Footprint hullFootprint(vec3 p) {
+    return {p.x - kHullLength * 0.5f, p.z - kHullWidth * 0.5f, p.x + kHullLength * 0.5f,
+            p.z + kHullWidth * 0.5f};
+}
+
 // The hull's box in the world at its clock (addBoxLoad).
 void addHullLoad(water::WaterSim& sim, const Hull& hull, float level) {
     const vec3 p = hullPosition(hull, level);
-    const vec3 half(kHullLength * 0.5f, kHullHeight * 0.5f, kHullWidth * 0.5f);
-    water::addBoxLoad(sim, p - half, p + half);
+    // The submerged part: the hull's bottom kHullDraft under the rest level, up to the level.
+    const vec3 half(kHullLength * 0.5f, 0.0f, kHullWidth * 0.5f);
+    water::addBoxLoad(sim, vec3(p.x - half.x, level - kHullDraft, p.z - half.z),
+                      vec3(p.x + half.x, level, p.z + half.z));
+}
+
+// The hull's wake after a water step (--water-check criterion (b)): the largest |level - rest| over
+// the wet cells (depth >= kWaterWetDepth) within kHullWakeBand voxels of the footprint but not under
+// it. level = b + h + s there, so it is the level beside the hull (no load of the hull is in it).
+float hullWake(const water::WaterSim& sim, const Footprint& f, float rest) {
+    const ivec2 origin = sim.origin();
+    const float cell = static_cast<float>(sim.cellSize());
+    float worst = 0.0f;
+    for (uint32_t k = 0; k < sim.depth(); ++k)
+        for (uint32_t i = 0; i < sim.width(); ++i) {
+            if (sim.depthAt(i, k) < kWaterWetDepth) continue;
+            const float x = static_cast<float>(origin.x) + (static_cast<float>(i) + 0.5f) * cell;
+            const float z = static_cast<float>(origin.y) + (static_cast<float>(k) + 0.5f) * cell;
+            if (x >= f.x0 && x < f.x1 && z >= f.z0 && z < f.z1) continue; // under the hull
+            const float dx = std::max({f.x0 - x, 0.0f, x - f.x1});
+            const float dz = std::max({f.z0 - z, 0.0f, z - f.z1});
+            if (std::sqrt(dx * dx + dz * dz) > kHullWakeBand) continue;
+            worst = std::max(worst, std::abs(sim.level(i, k) - rest));
+        }
+    return worst;
+}
+
+// The hull's z (item 2 of M10 water): the first z of the strip of cell rows, kHullWidth voxels wide,
+// that lies over the deepest water along the hull's reach (its swing range, x0..x1). Only strips
+// whose cells are all at least kHullDraft deep across that reach qualify (the hull never sits on
+// land); among them the largest summed depth wins. With no qualifying strip, the deepest strip is
+// taken and a warning says the hull may sit on land.
+float chooseHullZ(const water::WaterSim& sim, float x0, float x1) {
+    const ivec2 origin = sim.origin();
+    const float cell = static_cast<float>(sim.cellSize());
+    const int32_t w = static_cast<int32_t>(sim.width());
+    const int32_t d = static_cast<int32_t>(sim.depth());
+    const int32_t i0 = std::clamp(static_cast<int32_t>(std::floor((x0 - static_cast<float>(origin.x)) / cell)), 0, w - 1);
+    const int32_t i1 = std::clamp(static_cast<int32_t>(std::floor((x1 - static_cast<float>(origin.x)) / cell)), 0, w - 1);
+    const int32_t strip = std::max(1, static_cast<int32_t>(std::ceil(static_cast<float>(kHullWidth) / cell)));
+    int32_t bestK = -1;
+    bool bestDraft = false;
+    double bestSum = -1.0;
+    for (int32_t k = 0; k + strip <= d; ++k) {
+        double sum = 0.0;
+        bool draft = true;
+        for (int32_t kk = k; kk < k + strip; ++kk)
+            for (int32_t ii = i0; ii <= i1; ++ii) {
+                const float h = sim.depthAt(static_cast<uint32_t>(ii), static_cast<uint32_t>(kk));
+                sum += h;
+                if (h < kHullDraft) draft = false;
+            }
+        // A qualifying strip beats any other; then the larger summed depth.
+        if ((draft && !bestDraft) || (draft == bestDraft && sum > bestSum)) {
+            bestK = k;
+            bestDraft = draft;
+            bestSum = sum;
+        }
+    }
+    if (bestK < 0) {
+        TV_LOG_WARN("water: the grid is narrower than the hull's strip; the hull is placed at the grid's first row");
+        return static_cast<float>(origin.y);
+    }
+    if (!bestDraft)
+        TV_LOG_WARN("water: no strip of water %.0f voxels deep spans the hull's reach; the hull may sit on land",
+                    static_cast<double>(kHullDraft));
+    return static_cast<float>(origin.y) + static_cast<float>(bestK) * cell;
 }
 
 // Turns the hull on or off. On: its previous pose is its current one (no jump in the first frame).
-void setHullOn(Hull& hull, bool on, float level) {
+// When the water will not step (paused or --water-still) the loads are cleared, so the drawn surface
+// has no dent from a hull that is not pressing; the bodies' loads are rebuilt by the next step.
+void setHullOn(Hull& hull, bool on, float level, water::WaterSim& sim, bool stepping) {
     hull.on = on;
     if (on) {
         hull.object.transform = hullTransform(hull, level);
         hull.object.prevTransform = hull.object.transform;
     }
+    if (!stepping) sim.clearLoads();
 }
 
 // M9 rigid bodies (--physics, --physics-check; physics/scene.hpp, physics/islands.hpp, docs/PLAN.md
@@ -2234,29 +2306,40 @@ bool runPhysicsCheck(const AppOptions& options, const voxel::World& target,
 struct WaterCheckRecord {
     double volume0 = 0.0;               // the volume right after the flood
     float level = 0.0f;                 // the flood (rest) level
-    float maxWave = 0.0f;               // max over the water steps (hull on) of maxDeviation(level)
+    float maxWave = 0.0f;               // max over the water steps (hull on) of hullWake(level)
     std::vector<uint32_t> crates;       // the setup's three crates
     uint32_t rock = kNoBody;            // the setup's rock
     float siteX = 0.0f;                 // the drop site: the lowest ground of the central half
     float siteZ = 0.0f;
+    bool dropped = false;               // the setup's bodies are in the scene (dropped at kWaterCheckDropAt)
 };
 
 constexpr double kWaterCheckDriftLimit = 1e-3;  // |V - V0| / V0
-constexpr float kWaterCheckWaveLimit = 1.0f;     // voxels: the hull's wake must exceed this
+constexpr float kWaterCheckWaveLimit = 1.0f;     // voxels: the hull's wake (beside it) must exceed this
+constexpr double kWaterCheckDropAt = 1.0;  // s: the setup bodies drop here (the hull's wake is measured before)
 constexpr float kWaterCheckFloatLimit = 0.75f;   // of a crate's height: centre of mass vs the surface
 
 // --water-check setup (after the flood, before the first frame): the drop site (lowestCentralGround).
-// Three crates sit in a row along x
-// (kCrateGap apart) and a rock lies kWaterCheckRockOffset along z from the row; all start
-// kWaterCheckDrop above the flood level. Fills the water record and the physics record's bodies.
-void setupWaterCheck(physics::PhysicsScene& scene, const water::WaterSim& sim, float level,
-                     PhysicsCheckRecord& physics, WaterCheckRecord& record) {
+// The setup's bodies are not in the scene yet: dropWaterCheckBodies adds them at kWaterCheckDropAt, so
+// the hull's wake (criterion (b)) is measured on the flat flood before the bodies disturb it.
+void setupWaterCheck(const water::WaterSim& sim, WaterCheckRecord& record) {
     const WaterSite site = lowestCentralGround(sim);
-    const float siteX = site.x;
-    const float siteZ = site.z;
-    record.siteX = siteX;
-    record.siteZ = siteZ;
-    const float dropY = level + kWaterCheckDrop;
+    record.siteX = site.x;
+    record.siteZ = site.z;
+    TV_LOG_INFO("water-check: flood level %.2f, drop site (%.1f, %.1f) window ground up to %.2f; 3 crates "
+                "and a rock drop at %.1f s",
+                static_cast<double>(record.level), static_cast<double>(site.x), static_cast<double>(site.z),
+                static_cast<double>(site.ground), kWaterCheckDropAt);
+}
+
+// Adds the setup's bodies (--water-check, at kWaterCheckDropAt s): three crates in a row along x
+// (kCrateGap apart) and a rock kWaterCheckRockOffset along z from the row; all start kWaterCheckDrop
+// above the flood level. Fills the water record and the physics record's bodies.
+void dropWaterCheckBodies(physics::PhysicsScene& scene, double clock, PhysicsCheckRecord& physics,
+                          WaterCheckRecord& record) {
+    const float siteX = record.siteX;
+    const float siteZ = record.siteZ;
+    const float dropY = record.level + kWaterCheckDrop;
     constexpr float kHalf = 0.5f * static_cast<float>(kCrateSize);
     const float stride = static_cast<float>(kCrateSize + kCrateGap);
     for (int32_t i = -1; i <= 1; ++i) {
@@ -2271,10 +2354,8 @@ void setupWaterCheck(physics::PhysicsScene& scene, const water::WaterSim& sim, f
                                 vec3(0.0f), vec3(0.0f), demoDensity(1, true));
     physics.setupBodies.push_back(record.rock);
     physics.crates = static_cast<uint32_t>(record.crates.size());
-    TV_LOG_INFO("water-check: flood level %.2f, drop site (%.1f, %.1f) window ground up to %.2f, 3 crates "
-                "and a rock from y %.1f",
-                static_cast<double>(level), static_cast<double>(siteX), static_cast<double>(siteZ),
-                static_cast<double>(site.ground), static_cast<double>(dropY));
+    record.dropped = true;
+    TV_LOG_INFO("water-check: 3 crates and a rock dropped from y %.1f at %.2f s", static_cast<double>(dropY), clock);
 }
 
 // --water-check: the criteria of app.hpp (a)-(f), each logged with its numbers. Returns true when
@@ -2289,6 +2370,11 @@ bool runWaterCheck(const AppOptions& options, const voxel::World& target,
         return false;
     }
     bool passed = true;
+    if (!record.dropped) { // the run ended before kWaterCheckDropAt: the setup never happened
+        TV_LOG_ERROR("water-check: the setup bodies were never dropped (the run is shorter than %.1f s)",
+                     kWaterCheckDropAt);
+        return false;
+    }
 
     // (a) the volume: sum(h) * c^2 changes only by rounding.
     const double volume = sim.totalVolume();
@@ -2298,12 +2384,15 @@ bool runWaterCheck(const AppOptions& options, const voxel::World& target,
                 record.volume0, drift, kWaterCheckDriftLimit, volumeOk ? "ok" : "FAILED");
     passed = passed && volumeOk;
 
-    // (b) the wake: the hull moved and the surface rose or fell by more than a voxel somewhere.
+    // (b) the wake: while the hull moved over the flat flood (before the setup drops at
+    // kWaterCheckDropAt), the level beside it (wet cells within kHullWakeBand of its footprint, not
+    // under it) rose or fell by more than a voxel somewhere.
     const bool wakeOk = record.maxWave > kWaterCheckWaveLimit;
-    TV_LOG_INFO("water-check: max wave %.2f voxels while the hull moved (limit > %.1f): %s; the surface "
-                "alone (loads excluded) is at most %.2f now",
-                static_cast<double>(record.maxWave), static_cast<double>(kWaterCheckWaveLimit),
-                wakeOk ? "ok" : "FAILED", static_cast<double>(surfaceDeviation(sim, record.level)));
+    TV_LOG_INFO("water-check: hull wake %.2f voxels before the drop at %.1f s (wet cells >= %.0f deep "
+                "within %.0f of the hull, not under it; max |level - rest|; limit > %.1f): %s",
+                static_cast<double>(record.maxWave), kWaterCheckDropAt, static_cast<double>(kWaterWetDepth),
+                static_cast<double>(kHullWakeBand), static_cast<double>(kWaterCheckWaveLimit),
+                wakeOk ? "ok" : "FAILED");
     passed = passed && wakeOk;
 
     // (c) the crates are at rest (or asleep), not touching the world, and float: the centre of
@@ -2624,6 +2713,8 @@ AppOptions parseOptions(int argc, char** argv) {
         usageError("--water-still and --water-check are mutually exclusive (the check steps the water)");
     if (opts.hasWaterLevel && !opts.water)
         usageError("--water-level requires --water");
+    if (opts.hasWaterLevel && opts.waterCheck != 0)
+        usageError("--water-level and --water-check are mutually exclusive (the check floods to its drop site)");
     if (opts.ptReference != 0 && opts.water && !opts.waterStill)
         usageError("--pt-reference with --water requires --water-still");
     // Water runs in the window, under --verify, under --pt-reference and under --water-check; every
@@ -3103,12 +3194,19 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             waterRest = std::max(waterRest, lowestCentralGround(*waterSim).ground + kWaterCheckDepth);
         waterSim->fillToLevel(waterRest);
         waterVolume0 = waterSim->totalVolume();
+        if (waterVolume0 <= 0.0)
+            TV_LOG_WARN("water: the level %.2f floods no cell (the ground is at or above it everywhere): "
+                        "the volume is 0",
+                        static_cast<double>(waterRest));
         const ivec2 origin = waterOrigin(size);
         hull.shape = makeHullShape();
         hull.object.shape = hull.shape.get();
-        hull.centre = vec3(static_cast<float>(origin.x) + 0.5f * static_cast<float>(size), 0.0f,
-                           static_cast<float>(origin.y) + static_cast<float>(size) / 16.0f);
         hull.swing = kHullSwing * static_cast<float>(size);
+        // The hull swings about the grid's centre in x, over the deepest strip of its reach in z.
+        const float centreX = static_cast<float>(origin.x) + 0.5f * static_cast<float>(size);
+        const float reach = hull.swing + 0.5f * static_cast<float>(kHullLength);
+        const float stripZ = chooseHullZ(*waterSim, centreX - reach, centreX + reach);
+        hull.centre = vec3(centreX, 0.0f, stripZ + 0.5f * static_cast<float>(kHullWidth));
         TV_LOG_INFO("water: %u x %u cells of %u voxels, level %.2f, volume %.0f voxel^3 (%s)",
                     cells, cells, 1u << waterSettings.cellLog2, static_cast<double>(waterRest), waterVolume0,
                     options.waterStill ? "still" : "stepping");
@@ -3120,11 +3218,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             setupPhysicsCheck(voxelWorld, physicsScene, detachSettings, centre, options.sceneSize,
                               physicsRecord);
         } else if (waterChecking) {
-            setupWaterCheck(physicsScene, *waterSim, waterRest, physicsRecord, waterRecord);
             waterVolume0 = waterSim->totalVolume();
             waterRecord.volume0 = waterVolume0;
             waterRecord.level = waterRest;
-            setHullOn(hull, true, waterRest);
+            setupWaterCheck(*waterSim, waterRecord);
+            setHullOn(hull, true, waterRest, *waterSim, true);
         } else if (options.objects != 0) {
             buildPhysicsPile(physicsScene,
                              viewCentreSurface(voxelWorld, camera, detachSettings.groundY, options.sceneSize),
@@ -3161,20 +3259,26 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // loads are cleared here, so the hull's load is not counted twice. --water-still: no water step.
     auto stepWorld = [&]() {
         const float dt = physicsScene.settings().dt;
+        if (waterChecking && !waterRecord.dropped && hull.clock >= kWaterCheckDropAt)
+            dropWaterCheckBodies(physicsScene, hull.clock, physicsRecord, waterRecord);
         if (waterOn) {
             if (physicsOn) water::applyBuoyancy(physicsScene, *waterSim, buoyancyState, dt);
             else waterSim->clearLoads();
         }
         if (physicsOn) stepPhysics();
         if (waterOn && !waterFrozen) {
+            // The clock advances first: this step's hull load and the frame's drawn pose (set from
+            // hull.clock after the steps) are the same instant.
+            hull.clock += dt;
             if (hull.on) addHullLoad(*waterSim, hull, waterRest);
             const auto waterStart = std::chrono::steady_clock::now();
             waterSubsteps = waterSim->step(dt);
             waterStepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waterStart).count();
-            hull.clock += dt;
             waterMoved = true;
-            if (hull.on)
-                waterRecord.maxWave = std::max(waterRecord.maxWave, waterSim->maxDeviation(waterRest));
+            if (hull.on && !waterRecord.dropped) // the wake is measured on the flat flood, before the setup drops
+                waterRecord.maxWave = std::max(
+                    waterRecord.maxWave,
+                    hullWake(*waterSim, hullFootprint(hullPosition(hull, waterRest)), waterRest));
         }
     };
 
@@ -3317,7 +3421,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             if (!physicsOn) objectsPaused = !objectsPaused;
         }
         // M10: the hull (--water) toggles with B.
-        if (waterOn && editing && window.keyPressed(Key::B)) setHullOn(hull, !hull.on, waterRest);
+        if (waterOn && editing && window.keyPressed(Key::B))
+            setHullOn(hull, !hull.on, waterRest, *waterSim, !waterFrozen && !physicsPaused);
         if (physicsOn && editing && window.keyPressed(Key::O)) {
             // A crate 2 m ahead of the camera (its centre there), with a small forward velocity.
             addCrate(physicsScene, camera.position + camera.forward() * kSpawnDistance - vec3(kCrateSize * 0.5f),

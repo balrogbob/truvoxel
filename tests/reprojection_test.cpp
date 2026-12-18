@@ -10,6 +10,7 @@
 #include "core/math.hpp"
 #include "render/camera.hpp"
 #include "render/gpu_types.hpp"
+#include "render/pt_common.hpp"
 #include "render/reprojection.hpp"
 #include "test.hpp"
 #include "voxel/raycast.hpp"
@@ -243,24 +244,24 @@ TV_TEST(ReprojectTapAccepted) {
 
     // The same voxel and face at the same point.
     TV_CHECK(tv::tapAccepted(prev, texel, static_cast<int32_t>(px), static_cast<int32_t>(py),
-                             ivec3{0, 1, 0}, p, tol, false));
+                             ivec3{0, 1, 0}, p, tol, false, false));
     // A point half a tolerance away is still the same surface.
     TV_CHECK(tv::tapAccepted(prev, texel, static_cast<int32_t>(px), static_cast<int32_t>(py),
-                             ivec3{0, 1, 0}, p + vec3(0.0f, 0.5f * tol, 0.0f), tol, false));
+                             ivec3{0, 1, 0}, p + vec3(0.0f, 0.5f * tol, 0.0f), tol, false, false));
     // A different face orientation is rejected (same point).
     TV_CHECK(!tv::tapAccepted(prev, texel, static_cast<int32_t>(px), static_cast<int32_t>(py),
-                              ivec3{1, 0, 0}, p, tol, false));
+                              ivec3{1, 0, 0}, p, tol, false, false));
     TV_CHECK(!tv::tapAccepted(prev, texel, static_cast<int32_t>(px), static_cast<int32_t>(py),
-                              ivec3{0, -1, 0}, p, tol, false));
+                              ivec3{0, -1, 0}, p, tol, false, false));
     // A point beyond the tolerance is rejected.
     TV_CHECK(!tv::tapAccepted(prev, texel, static_cast<int32_t>(px), static_cast<int32_t>(py),
-                              ivec3{0, 1, 0}, p + vec3(0.0f, 2.0f * tol, 0.0f), tol, false));
+                              ivec3{0, 1, 0}, p + vec3(0.0f, 2.0f * tol, 0.0f), tol, false, false));
     // A miss is never accepted.
     DecodedVisibility miss;
     miss.hit = false;
     miss.t = kInf;
     TV_CHECK(!tv::tapAccepted(prev, tv::packVisibility(miss), static_cast<int32_t>(px),
-                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false));
+                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false, false));
 }
 
 TV_TEST(ReprojectFootprintAndTolerance) {
@@ -330,7 +331,7 @@ TV_TEST(ReprojectPreviousFrameReuse) {
                 const float tol = tv::reprojectTolerance(stillCur, p);
                 const bool coarse = tv::pixelFootprint(stillCur, length(p - stillCur.cameraPosition)) >= 1.0f;
                 if (tv::tapAccepted(prev, prevTexels[idx], static_cast<int32_t>(x),
-                                    static_cast<int32_t>(y), dStill.normal, p, tol, coarse))
+                                    static_cast<int32_t>(y), dStill.normal, p, tol, coarse, false))
                     ++stillKept;
             }
             const DecodedVisibility d = tv::unpackVisibility(curTexels[idx]);
@@ -348,7 +349,7 @@ TV_TEST(ReprojectPreviousFrameReuse) {
             for (uint32_t k = 0; k < n; ++k) {
                 const size_t tidx = static_cast<size_t>(taps[k].y) * width + taps[k].x;
                 if (tv::tapAccepted(prev, prevTexels[tidx], taps[k].x, taps[k].y, d.normal, p,
-                                    tol, coarse)) {
+                                    tol, coarse, false)) {
                     ++movedKept;
                     break;
                 }
@@ -407,11 +408,11 @@ TV_TEST(ReprojectGrazingSameSurface) {
     // Same plane, 3 voxels away in 3D: accepted.
     const vec3 along = q + vec3(3.0f, 0.0f, 0.0f);
     TV_CHECK(length(along - q) > 1.5f);
-    TV_CHECK(tv::tapAccepted(f, texel, x, y, nf, along, tol, false));
+    TV_CHECK(tv::tapAccepted(f, texel, x, y, nf, along, tol, false, false));
     // 2 voxels off the plane: rejected, even at the same along-plane position.
-    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(0.0f, 2.0f, 0.0f), tol, false));
-    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(3.0f, 2.0f, 0.0f), tol, false));
-    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(0.0f, -2.0f, 0.0f), tol, false));
+    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(0.0f, 2.0f, 0.0f), tol, false, false));
+    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(3.0f, 2.0f, 0.0f), tol, false, false));
+    TV_CHECK(!tv::tapAccepted(f, texel, x, y, nf, q + vec3(0.0f, -2.0f, 0.0f), tol, false, false));
 }
 
 TV_TEST(ReprojectCoarseFaceFlip) {
@@ -437,15 +438,15 @@ TV_TEST(ReprojectCoarseFaceFlip) {
 
     const ivec3 sideNf{1, 0, 0};
     // Not coarse: the face codes differ, so the top-face tap is rejected.
-    TV_CHECK(!tv::tapAccepted(prev, topTexel, x, y, sideNf, p, tol, false));
+    TV_CHECK(!tv::tapAccepted(prev, topTexel, x, y, sideNf, p, tol, false, false));
     // Coarse: dot(top, side) = 0 >= 0, so it is accepted.
-    TV_CHECK(tv::tapAccepted(prev, topTexel, x, y, sideNf, p, tol, true));
+    TV_CHECK(tv::tapAccepted(prev, topTexel, x, y, sideNf, p, tol, true, false));
     // An opposing face (dot < 0) is rejected even when coarse.
-    TV_CHECK(!tv::tapAccepted(prev, opposingTexel, x, y, ivec3{1, 0, 0}, p, tol, true));
-    TV_CHECK(tv::tapAccepted(prev, opposingTexel, x, y, ivec3{-1, 0, 0}, p, tol, true));
+    TV_CHECK(!tv::tapAccepted(prev, opposingTexel, x, y, ivec3{1, 0, 0}, p, tol, true, false));
+    TV_CHECK(tv::tapAccepted(prev, opposingTexel, x, y, ivec3{-1, 0, 0}, p, tol, true, false));
     // Without coarse, the same opposing face is accepted only when the codes match.
-    TV_CHECK(tv::tapAccepted(prev, opposingTexel, x, y, ivec3{-1, 0, 0}, p, tol, false));
-    TV_CHECK(!tv::tapAccepted(prev, opposingTexel, x, y, ivec3{1, 0, 0}, p, tol, false));
+    TV_CHECK(tv::tapAccepted(prev, opposingTexel, x, y, ivec3{-1, 0, 0}, p, tol, false, false));
+    TV_CHECK(!tv::tapAccepted(prev, opposingTexel, x, y, ivec3{1, 0, 0}, p, tol, false, false));
 }
 
 TV_TEST(ReprojectWorldRejectsObjectTexel) {
@@ -464,12 +465,12 @@ TV_TEST(ReprojectWorldRejectsObjectTexel) {
     d.t = t;
     d.instance = 0;
     TV_CHECK(tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
-                             static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false));
+                             static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false, false));
     d.instance = 3;
     TV_CHECK(!tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
-                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false));
+                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false, false));
     TV_CHECK(!tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
-                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, true));
+                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, true, false));
 }
 
 TV_TEST(ReprojectTapAcceptedObject) {
@@ -533,4 +534,54 @@ TV_TEST(ReprojectTapAcceptedObject) {
     miss.t = kInf;
     TV_CHECK(!tv::tapAcceptedObject(prev, tv::packVisibility(miss), px, py, instance,
                                     ivec3{0, 1, 0}, pL, tol, false, inst));
+}
+
+TV_TEST(ReprojectWaterClass) {
+    // M10: a tap is kept only if its water class equals the pixel's. The previous texel's class is
+    // pt::isWaterSurface with the previous frame's water material, so a water level that moved by
+    // a voxel cannot feed ground history into a water pixel (or water history into ground).
+    constexpr uint16_t kGroundMat = 1;
+    constexpr uint16_t kWaterMat = 3;
+    const Camera c = makeCamera(vec3(0.5f, 1.0f, -2.0f), 0.2f, -0.1f);
+    FrameUniforms prev = makeFrame(c, 40, 30, 0.1f, 0.0f);
+    prev.waterMaterial = kWaterMat;
+    const uint32_t px = 12, py = 9;
+    const float t = 20.0f;
+    const vec3 p = tv::hitPoint(prev, px, py, t);
+    const float tol = 1.5f;
+    const int32_t x = static_cast<int32_t>(px), y = static_cast<int32_t>(py);
+    const ivec3 nf{0, 1, 0};
+
+    const auto texelOf = [&](uint16_t material) {
+        DecodedVisibility d;
+        d.hit = true;
+        d.voxel = ivec3{1, 2, 3};
+        d.normal = nf;
+        d.t = t;
+        d.material = material;
+        return tv::packVisibility(d);
+    };
+    const VisibilityTexel ground = texelOf(kGroundMat);
+    const VisibilityTexel water = texelOf(kWaterMat);
+
+    TV_CHECK(!tv::pt::isWaterSurface(prev, 0, 0, kGroundMat));
+    TV_CHECK(tv::pt::isWaterSurface(prev, 0, 0, kWaterMat));
+
+    // Ground pixel: the ground tap is kept, the water tap is rejected (both coarse and not).
+    TV_CHECK(tv::tapAccepted(prev, ground, x, y, nf, p, tol, false, false));
+    TV_CHECK(!tv::tapAccepted(prev, water, x, y, nf, p, tol, false, false));
+    TV_CHECK(tv::tapAccepted(prev, ground, x, y, nf, p, tol, true, false));
+    TV_CHECK(!tv::tapAccepted(prev, water, x, y, nf, p, tol, true, false));
+    // Water pixel: the reverse.
+    TV_CHECK(!tv::tapAccepted(prev, ground, x, y, nf, p, tol, false, true));
+    TV_CHECK(tv::tapAccepted(prev, water, x, y, nf, p, tol, false, true));
+    TV_CHECK(!tv::tapAccepted(prev, ground, x, y, nf, p, tol, true, true));
+    TV_CHECK(tv::tapAccepted(prev, water, x, y, nf, p, tol, true, true));
+
+    // The previous frame's material classifies its texels: with no water in the previous frame the
+    // same stored material is ground.
+    FrameUniforms noWaterPrev = prev;
+    noWaterPrev.waterMaterial = 0;
+    TV_CHECK(tv::tapAccepted(noWaterPrev, water, x, y, nf, p, tol, false, false));
+    TV_CHECK(!tv::tapAccepted(noWaterPrev, water, x, y, nf, p, tol, false, true));
 }

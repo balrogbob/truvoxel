@@ -234,23 +234,34 @@ struct AppOptions {
     // M10 water (water/water_sim.hpp, water/buoyancy.hpp, voxel/water_surface.hpp, docs/PLAN.md
     // §6.4). --water: a shallow-water simulation over the scene's x/z footprint, flooded to
     // groundY + 0.10 size (terrain) or 0.05 size (other scenes); --water-level Y overrides the
-    // level (absolute y). Interactive: it steps with the physics clock (60 Hz, at most 4 steps a
-    // frame; P pauses water and bodies together); --physics adds buoyancy and the body loads.
-    // Edits and bakes re-sample the ground under them. In the window B toggles a kinematic hull
-    // that moves back and forth across the water at half submersion and presses on it. Bodies get densities with --water (crates 0.5, rocks 2.5, lamps
-    // 0.8, islands 2.5). The overlay shows the volume, its drift, the wave height, the substeps and
-    // the step time.
+    // level (absolute y; refused with --water-check; a warning when it floods no cell). Interactive:
+    // it steps with the physics clock (60 Hz, at most 4 steps a frame; P pauses water and bodies
+    // together); --physics adds buoyancy and the body loads. Edits and bakes re-sample the ground
+    // under them and keep each column's depth h: placing stone raises the local surface (the extra
+    // water flows away), erasing lowers it; the volume is conserved. In the window B toggles a
+    // kinematic hull (64 x 16 x 24 voxels, half submerged) that swings back and forth along x over
+    // the middle of the footprint, in the strip of rows (its z) with the largest summed depth along
+    // its reach, every cell of which is at least 8 voxels deep (the hull never sits on land). It
+    // presses on the water as a box load. With --water-still the water never steps, so the hull
+    // stays at its start pose; while the water is paused (P) or still, B clears the loads so the
+    // drawn surface has no dent from a hull that is not pressing. Bodies get densities with --water
+    // (crates 0.5, rocks 2.5, lamps 0.8, islands 2.5). The overlay shows the volume, its drift, the
+    // wave height, the substeps and the step time, and the keys include B.
     bool water = false;
     bool hasWaterLevel = false;
     float waterLevel = 0.0f;
     // --water-still: the simulation never steps (a static surface); required with --pt-reference.
     bool waterStill = false;
     // --water-check N (120..3600; needs --water, --scene terrain, --scene-size 256 or more; implies
-    // --physics; N frames, --frames is N): flood, three crates and a rock dropped from 40 voxels
-    // above the level over the deepest water of the footprint, the hull moving. Passes when the volume drift is below 1e-3, the
-    // wake (max wave height over the frames) exceeds one voxel, the crates float without touching
-    // the world, the rock rests on the ground, no body is killed, and the --verify traversal check
-    // of the last frame (with the water) passes. Mutually exclusive with the other checks.
+    // --physics; N frames, --frames is N; refused with --water-level and --water-still). Flood, then
+    // the hull moves over the flat flood for the first second; at 1 s three crates and a rock are
+    // dropped from 40 voxels above the level over the deepest water of the footprint (the hull keeps
+    // moving). Passes when: the volume drift is below 1e-3; the hull wake exceeds one voxel, where the
+    // wake is the largest |level - rest| over the wet cells (depth >= 4 voxels) within 16 voxels of
+    // the hull's footprint but not under it, over the water steps before the drop (with the hull's
+    // load disabled it is 0 and the check fails); the crates float without touching the world; the
+    // rock rests on the ground; no body is killed; and the --verify traversal check of the last frame
+    // (with the water) passes. Mutually exclusive with the other checks.
     uint32_t waterCheck = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).

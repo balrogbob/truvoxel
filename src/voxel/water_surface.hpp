@@ -25,7 +25,11 @@
 //     does not hold water at y0 (prev empty, or y0 < prevBottom or y0 >= prevTop). The normal
 //     is the crossed face's outward normal (-step along that axis).
 //   - Top face: when dir.y < 0 and C has water: tTop = (top - origin.y) / dir.y; a hit if
-//     t0 <= tTop <= t1 (and not already hit on a side face of C at t0).
+//     t0 <= tTop <= t1 (and not already hit on a side face of C at t0). Above the top at entry
+//     (y0 >= top, y0 = origin.y + dir.y * t0, or the first cell entered through the slab's top
+//     plane) the top is crossed at t0 or later, so a tTop that rounds below t0 is taken as t0.
+//     So a ray that the side test rejects above the top cannot also be rejected by the top
+//     test through rounding.
 //   - Bottom faces are never hit; a ray starting inside a column (under water) hits nothing
 //     in that column and only air-to-water faces after it.
 //   - The first hit with 0 <= t <= tMax ends the walk. Hit voxel: the water voxel the hit
@@ -33,11 +37,15 @@
 //     to the cell's range (on an x side face: the cell's first or last voxel x, by the side),
 //     y = floor(y) clamped to [bottom, top - 1] (top face: top - 1). attr = {material, 0},
 //     lodLevel 0, steps = cells visited.
+// Degenerate input: a ray whose origin or direction has a component that is not finite (NaN
+// or +-inf) misses; a cells vector shorter than width * depth misses (CPU; the GPU buffer is
+// trusted to be sized by its writer). Non-finite tMax gives a miss through the slab test.
 // The exact float operations are listed in water_surface.cpp and water_traverse.glsl
 // (identical); the traversal check allows its usual epsilon (grazing cases).
 //
 // Optics (render/pt_common.hpp, "Water"): absorption kWaterAbsorption per voxel of path
 // below the surface; transmittance over a segment from p is waterTransmittance below.
+#include <cassert>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -64,12 +72,27 @@ struct WaterSurface {
     uint16_t material = 0;   // water material id (non-zero when width > 0)
     std::vector<uint32_t> cells;   // width * depth
 
-    static uint32_t pack(uint32_t bottom, uint32_t top) { return (bottom & 0xFFFFu) | (top << 16); }
+    // bottom and top must be <= 65535 (checked in debug builds; a larger value would wrap).
+    static uint32_t pack(uint32_t bottom, uint32_t top) {
+        assert(bottom <= 0xFFFFu && top <= 0xFFFFu);
+        return (bottom & 0xFFFFu) | (top << 16);
+    }
     uint32_t bottom(uint32_t i, uint32_t k) const { return cells[i + width * k] & 0xFFFFu; }
     uint32_t top(uint32_t i, uint32_t k) const { return cells[i + width * k] >> 16; }
     bool empty() const;          // width == 0 or no cell holds water
     int32_t minY() const;        // lowest absolute bottom of a non-empty cell (baseY if empty)
     int32_t maxY() const;        // highest absolute top of a non-empty cell (baseY if empty)
+    // Summary cache: updateSummary() scans the cells once and stores summaryEmpty (no wet
+    // cell), summaryMinY and summaryMaxY (the values minY()/maxY() give; baseY when empty) and
+    // sets summaryValid. While summaryValid, empty()/minY()/maxY() and raycastWater read the
+    // cache in O(1); otherwise they scan (O(width * depth)). Whoever changes the cells or the
+    // grid after updateSummary() must call it again or set summaryValid = false.
+    // WaterSim::surface() calls it.
+    void updateSummary();
+    bool summaryValid = false;
+    bool summaryEmpty = true;
+    int32_t summaryMinY = 0;
+    int32_t summaryMaxY = 0;
     // The cell containing world (x, z); false outside the grid.
     bool cellAt(float x, float z, uint32_t& i, uint32_t& k) const;
     // Absolute top of the water at world (x, z); false if outside the grid or no water there.

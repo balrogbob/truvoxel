@@ -4,6 +4,8 @@
 // (gpu_types.glsl); waterWidth == 0 (or waterMinY >= waterMaxY): no water.
 //
 // Float operations (c = float(1 << waterCellLog2), a power of two, so divisions by c are exact):
+//   Guard:  every component of origin and dir has |x| <= FLT_MAX (3.402823466e38, false for NaN
+//           and +-inf; else miss). The CPU also misses a cells vector shorter than W * D.
 //   Setup:  d[a] = |dir[a]| < 1e-30 ? 0 : dir[a];  inv[a] = d[a] != 0 ? 1 / d[a] : 0.
 //   Slab:   bmin = (float(ox), float(minY), float(oz)), bmax = (float(ox + W*c), float(maxY),
 //           float(oz + D*c)); tEntry = 0, tExit = tMax, entryAxis = -1; per axis: d == 0 misses
@@ -13,9 +15,14 @@
 //           clamped to [0, n - 1].
 //   Walk:   at most W + D + 2 cells; per cell the exit tX = (float(ox + (ix + (sx > 0)) * c) -
 //           o.x) * inv.x (same for z), stepX = d.x != 0 && (d.z == 0 || tX <= tZ), tNext = the
-//           chosen one; tNext > tExit ends the walk at tExit. Side hit: y0 = o.y + d.y * t0 in
-//           [bot, top] and not (a previous wet cell with prevBot <= y0 < prevTop). Top hit (d.y <
-//           0, wet): tTop = (top - o.y) / d.y with t0 <= tTop <= t1. Hit points p = o + d * t.
+//           chosen one; tNext > tExit ends the walk at tExit. y0 = o.y + d.y * t0 (per cell).
+//           Side hit: y0 in [bot, top] and not (a previous wet cell with prevBot <= y0 < prevTop).
+//           Top hit (d.y < 0, wet): tTop = (top - o.y) / d.y; if (y0 >= top or the first cell
+//           entered through the slab top plane) and tTop < t0, tTop = t0; hit iff t0 <= tTop <= t1.
+//           Hit points p = o + d * t.
+//   Rounding: bit equality with the CPU assumes a correctly rounded 1 / x (and / by d.y), as
+//           lavapipe gives. On hardware whose reciprocal differs by an ulp, a grazing ray can
+//           change its hit (the traversal check then shows it as a grazing pixel).
 #ifndef TV_WATER_TRAVERSE_GLSL
 #define TV_WATER_TRAVERSE_GLSL
 
@@ -73,6 +80,13 @@ TvHit tvTraceWater(TvFrameUniforms f, vec3 origin, vec3 dir, float tMax) {
     r.steps = 0u;
     r.level = 0u;
     if (f.waterWidth == 0u || f.waterMinY >= f.waterMaxY) {
+        return r;
+    }
+    // Non-finite origin or direction: miss (the CPU raycastWater returns a miss for these too).
+    // !(abs(x) <= FLT_MAX) is true for NaN and for +-inf (3.402823466e38 rounds to FLT_MAX).
+    if (!(abs(origin.x) <= 3.402823466e38) || !(abs(origin.y) <= 3.402823466e38) ||
+        !(abs(origin.z) <= 3.402823466e38) || !(abs(dir.x) <= 3.402823466e38) ||
+        !(abs(dir.y) <= 3.402823466e38) || !(abs(dir.z) <= 3.402823466e38)) {
         return r;
     }
 
@@ -184,9 +198,11 @@ TvHit tvTraceWater(TvFrameUniforms f, vec3 origin, vec3 dir, float tMax) {
             }
         }
 
+        // Height at t0 (used by the side and the top tests).
+        precise float y0 = o.y + d.y * t0;
+
         // Side face (entered through x or z at t0).
         if (wet && enter >= 0) {
-            precise float y0 = o.y + d.y * t0;
             if (bot <= y0 && y0 <= top) {
                 bool prevHolds = false;
                 if (hasPrev) {
@@ -220,11 +236,15 @@ TvHit tvTraceWater(TvFrameUniforms f, vec3 origin, vec3 dir, float tMax) {
             }
         }
 
-        // Top face.
+        // Top face. Above the top at entry (y0 >= top, or the first cell entered through the slab's
+        // top plane): tTop rounded below t0 is taken as t0 (CPU: the same rule).
         if (wet && d.y < 0.0) {
             precise float tTop = (top - o.y) / d.y;
-            const bool fromAbove = it == 0u && entryAxis == 1; // first cell, entered at maxY
-            if ((fromAbove || t0 <= tTop) && tTop <= t1) {
+            const bool fromAbove = (it == 0u && entryAxis == 1) || y0 >= top;
+            if (fromAbove && tTop < t0) {
+                tTop = t0;
+            }
+            if (t0 <= tTop && tTop <= t1) {
                 precise float px2 = o.x + d.x * tTop;
                 precise float pz2 = o.z + d.z * tTop;
                 r.hit = true;

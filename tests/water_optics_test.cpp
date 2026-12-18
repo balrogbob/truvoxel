@@ -229,3 +229,18 @@ TV_TEST(water_null_and_empty_are_bit_identical) {
         }
     }
 }
+
+TV_TEST(water_event_is_not_a_bounce) {
+    // M10: a water event does not count against maxBounces. Camera above the water looking down
+    // at the floor through the surface, sun only, maxBounces = 1: the first hit is water (free
+    // water event), and the refracted or reflected ray's floor hit is the one counted bounce, so
+    // the sunlit seabed gets its sun NEE (non-zero). With maxBounces = 0 no bounce is allowed and
+    // the seabed stays dark.
+    const tv::Camera camera = cameraAt(vec3(8.0f, 8.0f, 8.0f), -1.2f);
+    const Scene one = makeScene(camera, 1.0f, 1);
+    const vec3 seabed = meanSample(one, 4, 4, 256, &one.water);
+    TV_CHECK(seabed.x > 0.0f && seabed.y > 0.0f && seabed.z > 0.0f);
+    const Scene none = makeScene(camera, 1.0f, 0);
+    const vec3 dark = meanSample(none, 4, 4, 16, &none.water);
+    TV_CHECK(sameBits(dark, vec3(0.0f)));
+}

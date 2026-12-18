@@ -44,7 +44,7 @@
 // (TAA) uvec2 per pixel. All are (re)created together at the render size, imported with
 // initial = final = ComputeWrite (the read side as ComputeRead in the passes that read it).
 // Each slot's uniform buffer holds two FrameUniforms: this frame's and, right after it, a
-// copy of the previous path-traced frame's (prevFrame address = uniforms + 240), so no frame
+// copy of the previous path-traced frame's (prevFrame address = uniforms + 288), so no frame
 // reads another slot's buffer.
 //   kPtResetHistory: the buffers were just created, the previous frame was not path traced
 //     (any other view, History counting as path traced), or anything other than the camera
@@ -88,9 +88,9 @@
 // two recreated with the render size; that alone is not a reset). All are imported into each
 // cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
 // frames in flight are ordered by the graph like the M5 history.
-// GpuCacheParams (96 bytes) of the frame is written at offset 480 of the slot's uniform
+// GpuCacheParams (96 bytes) of the frame is written at offset 576 of the slot's uniform
 // buffer (budget = cacheBudget, showFootprint = cacheShowFootprint); GpuCacheRebuild after
-// it (576); the uniform buffer is 608 bytes. The cache's reset key includes the LOD fields
+// it (672); the uniform buffer is 704 bytes. The cache's reset key includes the LOD fields
 // like the history's (a bias change alters the scene the entries describe). Counters: 96 bytes, indirect
 // arguments at 16 (visible), 28 (background), 60 (carry).
 // backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).

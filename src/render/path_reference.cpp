@@ -115,7 +115,20 @@ vec3 traceUnchecked(voxel::TreeView tree,
     vec3 beta{1.0f};
     const uint32_t lightCount = uint32_t(lights.lights.size());
 
-    for (uint32_t depth = 1; depth <= frame.maxBounces; ++depth) {
+    // M10: a water event is not a bounce (it does not count against maxBounces); the number of
+    // water events per path is capped at pt::kWaterEventCap instead (pt_common.hpp, "Bounces").
+    uint32_t bounces = 0;
+    uint32_t waterEvents = 0;
+    while (true) {
+        if (onWater) {
+            if (waterEvents >= pt::kWaterEventCap)
+                break;
+            ++waterEvents;
+        } else {
+            if (bounces >= frame.maxBounces)
+                break;
+            ++bounces;
+        }
         // Always draw all nine numbers, used or not, so the stream does not depend on the path.
         const float s0 = pt::rngNext(rng);
         const float s1 = pt::rngNext(rng);

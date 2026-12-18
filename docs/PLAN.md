@@ -337,7 +337,11 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   closes gaps to the contact surface.
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
-  reuse for moving water reflections.
+  reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)
+  is nearly clear with physical absorption, so a style scale on the absorption (or a tint) is
+  wanted for small scenes. Hollow hulls: collision cells count as solid, so buoyancy of a
+  boat shape over-counts its displacement. Under-water camera: the primary segment is not
+  absorbed. Seabed sun light skips the entry Fresnel and refraction (no caustics).
 
 M0–M3 is the critical path that proves the 4 M-voxel target; everything after builds on
 the same structure.

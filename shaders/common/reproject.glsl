@@ -7,9 +7,12 @@
 #include "common/camera.glsl"
 #include "common/gpu_types.glsl"
 #include "common/scene_traverse.glsl"
+#include "common/pt_common.glsl"
 
 #define TV_REPROJECT_DISTANCE 1.5
 const float TV_REPROJECT_MIN_WEIGHT = 0.5;   // kReprojectMinWeight
+// M10: history count cap of a water pixel when the camera moved (kWaterHistoryCap).
+const float TV_WATER_HISTORY_CAP = 4.0;
 
 // a.x*b.x + a.y*b.y + a.z*b.z, evaluated left to right (the builtin dot() order is not fixed).
 float tvDot3(vec3 a, vec3 b) {
@@ -118,9 +121,13 @@ bool tvInsidePrevFrame(TvFrameUniforms f, vec2 q) {
 // its face code equals nf's; coarse: dot(nPrev, nf) >= 0 (integer normals, exact); and its hit
 // point (from the previous frame's camera) lies within tol of p, measured along nf.
 // M8: a world pixel's tap must also be a world hit (instance 0); object texels never match.
+// M10: the tap's water class (tvWaterVis with the previous frame's water material) must equal the
+// pixel's class `water`: a water tap never feeds ground history and vice versa.
 bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, vec3 p, float tol,
-                   bool coarse) {
+                   bool coarse, bool water) {
     if (!tvVisHit(prevTexel) || tvVisInstance(prevTexel) != 0u)
+        return false;
+    if (tvWaterVis(prev, prevTexel) != water)
         return false;
     const uint faceCode = tvVisFaceCode(prevTexel);
     if (faceCode == 0u)

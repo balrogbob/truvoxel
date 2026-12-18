@@ -136,7 +136,7 @@ float WaterSim::level(uint32_t i, uint32_t k) const {
 }
 
 void WaterSim::setDepth(uint32_t i, uint32_t k, float h) {
-    m_depth[cellIndex(i, k, m_width)] = std::max(h, 0.0f);
+    m_depth[cellIndex(i, k, m_width)] = h > 0.0f ? h : 0.0f; // NaN and negatives: 0
 }
 
 void WaterSim::fillToLevel(float lvl) {
@@ -160,7 +160,9 @@ void WaterSim::clearLoads() {
 }
 
 void WaterSim::addLoad(uint32_t i, uint32_t k, float thickness) {
-    m_load[cellIndex(i, k, m_width)] += thickness;
+    if (!std::isfinite(thickness))
+        return;
+    m_load[cellIndex(i, k, m_width)] += std::max(thickness, 0.0f);
 }
 
 uint32_t WaterSim::step(float dt) {
@@ -284,10 +286,16 @@ float WaterSim::maxDeviation(float restLevel) const {
 }
 
 void WaterSim::surface(voxel::WaterSurface& out) const {
-    float minBed = m_ground.empty() ? 0.0f : m_ground[0];
-    for (float b : m_ground)
-        minBed = std::min(minBed, b);
-    const int32_t baseY = int32_t(std::floor(minBed));
+    // The base: the lowest finite bed (0 if none), kept in int range.
+    bool anyBed = false;
+    float minBed = 0.0f;
+    for (float b : m_ground) {
+        if (!std::isfinite(b))
+            continue;
+        minBed = anyBed ? std::min(minBed, b) : b;
+        anyBed = true;
+    }
+    const int32_t baseY = anyBed ? int32_t(std::clamp(std::floor(minBed), -1.0e9f, 1.0e9f)) : 0;
 
     out.originX = m_origin.x;
     out.originZ = m_origin.y;
@@ -298,16 +306,22 @@ void WaterSim::surface(voxel::WaterSurface& out) const {
     out.material = m_settings.material;
     out.cells.assign(m_depth.size(), 0u);
 
-    const auto clampU16 = [](int32_t v) { return uint32_t(std::clamp(v, 0, 65535)); };
+    // Clamped in float before the conversion (no overflow, no NaN).
+    const auto clampU16 = [](float v) { return uint32_t(std::clamp(v, 0.0f, 65535.0f)); };
+    const float base = float(baseY);
     for (size_t idx = 0; idx < m_depth.size(); ++idx) {
         const float h = m_depth[idx];
-        if (h < m_settings.minDisplayDepth)
-            continue; // pack(0, 0): no water
         const float b = m_ground[idx];
-        const int32_t bottom = int32_t(std::floor(b)) - baseY;
-        const int32_t top = int32_t(std::floor(b + h + m_load[idx] + 0.5f)) - baseY;
+        const float s = m_load[idx];
+        // pack(0, 0): no water (also for a NaN or non-finite cell, which is skipped).
+        if (!(h >= m_settings.minDisplayDepth) || !std::isfinite(b) || !std::isfinite(h) ||
+            !std::isfinite(s))
+            continue;
+        const float bottom = std::floor(b) - base;
+        const float top = std::floor(b + h + s + 0.5f) - base;
         out.cells[idx] = voxel::WaterSurface::pack(clampU16(bottom), clampU16(top));
     }
+    out.updateSummary();
 }
 
 } // namespace tv::water

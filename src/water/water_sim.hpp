@@ -27,8 +27,11 @@
 // Display (surface()): cell (i, k) holds water iff h >= minDisplayDepth; then bottom =
 // floor(b) and top = floor(b + h + s + 0.5) (the bed's voxel row up to the rounded level
 // eta, so a body's load does not dent the drawn surface: under a floating or sunk body the
-// water is drawn at the surrounding level and the body itself occludes it), relative to baseY = floor(min b over the grid); else
-// empty. material = settings.material.
+// water is drawn at the surrounding level and the body itself occludes it), relative to baseY =
+// floor(min finite b over the grid) (0 if none); else empty. A cell whose ground, depth or load
+// is not finite holds no water (no NaN reaches an integer conversion). The values are clamped
+// to [0, 65535] before packing. material = settings.material. updateSummary() is called on the
+// result.
 #include <cstdint>
 #include <vector>
 
@@ -73,13 +76,16 @@ public:
     float depthAt(uint32_t i, uint32_t k) const;   // h
     float load(uint32_t i, uint32_t k) const;
     float level(uint32_t i, uint32_t k) const;     // b + h + s
-    void setDepth(uint32_t i, uint32_t k, float h); // h >= 0
+    // Stores h, or 0 when h is NaN or negative (h >= 0 afterwards).
+    void setDepth(uint32_t i, uint32_t k, float h);
     // h = max(0, level - b) for every cell (s ignored).
     void fillToLevel(float level);
     // The cell containing world (x, z); false outside the grid.
     bool cellAt(float x, float z, uint32_t& i, uint32_t& k) const;
 
     void clearLoads();
+    // Adds a load of `thickness` to the cell. A non-finite thickness is ignored; a negative one
+    // adds nothing (the load stays >= 0).
     void addLoad(uint32_t i, uint32_t k, float thickness);
 
     // Advances by dt (> 0) in substeps (above). Returns the substep count.
@@ -90,6 +96,7 @@ public:
     // Largest |level - restLevel| over the cells with h >= minDisplayDepth (wave height).
     float maxDeviation(float restLevel) const;
 
+    // Fills the displayed grid (see the top of this file); `out` gets a fresh summary.
     void surface(voxel::WaterSurface& out) const;
 
 private:

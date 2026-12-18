@@ -16,7 +16,8 @@
 //   S = surface of the hit (Surface below: the material's, or the LOD cell's blended record),
 //   sn = S.storedNormal, p = cameraPosition + dir0 * t
 //   L += S.emission                                        (light seen directly)
-//   for depth = 1 .. maxBounces:
+//   for each bounce (a water event is not one, see "Water (M10)"): break once maxBounces cosine
+//   bounces are done, or after kWaterEventCap water events:
 //     draw exactly 9 numbers in this order (always all 9, used or not):
 //       s0 s1 (sun cone)  l0 l1 (light select, alias)  l2 (face)  l3 l4 (point)  b0 b1 (bounce)
 //     albedo = S.albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p, s)
@@ -102,9 +103,14 @@
 //   Water surface: a hit with instance 0, lodLevel 0 and material == frame.waterMaterial
 //     (non-zero), any voxel of that material (isWaterSurface). Water voxels are not in the tree,
 //     so they are never light-list members and never in LOD cells.
-//   Bounces: one loop iteration is one bounce, and a water event is one bounce too. A surface
-//     that is water (the first surface, or the hit of the previous bounce) takes the water event
-//     below instead of the NEE and the cosine bounce. The 9 numbers are drawn anyway, in order.
+//   Bounces: a cosine bounce counts against maxBounces; a water event does NOT (it is a delta
+//     event, so it adds no direct light by itself). The loop stops after maxBounces cosine bounces
+//     and after kWaterEventCap = 2 water events per path (TV_WATER_EVENT_CAP in pt_common.glsl,
+//     the hard bound on the extra iterations). A surface that is water (the first surface, or the
+//     hit of the previous iteration) takes the water event below instead of the NEE and the cosine
+//     bounce. Every iteration, of either kind, draws the 9 numbers anyway, in order.
+//     Consequence: with maxBounces = 1 a sunlit floor seen through water (first hit water, the
+//     refracted ray hits the floor) still gets its sun and light NEE on that one counted bounce.
 //   Water event (no NEE, no light cache at a water surface):
 //     n = the face normal (world, outward); d = the incoming unit direction (the camera ray,
 //     normalized, for the first surface; the direction traced to the surface otherwise);
@@ -143,11 +149,21 @@
 //   Denoiser (denoise_prep, atrous, remodulate, taa): a water pixel demodulates and remodulates
 //     with albedo vec3(1). atrous passes water pixels through unchanged; a non-water pixel takes
 //     no water taps. denoise_prep's fresh-history bilateral and taa's colour box take only taps
-//     of the same class (water or not). Reprojection needs no rule: a tap already matches the
-//     same voxel face, and water voxels move with the water level.
+//     of the same class (water or not).
+//   Reprojection (reprojection.hpp, M10 rule): a history tap is kept only if its water class
+//     equals the pixel's class: tvWaterVis (pt::isWaterSurface) of the tap's previous-frame texel
+//     with the previous frame's water material, against tvWaterVis of the current pixel. Without
+//     this, ground history blends into water pixels (and back) when the water level moves by a
+//     voxel, since the face and plane tests alone accept both. Object taps are unaffected (they
+//     are never water).
+//   Water history cap (reprojection.hpp, kWaterHistoryCap = 4; TV_WATER_HISTORY_CAP): a water
+//     pixel's history count n is capped at 4 unless the camera did not move (TV_PT_SAME_CAMERA),
+//     because its reflection and refraction are view dependent and go stale as the camera moves.
 //   Shaded view (shade.comp): a water pixel is colour = F * sky(reflected) + (1 - F) *
-//     albedo * (sun * max(0, n.sun) + ambient * (0.5 + 0.5 n.y)), n = the face normal, F from the
-//     normalized camera ray; no cache lookup and no emission term.
+//     S.albedo * (sun * max(0, n.sun) + ambient * (0.5 + 0.5 n.y)), where S.albedo is the water
+//     voxel's own material albedo (the hit's surface, as shade.comp reads it); the lit material
+//     below is not traced here. n = the face normal, F from the normalized camera ray; no cache
+//     lookup and no emission term.
 //   Limits: a ray that starts below the surface does not hit it from inside (water hits are
 //     air-to-water faces only, water_surface.hpp), so it crosses the surface unrefracted and
 //     without total internal reflection. Radiance is not scaled by eta^2. Emission reached through
@@ -167,6 +183,8 @@ inline constexpr float kRayOffset = 1.0f / 64.0f; // voxels; > float ulp at coor
 // at most 1/128 voxel, so voxel + 1/128 and voxel + 1 - 1/128 are exactly representable.
 inline constexpr float kEdgeInset = 1.0f / 128.0f;
 inline constexpr uint32_t kRandomsPerBounce = 9;
+// M10: water events per path are capped at this (not counted as bounces). = TV_WATER_EVENT_CAP.
+inline constexpr uint32_t kWaterEventCap = 2;
 
 // PCG-RXS-M-XS 32-bit hash:
 //   state = v * 747796405u + 2891336453u

@@ -284,6 +284,10 @@ TvSurface tvSurface(TvMaterialRef materials, TvLodRecordRef records, uint level,
 // Water (M10, the rules at the top of pt_common.hpp). Operation for operation with the C++ in
 // pt_common.cpp (waterF0 .. waterTransmit).
 
+// M10: at most this many water events per path (pt_common.hpp, "Bounces"). Water events do not
+// count against maxBounces, so this cap bounds the loop. Must equal pt::kWaterEventCap.
+#define TV_WATER_EVENT_CAP 2u
+
 // True if a hit (instance 0, level 0, material id) is water in this frame (isWaterSurface).
 bool tvWaterVis(TvFrameUniforms f, uvec4 v) {
     return f.waterMaterial != 0u && tvVisHit(v) && tvVisInstance(v) == 0u &&

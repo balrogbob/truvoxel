@@ -336,7 +336,7 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
 
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
-        // This frame's uniforms, then a copy of the previous path-traced frame's (at +240),
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +288),
         // then the cache parameters (kCacheParamsOffset) and rebuild target (kCacheRebuildOffset).
         BufferDesc uniformsDesc;
         uniformsDesc.size = kUniformBytes;

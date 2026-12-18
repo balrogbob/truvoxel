@@ -10,7 +10,7 @@
 // world space with the instance's objectToWorld. Object hits never touch the light cache.
 // M10 (pt_common.hpp, "Water (M10)"): a water surface (world, level 0, water material) takes a
 // Fresnel event instead of NEE and the cosine bounce; every segment's contribution is multiplied
-// by its water transmittance; a water event is one bounce; the emission after a water event
+// by its water transmittance; a water event is not a bounce (at most TV_WATER_EVENT_CAP per path); the emission after a water event
 // (and of a water hit) has weight 1; no light cache at water.
 #ifndef TV_PT_PATH_GLSL
 #define TV_PT_PATH_GLSL
@@ -77,8 +77,24 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
     // Water (M10): the current surface is water (world, level 0, water material).
     bool water = inst == 0u && lvl == 0u && tvIsWaterMaterial(f, S.material);
 
-    for (uint depth = 1u; depth <= f.maxBounces; ++depth) {
-        // Exactly 9 numbers per bounce, in this order, used or not.
+    // M10: a water event is not a bounce (it does not count against maxBounces); the number of
+    // water events per path is capped at TV_WATER_EVENT_CAP instead. Each loop iteration draws 9
+    // numbers whatever its kind.
+    uint bounces = 0u;
+    uint waterEvents = 0u;
+    while (true) {
+        if (water) {
+            if (waterEvents >= TV_WATER_EVENT_CAP) {
+                break;
+            }
+            waterEvents += 1u;
+        } else {
+            if (bounces >= f.maxBounces) {
+                break;
+            }
+            bounces += 1u;
+        }
+        // Exactly 9 numbers per iteration, in this order, used or not.
         float u[9];
         for (int k = 0; k < 9; ++k) {
             u[k] = tvRngNext(rng);

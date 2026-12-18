@@ -278,6 +278,10 @@ void PhysicsScene::addTorque(uint32_t id, vec3 torque) {
     b->torque = b->torque + torque;
 }
 
+void PhysicsScene::clearForceHook() {
+    m_forceHook = nullptr;
+}
+
 void PhysicsScene::wake(uint32_t id) {
     RigidBody* b = body(id);
     if (!b || b->awake)

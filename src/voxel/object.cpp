@@ -367,8 +367,9 @@ SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const Object
             result.localDir = objDir;
         }
     }
-    // Water (M10): tMax' = best.t if hit; replaces best iff t < best.t.
-    if (water != nullptr && !water->empty()) {
+    // Water (M10): tMax' = best.t if hit; replaces best iff t < best.t. raycastWater misses an
+    // empty surface (O(1) with a valid summary), so no empty() test here.
+    if (water != nullptr) {
         const float waterMax = result.hit.hit ? result.hit.t : tMax;
         const RayHit wh = raycastWater(*water, ray, waterMax);
         steps += wh.steps;

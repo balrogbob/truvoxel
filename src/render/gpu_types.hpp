@@ -33,7 +33,7 @@ const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "step
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
-// read by every voxel pass through its device address. 240 bytes.
+// read by every voxel pass through its device address. 288 bytes.
 struct FrameUniforms {
     vec3 cameraPosition;   // ray origin, tree space
     float tanHalfFovY;     // tan(vertical fov / 2)
@@ -381,7 +381,7 @@ struct CachePush {
 };
 static_assert(sizeof(CachePush) == 64);
 
-// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 576
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 672
 // when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
 struct GpuCacheRebuild {
     uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)

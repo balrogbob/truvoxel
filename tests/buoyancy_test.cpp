@@ -77,14 +77,16 @@ struct Setup {
     WaterSim sim{ivec2{384, 384}, 32, 32, waterSettings()};
     BuoyancyState state;
 
-    Setup() : scene(makeSettings()) {
+    // minCell: the smallest collision cell (physics::PhysicsSettings::minCellSize).
+    explicit Setup(uint32_t minCell = 4) : scene(makeSettings(minCell)) {
         world.fillBox(ivec3{0, 0, 0}, ivec3{1024, 4, 1024}, VoxelAttr{1, 0});
         sim.sampleGround(world, 0, 64);
         sim.fillToLevel(kLevel);
     }
-    static PhysicsSettings makeSettings() {
+    static PhysicsSettings makeSettings(uint32_t minCell) {
         PhysicsSettings s;
         s.bake = false;
+        s.minCellSize = minCell;
         return s;
     }
 
@@ -131,8 +133,7 @@ TV_TEST(Buoyancy_heavyCubeSinksAndRests) {
     TV_CHECK(std::fabs(s.scene.body(id)->linearVelocity.y) < 8.0f);
 }
 
-// The sleeper is the density 2.5 cube resting on the floor under the water (a floating cube does
-// not sleep, see above).
+// The sleeper is the density 2.5 cube resting on the floor under the water.
 TV_TEST(Buoyancy_sleepingBodyKeepsLoadAndWakesOnLevelChange) {
     Setup s;
     const uint32_t id = s.scene.addBody(makeCube(), kDropOrigin, {}, {}, 2.5f);
@@ -158,4 +159,48 @@ TV_TEST(Buoyancy_sleepingBodyKeepsLoadAndWakesOnLevelChange) {
     s.sim.fillToLevel(kLevel + 5.0f);
     applyBuoyancy(s.scene, s.sim, s.state, kDt, buoyancySettings());
     TV_CHECK(s.scene.body(id)->awake);
+}
+
+// A cube tilted 30 degrees about z in still water rights itself: its up axis (the local y axis)
+// ends within 10 degrees of world up, and it has stopped spinning. The density is 0.1, not 0.5:
+// a square-section float is upright-stable only when GM = a / (12 rho) - a (1 - rho) / 2 > 0,
+// i.e. rho < 0.21 (at 0.5, GM = -a / 12: a density 0.5 cube settles tilted by 45 degrees and
+// sleeps like that).
+TV_TEST(Buoyancy_tiltedFloatingCubeRightsItself) {
+    Setup s;
+    const uint32_t id = s.scene.addBody(makeCube(), kDropOrigin, {}, {}, 0.1f);
+    // Rotation about the centre of mass (the position is the centre of mass, kept).
+    s.scene.body(id)->orientation = tv::voxel::quatFromAxisAngle(vec3{0.0f, 0.0f, 1.0f},
+                                                                  30.0f * 3.14159265f / 180.0f);
+    for (int f = 0; f < 600; ++f)
+        s.frame();
+    const auto* b = s.scene.body(id);
+    const tv::physics::mat3 R = tv::physics::rotationMatrix(b->orientation);
+    const float upY = R.m[1][1]; // world y of the body's local up axis (R * (0, 1, 0))
+    TV_CHECK(upY > std::cos(10.0f * 3.14159265f / 180.0f));
+    TV_CHECK(tv::length(b->angularVelocity) < 0.5f);
+}
+
+// Bodies coarser than the water cells: a collision cell of 8 over water cells of 4 puts load on
+// every water cell under the body (a sample of 8 is split into four sub-cells of 4).
+TV_TEST(Buoyancy_coarseBodyLoadsEveryCellBelow) {
+    Setup s(8);
+    // Low enough to be half in the water: the bottom at y = 50, the level at 60.
+    const vec3 origin{448.0f, 50.0f, 448.0f};
+    const uint32_t id = s.scene.addBody(makeCube(), origin, {}, {}, 0.5f);
+    TV_REQUIRE(s.scene.body(id)->collision.cellSize == 8u);
+
+    BuoyancyStats stats;
+    applyBuoyancy(s.scene, s.sim, s.state, kDt, buoyancySettings(), &stats);
+    // The 16 x 16 footprint x, z in [448, 464) is water cells i, k in [16, 20).
+    for (uint32_t k = 16; k < 20; ++k)
+        for (uint32_t i = 16; i < 20; ++i)
+            TV_CHECK(s.sim.load(i, k) > 0.0f);
+    // The loads carry exactly the submerged volume (cell area 16 voxel^2).
+    double total = 0.0;
+    for (uint32_t k = 0; k < s.sim.depth(); ++k)
+        for (uint32_t i = 0; i < s.sim.width(); ++i)
+            total += double(s.sim.load(i, k)) * 16.0;
+    TV_CHECK(stats.submergedVolume > 0.0);
+    TV_CHECK(std::fabs(total - stats.submergedVolume) <= 1e-3 * stats.submergedVolume);
 }

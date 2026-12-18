@@ -15,6 +15,8 @@ namespace tv::voxel {
 // cell size float(1 << cellLog2), a power of two, so every division by c is exact. "float(n)"
 // of an int is exact below 2^24 (voxel coordinates are far below that).
 //
+//  Guards: width, depth > 0 and cells.size() >= width * depth (else miss); every component of
+//          origin and dir has |x| <= FLT_MAX (false for NaN and +-inf; else miss).
 //  Setup:  d[a] = |dir[a]| < 1e-30 ? 0 : dir[a];   inv[a] = d[a] != 0 ? 1 / d[a] : 0;  o = origin.
 //  Slab:   bmin = (float(ox), float(minY), float(oz)),
 //          bmax = (float(ox + W*c), float(maxY), float(oz + D*c)) (integer sums, then float).
@@ -33,19 +35,20 @@ namespace tv::voxel {
 //        hasPrev = false):
 //    for at most W + D + 2 cells:
 //      steps += 1; cell = cells[ix + W * iz]; wet = top > bottom (relative); bot = float(baseY
-//      + bottom), top = float(baseY + top) (absolute).
+//      + bottom), top = float(baseY + top) (absolute); y0 = o.y + d.y * t0.
 //      exit of this cell: for x (if d.x != 0): bx = ox + (ix + (sx > 0 ? 1 : 0)) * c,
 //          tX = (float(bx) - o.x) * inv.x; likewise tZ. stepX = d.x != 0 && (d.z == 0 || tX <= tZ).
 //          No x and no z step: last, t1 = tExit. Else tNext = stepX ? tX : tZ;
 //          tNext > tExit: last, t1 = tExit; otherwise t1 = tNext.
-//      side: if wet && enter >= 0: y0 = o.y + d.y * t0; if bot <= y0 <= top and not
+//      side: if wet && enter >= 0: if bot <= y0 <= top and not
 //          (hasPrev && prev wet && prevBot <= y0 < prevTop) -> hit (normal = -sign along enter,
 //          point p = o + d * t0, the voxel: x or z = first (sign > 0) / last voxel of the cell
 //          on the entered axis, the other horizontal coordinate floor(p) clamped to the cell,
 //          y = floor(y0) clamped to [bot, top - 1]).
-//      top:  else if wet && d.y < 0: tTop = (top - o.y) / d.y; if t0 <= tTop <= t1 -> hit
-//          (the lower bound is skipped for the first cell entered through the slab top plane)
-//          (point p = o + d * tTop; x, z = floor clamped to the cell; y = top - 1; normal +y).
+//      top:  if wet && d.y < 0: tTop = (top - o.y) / d.y; if (y0 >= top or the first cell
+//          entered through the slab top plane) and tTop < t0: tTop = t0; if t0 <= tTop <= t1
+//          -> hit (point p = o + d * tTop; x, z = floor clamped to the cell; y = top - 1;
+//          normal +y).
 //      if last: stop. Else step: prev = cell; if stepX { ix += sx; enter = 0; sign = sx; t0 = tX }
 //          else { iz += sz; enter = 1; sign = sz; t0 = tZ }; leave the grid: stop.
 // The hit: t (t0 or tTop), voxel and normal as above, attr = {material, 0}, steps = cells.
@@ -56,6 +59,8 @@ namespace tv::voxel {
 namespace {
 
 constexpr float kTinyDir = 1.0e-30f;
+// Largest finite float: |x| <= kFiniteMax is false for NaN and for +-inf.
+constexpr float kFiniteMax = std::numeric_limits<float>::max();
 
 bool wetCell(uint32_t c) { return (c >> 16) > (c & 0xFFFFu); }
 
@@ -119,18 +124,33 @@ int32_t clampFloor(float p, int32_t lo, int32_t hi) {
     return static_cast<int32_t>(f);
 }
 
+// The cached summary when valid (O(1)), else one scan.
+Summary summaryOf(const WaterSurface& w) {
+    if (w.summaryValid)
+        return Summary{!w.summaryEmpty, w.summaryMinY, w.summaryMaxY};
+    return summarize(w);
+}
+
 } // namespace
 
+void WaterSurface::updateSummary() {
+    const Summary s = summarize(*this);
+    summaryEmpty = !s.any;
+    summaryMinY = s.minY;
+    summaryMaxY = s.maxY;
+    summaryValid = true;
+}
+
 bool WaterSurface::empty() const {
-    return !summarize(*this).any;
+    return !summaryOf(*this).any;
 }
 
 int32_t WaterSurface::minY() const {
-    return summarize(*this).minY;
+    return summaryOf(*this).minY;
 }
 
 int32_t WaterSurface::maxY() const {
-    return summarize(*this).maxY;
+    return summaryOf(*this).maxY;
 }
 
 bool WaterSurface::cellAt(float x, float z, uint32_t& i, uint32_t& k) const {
@@ -164,7 +184,15 @@ RayHit raycastWater(const WaterSurface& water, const Ray& ray, float tMax) {
     RayHit miss;
     if (water.width == 0 || water.depth == 0)
         return miss;
-    const Summary sum = summarize(water);
+    // Short cells vector: miss (no read past its end). Non-finite ray: miss (NaN fails every
+    // comparison below, inf would give NaN slab times; both are rejected up front).
+    if (water.cells.size() < static_cast<size_t>(water.width) * water.depth)
+        return miss;
+    if (!(std::fabs(ray.origin.x) <= kFiniteMax && std::fabs(ray.origin.y) <= kFiniteMax &&
+          std::fabs(ray.origin.z) <= kFiniteMax && std::fabs(ray.direction.x) <= kFiniteMax &&
+          std::fabs(ray.direction.y) <= kFiniteMax && std::fabs(ray.direction.z) <= kFiniteMax))
+        return miss;
+    const Summary sum = summaryOf(water);
     if (!sum.any)
         return miss;
 
@@ -271,9 +299,11 @@ RayHit raycastWater(const WaterSurface& water, const Ray& ray, float tMax) {
             }
         }
 
+        // Height at t0 (used by the side and the top tests).
+        const float y0 = o[1] + d[1] * t0;
+
         // Side face (entered through x or z at t0).
         if (wet && enter >= 0) {
-            const float y0 = o[1] + d[1] * t0;
             if (bot <= y0 && y0 <= top) {
                 bool prevHolds = false;
                 if (hasPrev) {
@@ -309,14 +339,17 @@ RayHit raycastWater(const WaterSurface& water, const Ray& ray, float tMax) {
             }
         }
 
-        // Top face (ray going down onto the surface, inside this cell's time window). The first
-        // cell entered through the slab's top plane (entryAxis y, t0 = tEntry) has y(t0) = maxY
-        // >= top by definition, so tTop >= t0 holds mathematically; the lower bound is skipped
-        // there (the rounding of tEntry and tTop differ, so the test could drop a true hit).
+        // Top face (ray going down onto the surface, inside this cell's time window). When the
+        // ray is above the top at entry (y0 >= top, or the first cell entered through the slab's
+        // top plane, where y(tEntry) = maxY >= top), the top is crossed at t0 or later: a tTop
+        // rounded below t0 is taken as t0. So a ray the side test rejected (y0 > top) cannot also
+        // be rejected here by rounding alone.
         if (wet && d[1] < 0.0f) {
-            const float tTop = (top - o[1]) / d[1];
-            const bool fromAbove = it == 0 && entryAxis == 1;
-            if ((fromAbove || t0 <= tTop) && tTop <= t1) {
+            float tTop = (top - o[1]) / d[1];
+            const bool fromAbove = (it == 0 && entryAxis == 1) || y0 >= top;
+            if (fromAbove && tTop < t0)
+                tTop = t0;
+            if (t0 <= tTop && tTop <= t1) {
                 const float px2 = o[0] + d[0] * tTop;
                 const float pz2 = o[2] + d[2] * tTop;
                 RayHit h;
