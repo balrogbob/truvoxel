@@ -50,12 +50,20 @@ struct AppOptions {
     // Light cache (M6, render/light_cache.hpp): --cache on|off (default on; key F7 toggles),
     // --cache-entries N (power of two 65536..67108864), --cache-samples N (1..16, default 1),
     // --cache-detect on|off (change detection, default on), --cache-cap N (16..65535,
-    // default 512). The "cache" debug view is key 0 (--view cache).
+    // default 512), --cache-budget F (refresh paths per pixel, 0..4, default 0.5; 0 = every
+    // entry takes --cache-samples), --cache-footprint F (show converged faces up to F pixels
+    // wide, gather larger ones per pixel; 0..1e6, default 2; 0 gathers every pixel). The
+    // "cache" debug view is key 0 (--view cache).
     bool lightCache = true;
     uint32_t cacheEntries = 1u << 21;
     uint32_t cacheSamples = 1;
     bool cacheDetect = true;
     uint32_t cacheCap = 512;
+    float cacheBudget = 0.5f;
+    float cacheFootprint = 2.0f;
+    // --log-gpu-timings: at exit, log the GPU profiler's smoothed time of every pass and the
+    // total ("gpu: <pass> <ms>"; nothing when timestamps are unsupported).
+    bool logGpuTimings = false;
     // --temporal-check: forces the path view and TAA off; renders 16 frames with a still
     // camera, then moves it by 0.02 * scene size voxels along the camera's right vector and
     // turns it 1 degree (yaw +), renders frame 16 with the moved camera and captures it
@@ -94,7 +102,9 @@ struct AppOptions {
     //   checkCacheReference: the furnace scene against the analytic Le / (1 - a) (= 2 for
     //   world::kFurnace), every other scene against the M4 CPU reference rendered with
     //   kCacheReferenceBounces bounces and --pt-reference-spp M samples (default 128).
+    //   --cache-reference-tile T (2..16, default 8): the tile size of the image comparison.
     uint32_t cacheReference = 0;
+    uint32_t cacheReferenceTile = 8;
     // --cache-revisit-check: 48 still frames, capture the history ("before"); turn the camera
     //   yaw +180 degrees for 8 frames; turn it back to exactly the first camera; capture the
     //   first frame back ("after"); checkCacheRevisit. (--frames is fixed: 57.)
@@ -113,8 +123,9 @@ struct AppOptions {
     //   with seed 1, cache on with seed 2, cache off with seed 1, cache off with seed 2 (each
     //   change resets the cache and the history), capturing the history mean after each;
     //   relativeNoise of the two cache images and of the two plain images; passes if
-    //   noiseCache <= 0.9 * noisePlain (light_cache.hpp, relativeNoise). Logs both, their ratio and the wall-clock frame time
-    //   of each mode. (--frames is fixed: 4 * F.)
+    //   noiseCache <= 0.9 * noisePlain (light_cache.hpp, relativeNoise). Logs both, their ratio,
+    //   the wall-clock frame time of each mode and the equal-time figure of merit
+    //   noise^2 * ms for each (lower is better; logged, not tested). (--frames is fixed: 4 F.)
     uint32_t cacheNoiseCheck = 0;
     // --pt-reference N (16..65536): render N path-traced samples per pixel (forces the path
     // view and --spp N, denoise and TAA off, history cap at least N; render size at least 8x8;

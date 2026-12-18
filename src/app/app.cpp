@@ -111,6 +111,10 @@ constexpr float kCacheFurnaceValue = 2.0f;        // Le / (1 - a) for world::Fur
 constexpr uint32_t kCacheCapMin = 16;             // --cache-cap
 constexpr uint32_t kCacheCapMax = 65535;
 constexpr uint32_t kCacheSamplesMax = 16;         // --cache-samples
+constexpr double kCacheBudgetMax = 4.0;           // --cache-budget (refresh paths per pixel)
+constexpr double kCacheFootprintMax = 1e6;        // --cache-footprint (pixels across)
+constexpr uint32_t kCacheReferenceTileMin = 2;    // --cache-reference-tile
+constexpr uint32_t kCacheReferenceTileMax = 16;
 
 // The keys of the debug views, in view order: 1..9 then 0 (view 9 = cache).
 constexpr std::array<Key, kDebugViewCount> kViewKeys = {
@@ -203,6 +207,10 @@ void printUsage(std::FILE* out) {
                  "  --cache-samples N  refresh samples per cache entry per frame, 1..16 (default 1)\n"
                  "  --cache-detect on|off  change detection on the cache entries (default on)\n"
                  "  --cache-cap N      effective samples per cache entry, 16..65535 (default 512)\n"
+                 "  --cache-budget F   refresh paths per pixel, 0..4 (default 0.5); 0 gives every entry\n"
+                 "                     --cache-samples\n"
+                 "  --cache-footprint F  show converged faces up to F pixels across, 0..1000000\n"
+                 "                     (default 2); wider faces are gathered per pixel; 0 gathers all\n"
                  "  --pt-reference N   path-trace N spp (implies --view path, --spp N, --denoise off, --taa\n"
                  "                     off and a history cap of at least N), then compare the accumulation\n"
                  "                     with the CPU reference and exit 1 on failure; 16..%u. The first 3\n"
@@ -243,6 +251,10 @@ void printUsage(std::FILE* out) {
                  "                     relative noise of the two cached and of the two plain phases; passes\n"
                  "                     if the cached noise is at most 0.9 of the plain noise; F 8..256;\n"
                  "                     --frames is 4 F\n"
+                 "  --cache-reference-tile T  tile size of the --cache-reference image comparison,\n"
+                 "                     2..16 (default 8); needs --cache-reference\n"
+                 "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
+                 "                     (nothing when timestamps are not supported)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check and the\n"
                  "                     --cache-* checks are mutually exclusive\n"
                  "  --help             print this message and exit\n",
@@ -483,9 +495,10 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                 std::snprintf(droppedText, sizeof droppedText, "  dropped visible %u carry %u",
                               o.cache.visibleDropped, o.cache.carryDropped);
             text.print(1, row++, DebugText::Green,
-                       "light cache: %u / %u live  visible %u  resets %u  insert failures %u  "
+                       "light cache: %u / %u live  visible %u  spe %u  resets %u  insert failures %u  "
                        "rebuilds %u  (detect %s, F7)%s",
-                       o.cache.liveCount, o.cache.capacity, o.cache.visibleCount, o.cache.resets,
+                       o.cache.liveCount, o.cache.capacity, o.cache.visibleCount,
+                       o.cache.samplesPerEntry, o.cache.resets,
                        o.cache.insertFailed, o.cache.rebuilds, o.cacheDetect ? "on" : "off",
                        droppedText);
         }
@@ -849,7 +862,8 @@ bool runCacheReference(const AppOptions& options, const voxel::VoxelTree& tree,
     CacheReferenceResult result;
     if (furnace) {
         result = checkCacheReference(visibilityReadback.extent().width, texels, history, nullptr,
-                                     vec3(kCacheFurnaceValue, kCacheFurnaceValue, kCacheFurnaceValue));
+                                     vec3(kCacheFurnaceValue, kCacheFurnaceValue, kCacheFurnaceValue),
+                                     options.cacheReferenceTile);
         TV_LOG_INFO("cache-reference: %u frames, analytic value %.4f (Le / (1 - a))", options.frames,
                     static_cast<double>(kCacheFurnaceValue));
     } else {
@@ -868,7 +882,7 @@ bool runCacheReference(const AppOptions& options, const voxel::VoxelTree& tree,
                     options.frames, reference.samples, kCacheReferenceBounces,
                     static_cast<unsigned>(kPtReferenceSeed), cpuSeconds);
         result = checkCacheReference(visibilityReadback.extent().width, texels, history,
-                                     &reference.mean, vec3(0.0f, 0.0f, 0.0f));
+                                     &reference.mean, vec3(0.0f, 0.0f, 0.0f), options.cacheReferenceTile);
     }
 
     const double hitPixels = static_cast<double>(result.hitPixels);
@@ -880,9 +894,10 @@ bool runCacheReference(const AppOptions& options, const voxel::VoxelTree& tree,
         TV_LOG_INFO("cache-reference: z-test failures %llu",
                     static_cast<unsigned long long>(result.failedZ));
     } else {
-        TV_LOG_INFO("cache-reference: relative bias r %.4f g %.4f b %.4f (limit 0.03), tile RMSE %.4f "
-                    "(limit 0.05)",
-                    result.bias[0], result.bias[1], result.bias[2], result.tileRmse);
+        TV_LOG_INFO("cache-reference: relative bias r %.4f g %.4f b %.4f (limit 0.03), %u x %u tile RMSE "
+                    "%.4f (limit 0.05)",
+                    result.bias[0], result.bias[1], result.bias[2], options.cacheReferenceTile,
+                    options.cacheReferenceTile, result.tileRmse);
     }
     if (!result.failure.empty()) TV_LOG_ERROR("cache-reference: %s", result.failure.c_str());
     const bool passed = result.passed();
@@ -1028,6 +1043,12 @@ bool runCacheNoise(const AppOptions& options, const std::vector<CacheNoisePhase>
                 options.cacheNoiseCheck, noiseCache, kCacheNoiseSeeds[0], kCacheNoiseSeeds[1],
                 noisePlain, kCacheNoiseSeeds[0], kCacheNoiseSeeds[1]);
     TV_LOG_INFO("cache-noise: ratio %.4f (limit 0.9)", noisePlain > 0.0 ? noiseCache / noisePlain : 0.0);
+    // Equal-time figure of merit per mode: noise^2 times the mean wall-clock ms of its two seeds
+    // (lower is better; logged, not tested, since lavapipe timings do not represent GPUs).
+    const double msCache = 0.5 * (phases[0].msPerFrame + phases[1].msPerFrame);
+    const double msPlain = 0.5 * (phases[2].msPerFrame + phases[3].msPerFrame);
+    TV_LOG_INFO("cache-noise: equal-time noise^2*ms cache %.4f, plain %.4f",
+                noiseCache * noiseCache * msCache, noisePlain * noisePlain * msPlain);
     TV_LOG_INFO("cache-noise: wall clock per frame: cache seed %u %.3f ms, seed %u %.3f ms; plain seed "
                 "%u %.3f ms, seed %u %.3f ms (not a GPU timing on every driver)",
                 kCacheNoiseSeeds[0], phases[0].msPerFrame, kCacheNoiseSeeds[1], phases[1].msPerFrame,
@@ -1042,6 +1063,7 @@ AppOptions parseOptions(int argc, char** argv) {
     AppOptions opts; // validation defaults to kDefaultValidation (on in debug builds)
     bool framesGiven = false;
     bool ratioGiven = false;
+    bool tileGiven = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -1166,6 +1188,15 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.cacheDetect = parseOnOff(arg, takeValue(argc, argv, i));
         } else if (std::strcmp(arg, "--cache-cap") == 0) {
             opts.cacheCap = parseUnsigned(arg, takeValue(argc, argv, i), kCacheCapMin, kCacheCapMax);
+        } else if (std::strcmp(arg, "--cache-budget") == 0) {
+            opts.cacheBudget = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), 0.0, kCacheBudgetMax));
+        } else if (std::strcmp(arg, "--cache-footprint") == 0) {
+            opts.cacheFootprint = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), 0.0, kCacheFootprintMax));
+        } else if (std::strcmp(arg, "--cache-reference-tile") == 0) {
+            opts.cacheReferenceTile = parseUnsigned(arg, takeValue(argc, argv, i), kCacheReferenceTileMin, kCacheReferenceTileMax);
+            tileGiven = true;
+        } else if (std::strcmp(arg, "--log-gpu-timings") == 0) {
+            opts.logGpuTimings = true;
         } else if (std::strcmp(arg, "--cache-reference") == 0) {
             opts.cacheReference = parseUnsigned(arg, takeValue(argc, argv, i), kCacheRefMinFrames, kCacheRefMaxFrames);
         } else if (std::strcmp(arg, "--cache-revisit-check") == 0) {
@@ -1191,6 +1222,8 @@ AppOptions parseOptions(int argc, char** argv) {
                    "--cache-* checks are mutually exclusive");
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
+    if (tileGiven && opts.cacheReference == 0)
+        usageError("--cache-reference-tile requires --cache-reference");
     if (opts.ptReferenceSpp != 0 && opts.ptReference == 0 && opts.denoiseCheck == 0 &&
         opts.cacheReference == 0 && !opts.cacheShadowCheck && opts.cacheNoiseCheck == 0)
         usageError("--pt-reference-spp requires --pt-reference, --denoise-check, --cache-reference, "
@@ -1646,6 +1679,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         params.pathTrace.cacheSamples = options.cacheSamples;
         params.pathTrace.cacheDetect = options.cacheDetect;
         params.pathTrace.cacheCap = options.cacheCap;
+        params.pathTrace.cacheBudget = options.cacheBudget;
+        params.pathTrace.cacheShowFootprint = options.cacheFootprint;
         if (cacheNoising) params.pathTrace.seed = kCacheNoiseSeeds[noisePhase % 2];
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
@@ -1849,6 +1884,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
     // The last frame is complete once the device is idle; then the readbacks can be read.
     context.waitIdle();
+    if (options.logGpuTimings && profiler.supported()) {
+        TV_LOG_INFO("gpu: total %.3f ms", profiler.totalMs());
+        for (const GpuTiming& timing : profiler.timings())
+            TV_LOG_INFO("gpu: %*s%s %.3f ms", static_cast<int>(2 * timing.depth), "", timing.name.c_str(),
+                        timing.smoothedMs);
+    }
     if (verifying || screenshotting) {
         if (!lastFrameRecorded) {
             TV_LOG_ERROR("verify/screenshot: the last frame was not rendered");

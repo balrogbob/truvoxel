@@ -67,8 +67,9 @@
 // two recreated with the render size; that alone is not a reset). All are imported into each
 // cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
 // frames in flight are ordered by the graph like the M5 history.
-// GpuCacheParams (80 bytes) of the frame is written at offset 384 of the slot's uniform
-// buffer; GpuCacheRebuild wherever the renderer keeps it. Counters: 80 bytes, indirect
+// GpuCacheParams (96 bytes) of the frame is written at offset 384 of the slot's uniform
+// buffer (budget = cacheBudget, showFootprint = cacheShowFootprint); GpuCacheRebuild after
+// it (480). Counters: 96 bytes, indirect
 // arguments at 16 (visible), 28 (background), 60 (carry).
 // backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).
 // Cache resets and eviction: render/light_cache.hpp. The cache view needs the cache on (it
@@ -131,6 +132,9 @@ struct PathTraceSettings {
     bool cacheDetect = true;                  // change detection
     uint32_t cacheEntries = 1u << 21;         // table capacity, power of two, 2^16..2^26
     uint32_t cacheBackground = 0;             // background refreshes per frame (0 = auto)
+    float cacheBudget = 0.5f;                 // refresh paths per pixel, 0..4 (0 = samples only)
+    float cacheShowFootprint = 2.0f;          // show faces up to this many pixels wide, 0..1e6
+                                              // (0: gather every pixel; neither resets)
 };
 
 struct VoxelFrameParams {
@@ -156,6 +160,7 @@ struct LightCacheStats {
     uint32_t resets = 0;
     uint32_t visibleDropped = 0;
     uint32_t carryDropped = 0;
+    uint32_t samplesPerEntry = 0; // refresh samples per visible / carry entry
     uint32_t rebuilds = 0;       // total since the cache was created
     uint32_t maxAge = 0;         // current eviction age
 };

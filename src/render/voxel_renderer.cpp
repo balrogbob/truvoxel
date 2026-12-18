@@ -43,9 +43,9 @@ constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache
 // Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
 // cache parameters of the frame and the rebuild target.
 constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                  // 384
-constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 464
-constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);    // 496
-static_assert(kCacheParamsOffset == 384 && kCacheRebuildOffset == 464 && kUniformBytes == 496);
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 480
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);    // 512
+static_assert(kCacheParamsOffset == 384 && kCacheRebuildOffset == 480 && kUniformBytes == 512);
 constexpr uint32_t kCacheGroupSize = 64;        // 1D cache passes (see light_cache.hpp)
 constexpr uint64_t kCacheMinBackground = 256;   // backgroundMax = max(this, pixels / 16)
 constexpr uint64_t kCacheSmallTableSpacing = 8; // frames between rebuilds of a too-small table
@@ -58,6 +58,12 @@ static_assert(kVisibleDispatchOffset == 16 && kBackgroundDispatchOffset == 28 &&
 // Floats per pixel in a GpuHistory: mean.xyz, lum2, n (checked against the struct size).
 constexpr size_t kHistoryFloats = 5;
 static_assert(sizeof(GpuHistory) == kHistoryFloats * sizeof(float));
+
+// A cache setting clamped to its range; NaN gives the default (infinities clamp to the range).
+float clampCacheSetting(float value, float lo, float hi, float fallback) {
+    if (std::isnan(value)) return fallback;
+    return std::clamp(value, lo, hi);
+}
 
 // Half float (binary16) bits to float, for the packed TAA history readback.
 float halfBitsToFloat(uint32_t h) {
@@ -197,6 +203,7 @@ LightCacheStats decodeCacheStats(const GpuCacheCounters& counters, uint64_t fram
     out.resets = counters.resets;
     out.visibleDropped = counters.visibleDropped;
     out.carryDropped = counters.carryDropped;
+    out.samplesPerEntry = counters.samplesPerEntry;
     out.rebuilds = rebuilds;
     out.maxAge = maxAge;
     return out;
@@ -720,6 +727,9 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         cacheParams.flags = pt.cacheDetect ? kCacheDetect : 0u;
         cacheParams.cap = static_cast<float>(cacheCap);
         cacheParams.samples = cacheSamples;
+        // Not part of the reset key: changing either setting takes effect the next frame.
+        cacheParams.budget = clampCacheSetting(pt.cacheBudget, 0.0f, 4.0f, 0.5f);
+        cacheParams.showFootprint = clampCacheSetting(pt.cacheShowFootprint, 0.0f, 1e6f, 2.0f);
         cacheParams.backgroundMax = static_cast<uint32_t>(backgroundMax);
         cacheParams.frameLo = static_cast<uint32_t>(m_frameNumber + 1); // never 0 (see gpu_types.hpp)
         cacheParams.carryIn = m_cacheCarry[1u - carryOut].address;

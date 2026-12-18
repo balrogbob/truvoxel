@@ -175,7 +175,12 @@ void main() {
                 TvCacheEntryRef entries = TvCacheEntryRef(cp.p.entries);
                 tvCacheUseVisible(cp, uint(slot), wh);
                 entry = entries.e[slot];
-                if (floor(entry.n) >= kCacheShowSamples) {
+                // Span: the face's width on screen in pixels (light_cache.hpp, "Pixels"). A
+                // non-positive depth counts as a gathered face.
+                const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
+                const float z = dot(hp - f.cameraPosition, f.cameraForward);
+                const float span = z > 0.0 ? float(f.height) / (2.0 * f.tanHalfFovY * z) : 1e30;
+                if (floor(entry.n) >= kCacheShowSamples && span <= cp.p.showFootprint) {
                     const TvHistory shown = tvCacheDisplayHistory(Le, entry, pc.historyCap);
                     TvHistoryRef(pc.historyCur).h[i] = shown;
                     imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(shown.mean), 1.0));
@@ -193,6 +198,11 @@ void main() {
     TvHistory h = TvHistory(vec3(0.0), 0.0, 0.0);
     if (haveHistory) {
         h = gatherHistory(pixel, f, vis);
+    }
+    // A gather pixel with no history of its own starts from the face's value with the weight of
+    // kCacheSeedSamples samples (per-pixel detail then fades in over a few frames).
+    if (haveEntry && h.n == 0.0 && floor(entry.n) >= kCacheReadSamples) {
+        h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
     }
     // A pixel never trusts its own history more than the face's entry: history gathered from
     // an older light must not outlast the entry that was cut for it.

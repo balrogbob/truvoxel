@@ -12,8 +12,7 @@ namespace tv {
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-constexpr uint64_t kTileSize = 8;
-constexpr uint32_t kTileMinHits = 32;
+constexpr uint64_t kRevisitTile = 8;
 constexpr uint64_t kRegionMinPixels = 64;
 constexpr double kShowFraction = 0.95;
 constexpr double kTileLimit = 0.05;
@@ -47,21 +46,25 @@ bool showsCache(const GpuHistory& h) {
     return std::floor(h.n) >= kCacheShowSamples;
 }
 
-// Relative RMSE of the 8x8-tile means of a against those of b, over the pixels with mask set.
-// Only tiles with at least kTileMinHits masked pixels count (partial tiles at the border are
+// Relative RMSE of the tile x tile means of a against those of b, over the pixels with mask set.
+// Only tiles with at least half their pixels masked count (partial tiles at the border are
 // skipped). Returns NaN if no tile counts; non-finite values propagate to NaN or inf.
-double tileRelativeRmse(uint64_t width, uint64_t height, const std::vector<uint8_t>& mask,
-                        const std::vector<double>& a, const std::vector<double>& b) {
+double tileRelativeRmse(uint64_t width, uint64_t height, uint64_t tile,
+                        const std::vector<uint8_t>& mask, const std::vector<double>& a,
+                        const std::vector<double>& b) {
+    if (tile == 0)
+        return kNaN;
+    const uint64_t tilePixels = tile * tile;
     double sumSq = 0.0;
     double sumB = 0.0;
     uint64_t tiles = 0;
-    for (uint64_t ty = 0; ty + kTileSize <= height; ty += kTileSize) {
-        for (uint64_t tx = 0; tx + kTileSize <= width; tx += kTileSize) {
+    for (uint64_t ty = 0; ty + tile <= height; ty += tile) {
+        for (uint64_t tx = 0; tx + tile <= width; tx += tile) {
             double sa = 0.0;
             double sb = 0.0;
-            uint32_t count = 0;
-            for (uint64_t y = ty; y < ty + kTileSize; ++y) {
-                for (uint64_t x = tx; x < tx + kTileSize; ++x) {
+            uint64_t count = 0;
+            for (uint64_t y = ty; y < ty + tile; ++y) {
+                for (uint64_t x = tx; x < tx + tile; ++x) {
                     const size_t i = static_cast<size_t>(y * width + x);
                     if (!mask[i])
                         continue;
@@ -70,7 +73,7 @@ double tileRelativeRmse(uint64_t width, uint64_t height, const std::vector<uint8
                     ++count;
                 }
             }
-            if (count < kTileMinHits)
+            if (2 * count < tilePixels)
                 continue;
             const double ma = sa / static_cast<double>(count);
             const double mb = sb / static_cast<double>(count);
@@ -229,7 +232,8 @@ GpuHistory cacheDisplayHistory(vec3 emission, const GpuCacheEntry& entry, float 
 
 CacheReferenceResult checkCacheReference(uint32_t width, const std::vector<VisibilityTexel>& texels,
                                          const std::vector<GpuHistory>& history,
-                                         const std::vector<vec3>* reference, vec3 analytic) {
+                                         const std::vector<vec3>* reference, vec3 analytic,
+                                         uint32_t tile) {
     CacheReferenceResult r;
     const size_t n = texels.size();
     const size_t refSize = reference ? reference->size() : n;
@@ -350,12 +354,12 @@ CacheReferenceResult checkCacheReference(uint32_t width, const std::vector<Visib
         r.tileRmse = kNaN;
         addFailure(r.failure, fmt("image of %zu pixels is not a multiple of width %u", n, width));
     } else {
-        r.tileRmse = tileRelativeRmse(width, n / width, mask, lumShown, lumRef);
+        r.tileRmse = tileRelativeRmse(width, n / width, tile, mask, lumShown, lumRef);
         if (!(r.tileRmse <= kTileLimit))
             addFailure(r.failure,
-                       fmt("8x8 tile RMSE %g (limit 0.05; NaN: no tile with %u hit pixels or "
-                           "non-finite values)",
-                           r.tileRmse, kTileMinHits));
+                       fmt("%llux%llu tile RMSE %g (limit 0.05; NaN: no tile with half its pixels "
+                           "hit, or non-finite values)",
+                           static_cast<ull>(tile), static_cast<ull>(tile), r.tileRmse));
     }
     return r;
 }
@@ -378,7 +382,7 @@ CacheRevisitResult checkCacheRevisit(uint32_t width, const std::vector<Visibilit
             continue;
         mask[i] = 1;
         ++r.hitPixels;
-        if (showsCache(after[i]))
+        if (std::floor(after[i].n) >= kCacheSeedSamples)
             ++r.showing;
         lumAfter[i] = static_cast<double>(pt::luminance(after[i].mean));
         lumBefore[i] = static_cast<double>(pt::luminance(before[i].mean));
@@ -398,12 +402,12 @@ CacheRevisitResult checkCacheRevisit(uint32_t width, const std::vector<Visibilit
         r.tileRmse = kNaN;
         addFailure(r.failure, fmt("image of %zu pixels is not a multiple of width %u", n, width));
     } else {
-        r.tileRmse = tileRelativeRmse(width, n / width, mask, lumAfter, lumBefore);
+        r.tileRmse = tileRelativeRmse(width, n / width, kRevisitTile, mask, lumAfter, lumBefore);
         if (!(r.tileRmse <= kTileLimit))
             addFailure(r.failure,
                        fmt("8x8 tile RMSE of the revisit against the converged view %g (limit "
-                           "0.05; NaN: no tile with %u hit pixels or non-finite values)",
-                           r.tileRmse, kTileMinHits));
+                           "0.05; NaN: no tile with half its pixels hit, or non-finite values)",
+                           r.tileRmse));
     }
     return r;
 }

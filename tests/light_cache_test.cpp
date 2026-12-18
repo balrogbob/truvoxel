@@ -680,6 +680,60 @@ TV_TEST(light_cache_reference_image_fails_on_tile_rmse) {
     TV_CHECK(r.failure.find("bias") == std::string::npos);
 }
 
+// Tile size of the image comparison: a 2x2 checker of 0.55 / 0.45 has zero mean bias and 10%
+// error per 2x2 tile, and averages out in 8x8 tiles.
+TV_TEST(light_cache_reference_image_tile_size_two_and_four) {
+    for (uint32_t block : {2u, 4u}) {
+        FlatScene s;
+        for (uint32_t y = 0; y < kSide; ++y) {
+            for (uint32_t x = 0; x < kSide; ++x) {
+                const bool even = ((x / block) + (y / block)) % 2 == 0;
+                s.history[y * kSide + x].mean = vec3(even ? 0.55f : 0.45f);
+            }
+        }
+        const tv::CacheReferenceResult fine = tv::checkCacheReference(
+            sideOf(s.texels.size()), s.texels, s.history, &s.reference, vec3(0.0f), block);
+        TV_CHECK(!fine.passed());
+        TV_CHECK(fine.tileRmse > 0.05);
+        TV_CHECK(fine.failure.find("tile RMSE") != std::string::npos);
+        const tv::CacheReferenceResult coarse =
+            tv::checkCacheReference(sideOf(s.texels.size()), s.texels, s.history, &s.reference, vec3(0.0f));
+        TV_CHECK(coarse.passed());
+        TV_CHECK(std::fabs(coarse.tileRmse) < 1e-6);
+    }
+}
+
+// A tile counts when at least half its pixels are hits: tiles of 32 hits are compared, tiles of
+// 31 are skipped. The bias is zero in both cases (+0.2 and -0.2 tiles).
+TV_TEST(light_cache_reference_tile_counts_from_half_its_pixels) {
+    for (int extraMisses = 0; extraMisses <= 1; ++extraMisses) {
+        FlatScene s;
+        for (uint32_t y = 4; y < 8; ++y) {
+            for (uint32_t x = 0; x < kSide; ++x)
+                s.texels[y * kSide + x] = missTexel();
+        }
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t x = 0; x < 8; ++x)
+                s.history[y * kSide + x].mean = vec3(0.7f);
+            for (uint32_t x = 8; x < kSide; ++x)
+                s.history[y * kSide + x].mean = vec3(0.3f);
+        }
+        if (extraMisses != 0) {
+            s.texels[3 * kSide + 7] = missTexel();
+            s.texels[3 * kSide + 15] = missTexel();
+        }
+        const tv::CacheReferenceResult r =
+            tv::checkCacheReference(sideOf(s.texels.size()), s.texels, s.history, &s.reference, vec3(0.0f));
+        if (extraMisses == 0) {
+            TV_CHECK(!r.passed());
+            TV_CHECK(r.tileRmse > 0.05);
+            TV_CHECK(r.failure.find("bias") == std::string::npos);
+        } else {
+            TV_CHECK(r.passed());
+        }
+    }
+}
+
 TV_TEST(light_cache_reference_image_nan_fails) {
     FlatScene s;
     s.history[37].mean = vec3(kNaNf, 0.5f, 0.5f);
@@ -729,6 +783,30 @@ TV_TEST(light_cache_revisit_fails_on_tile_rmse) {
     const tv::CacheRevisitResult r = tv::checkCacheRevisit(sideOf(s.texels.size()), s.texels, s.history, after);
     TV_CHECK(!r.passed());
     TV_CHECK(r.tileRmse > 0.05);
+}
+
+// The revisit counts cache-backed pixels from kCacheSeedSamples on (a gather pixel seeded from its
+// entry), not only from kCacheShowSamples.
+TV_TEST(light_cache_revisit_counts_seeded_pixels) {
+    const FlatScene s;
+    std::vector<GpuHistory> after = s.history;
+    for (GpuHistory& h : after)
+        h.n = tv::kCacheSeedSamples;
+    const tv::CacheRevisitResult seeded = tv::checkCacheRevisit(sideOf(s.texels.size()), s.texels, s.history, after);
+    TV_CHECK(seeded.passed());
+    TV_CHECK_EQ(seeded.showing, 256u);
+
+    for (GpuHistory& h : after)
+        h.n = tv::kCacheShowSamples - 1.0f; // seeded, but below the show threshold
+    const tv::CacheRevisitResult below = tv::checkCacheRevisit(sideOf(s.texels.size()), s.texels, s.history, after);
+    TV_CHECK(below.passed());
+    TV_CHECK_EQ(below.showing, 256u);
+
+    for (GpuHistory& h : after)
+        h.n = tv::kCacheSeedSamples - 1.0f; // not cache-backed
+    const tv::CacheRevisitResult unseeded = tv::checkCacheRevisit(sideOf(s.texels.size()), s.texels, s.history, after);
+    TV_CHECK(!unseeded.passed());
+    TV_CHECK_EQ(unseeded.showing, 0u);
 }
 
 TV_TEST(light_cache_revisit_nan_fails) {

@@ -13,6 +13,7 @@
 
 #include "common/bindless.glsl"
 #include "common/camera.glsl"
+#include "common/reproject.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -221,8 +222,15 @@ void main() {
             colour = vec3(1.0, 0.0, 1.0);
             break;
         }
-        const float cap = TvCacheParamsRef(pc.cache).p.cap;
-        colour = heatRamp(cap > 0.0 ? n / cap : 0.0);
+        const TvCacheParams cp = TvCacheParamsRef(pc.cache).p;
+        colour = heatRamp(cp.cap > 0.0 ? n / cp.cap : 0.0);
+        // Gathered faces (wider than showFootprint pixels, same span as pathtrace.comp) at half
+        // brightness.
+        const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
+        const float z = dot(hp - f.cameraPosition, f.cameraForward);
+        const float span = z > 0.0 ? float(f.height) / (2.0 * f.tanHalfFovY * z) : 1e30;
+        if (span > cp.showFootprint)
+            colour *= 0.5;
         break;
     }
     case TV_VIEW_VOXEL_ID:

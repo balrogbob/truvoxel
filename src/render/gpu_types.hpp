@@ -25,7 +25,8 @@ enum class DebugView : uint32_t {
     History = 8,    // path-traced history length per pixel: n / historyCap as a heat map
                     // (0 blue .. cap red; misses black)
     Cache = 9,      // light cache (M6) per pixel: the hit face's entry n / cacheCap as a heat
-                    // map (0 blue .. cap red); magenta: no entry; misses black
+                    // map (0 blue .. cap red), at half brightness where the face is gathered
+                    // (wider than showFootprint pixels); magenta: no entry; misses black
 };
 inline constexpr uint32_t kDebugViewCount = 10;
 const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path", "history", "cache"
@@ -243,7 +244,7 @@ struct GpuCacheResult {
 };
 static_assert(sizeof(GpuCacheResult) == 24);
 
-// GPU-written counters (persistent, GpuOnly, also the indirect dispatch arguments). 80 bytes.
+// GPU-written counters (persistent, GpuOnly, also the indirect dispatch arguments). 96 bytes.
 // Indirect argument offsets: visibleDispatch 16, backgroundDispatch 28, carryDispatch 60.
 struct GpuCacheCounters {
     uint32_t liveCount;          // entries in the live list (= occupied slots)
@@ -262,12 +263,15 @@ struct GpuCacheCounters {
     uint32_t carryDispatch[3];   // cache_args: (ceil(carryCount / 64), 1, 1)
     uint32_t visibleDropped;     // visible-list appends dropped this frame (list full)
     uint32_t carryDropped;       // carry-list appends dropped this frame (list full)
+    uint32_t samplesPerEntry;    // cache_args: refresh samples per visible / carry entry this
+                                 // frame (light_cache.hpp, the refresh budget)
+    uint32_t reserved[3];
 };
-static_assert(sizeof(GpuCacheCounters) == 80);
+static_assert(sizeof(GpuCacheCounters) == 96);
 static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
 
 // Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
-// the two FrameUniforms (offset 384). 80 bytes.
+// the two FrameUniforms (offset 384). 96 bytes.
 struct GpuCacheParams {
     uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
     uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order
@@ -284,8 +288,13 @@ struct GpuCacheParams {
     uint64_t carryIn;      // uint32_t[4 * width * height]: slots read by last frame's refresh
                            // (refreshed this frame, mode 2)
     uint64_t carryOut;     // uint32_t[4 * width * height]: slots read by this frame's refresh
+    float budget;          // refresh paths per pixel for visible and carry entries (0: off,
+                           // every entry takes `samples`)
+    float showFootprint;   // a converged face is shown when it spans at most this many pixels
+                           // on screen, else gathered per pixel
+    uint32_t reserved[2];
 };
-static_assert(sizeof(GpuCacheParams) == 80);
+static_assert(sizeof(GpuCacheParams) == 96);
 inline constexpr uint32_t kCacheDetect = 1u; // change detection on (render/light_cache.hpp)
 
 // Push constants of the cache passes (shaders/cache_*.comp). 64 bytes.
@@ -302,7 +311,7 @@ struct CachePush {
 };
 static_assert(sizeof(CachePush) == 64);
 
-// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 464
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 480
 // when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
 struct GpuCacheRebuild {
     uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)

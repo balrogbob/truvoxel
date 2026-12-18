@@ -59,4 +59,16 @@ void main() {
     counters.carryDispatch[0] = (carry + 63u) / 64u;
     counters.carryDispatch[1] = 1u;
     counters.carryDispatch[2] = 1u;
+
+    // Refresh samples per visible / carry entry (light_cache.hpp, "cache_args"): the budget
+    // spread over the entries the image uses, clamped to [samples, kCacheMaxSamplesPerEntry].
+    const uint samples = cp.p.samples;
+    if (cp.p.budget > 0.0) {
+        const float wh = float(f.width * f.height);
+        const float users = float(max(1u, visible + carry));
+        const uint share = uint(floor(cp.p.budget * wh / users));
+        counters.samplesPerEntry = max(samples, min(share, kCacheMaxSamplesPerEntry));
+    } else {
+        counters.samplesPerEntry = samples;
+    }
 }

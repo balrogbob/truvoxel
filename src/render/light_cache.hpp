@@ -10,7 +10,10 @@
 //   Lr(e) = E over u, v uniform in [0, 1) of facePathSample(x, f, point(u, v))
 // where facePathSample is the M4 bounce loop (pt_common.hpp) started at depth 1 on that face,
 // with one change: bounce hits may end at a cached face (below). A pixel whose hit face has a
-// converged entry shows Le + Lr(e) without tracing anything.
+// converged entry and is small on screen (at most showFootprint pixels across) shows
+// Le + Lr(e) without tracing anything; a larger face is gathered per pixel (a path whose
+// bounces end at cached faces), so faces many pixels wide keep per-pixel detail (direct
+// light, contact shadows) instead of one flat, slightly noisy value per face.
 //
 // Keys and table. key = cacheKey(voxel, face) (gpu_types.hpp, never 0). Open addressing in a
 // power-of-two table of GpuCacheEntry, slot sequence (cacheHash(key) + i) & mask for
@@ -35,6 +38,12 @@
 //   "cache_begin" (1 thread): visibleCount = insertFailed = resets = 0.
 //   "pathtrace" (kPtLightCache; pathtrace.comp, see "Pixels")
 //   "cache_args" (1 thread): visible: (ceil(min(visibleCount, w*h) / 64), 1, 1);
+//     samplesPerEntry (after carryCount below): budget = params.budget; if budget > 0:
+//       clamp(floor(budget * w*h / max(1, min(visibleCount, w*h) + carryCount)),
+//             params.samples, kCacheMaxSamplesPerEntry); else params.samples.
+//     (The refresh spends about budget paths per pixel on the faces the image uses: with
+//     faces many pixels wide, few entries share the budget and each converges faster; with
+//     faces of a pixel or less it stays at params.samples.)
 //     carry: carryCount = min(carryNext, 4*w*h) (last frame's appends); carryNext = 0;
 //     carryDispatch = (ceil(carryCount / 64), 1, 1);
 //     background: live = liveCount; count = min(backgroundMax, live);
@@ -58,13 +67,25 @@
 //     visibleCount, 1); if i < w*h: visibleList[i] = slot; else (list full) the tag is
 //     restored: atomicCompSwap(lastSeen, frameLo, old), atomicAdd(visibleDropped, 1)   (each entry listed once per frame: only the thread
 //     that changed lastSeen appends; a new entry's lastSeen is 0)
-//   if entry.n >= kCacheShowSamples: the pixel shows the cache and traces nothing:
+//   span = height / (2 * tanHalfFovY * z), z = dot(hitPoint - cameraPosition, cameraForward)
+//     (hitPoint = camera ray origin + dir * texel t, as tvHitPoint; voxel units, so span is
+//     about the face's width on screen in pixels; obliquity ignored).
+//   if floor(entry.n) >= kCacheShowSamples and span <= params.showFootprint: the pixel shows
+//   the cache and traces nothing:
 //     c = Le(m) + entry.mean; write GpuHistory {mean = c,
 //       lum2 = (lum(Le) + lum(entry.mean))^2 + entry.var, n = min(floor(entry.n),
 //       historyCap)} to historyCur and c (tvHalfSafe) to the output image.
 //     (Second moment of Le + X with luminance linear; the denoiser's variance n then comes
 //     from the cache.)
-//   otherwise the M5 per-pixel path: gather history, then if the gathered n > entry.n
+//   otherwise the gather path (M5 per-pixel path): gather history; if no history was gathered
+//   (h.n == 0) and floor(entry.n) >= kCacheReadSamples, seed it: h = cacheDisplayHistory(Le,
+//   entry, kCacheSeedSamples) (a revisited or newly seen large face starts at its converged
+//   face value with the weight of min(floor(entry.n), kCacheSeedSamples) samples, then the
+//   pixel's own samples take over: per-pixel detail fades in over a few frames instead of
+//   noise; after a voxel edit, which resets pixel history but not the cache, gather pixels
+//   are seeded from entries that may be stale until change detection cuts them, as shown
+//   faces are); then if the
+//   gathered n > floor(entry.n)
 //   replace it by cacheDisplayHistory(Le, entry, historyCap) (a pixel never trusts its own
 //   history more than the face's entry: after a light change the entry is cut, and history
 //   the pixel gathered from the old light must go too), trace one sample whose bounces use
@@ -106,10 +127,13 @@
 //   key -> voxel x, face f (normal nf). Material and stored normal: trace from
 //     facePoint(x, f, 0.5, 0.5) + nf * 0.5 along -nf with tMax 1; if it misses or hits
 //     another voxel than x (the voxel is gone, e.g. the scene changed): count 0.
-//   count = samples * (floor(entry.n) < kCacheShowSamples ? kCacheYoungBoost : 1) (young
-//     entries, new or just cut, warm up in a few frames: with 2 bounces per path, the light
-//     under an occluder needs several cache generations, and at 1 sample per frame a moved
-//     shadow was still 15% dark 12 frames later, 0.9% with the boost).
+//   base = counters.samplesPerEntry in modes 0 and 2, params.samples in mode 1;
+//   count = floor(entry.n) < kCacheShowSamples ? max(base, params.samples * kCacheYoungBoost)
+//     : base (young entries, new or just cut, warm up in a few frames: with 2 bounces per
+//     path, the light under an occluder needs several cache generations, and at 1 sample per
+//     frame a moved shadow was still 15% dark 12 frames later, 0.9% with the boost). With a
+//     large batch the growth weight is 1 until n = g * S, so a young entry holds only its
+//     last batch (n then overstates its sample count until n > g * S).
 //   For s in 0 .. count-1: rng = pt::rngForSample(slot, s, frameLo, seed ^ kCacheSeedSalt);
 //     u = rngNext, v = rngNext; p = facePoint(x, f, u, v); then exactly the M4 bounce loop
 //     from depth 1 (9 numbers per bounce, same order) with x, ng = nf, mat, sn, p and L = 0,
@@ -204,7 +228,9 @@ inline constexpr float kCacheReadSamples = 4.0f;      // bounces end at the entr
 inline constexpr float kCacheDetectMinSamples = 16.0f; // change detection only on entries this old
 inline constexpr float kCacheDetectSigma = 2.0f;
 inline constexpr uint32_t kCacheDetectRuns = 3;       // cut on this many disagreeing batches in a row
-inline constexpr uint32_t kCacheYoungBoost = 4;       // refresh samples x this while floor(n) < show
+inline constexpr uint32_t kCacheYoungBoost = 4;       // young entries: at least samples x this
+inline constexpr uint32_t kCacheMaxSamplesPerEntry = 8; // refresh budget ceiling per entry
+inline constexpr float kCacheSeedSamples = 8.0f;      // weight of a gather pixel's seed
 inline constexpr float kCacheDetectRelative = 0.1f;
 inline constexpr float kCacheDetectAbsolute = 1e-4f;
 inline constexpr float kCacheResetSamples = 1.0f;      // after a cut
@@ -256,7 +282,7 @@ GpuHistory cacheDisplayHistory(vec3 emission, const GpuCacheEntry& entry, float 
 
 // Converged cache against a reference image of the same view.
 // Analytic (reference == nullptr, value `analytic` for every hit pixel, e.g. the furnace's
-// Le / (1 - a)): every hit pixel must show the cache (n >= kCacheShowSamples) and per channel
+// Le / (1 - a)): every hit pixel must have n >= kCacheShowSamples and per channel
 // |mean - analytic| <= 0.02 * analytic (bias bound); the image mean per channel must be within
 // 0.5% of analytic; and the z-test |mean - analytic| <= 5 * sqrt(var / nEff) + 1e-3 * analytic
 // with var = lum2 - lum(mean)^2 and nEff = floor(n) * (2g - 1) / g^2 (g = kCacheGrowth: the
@@ -264,13 +290,14 @@ GpuHistory cacheDisplayHistory(vec3 emission, const GpuCacheEntry& entry, float 
 // (the furnace's samples are nearly deterministic, so var alone is no noise scale).
 // Image (reference given, e.g. the M4 CPU reference with kCacheReferenceBounces): over hit
 // pixels, per channel relative bias |sum mean - sum ref| / sum ref <= 0.03, and the relative
-// RMSE of 8x8-tile means (tiles with at least 32 hit pixels) <= 0.05 (face averaging differs
-// from per-point shading below a voxel, so the comparison is on tiles, not pixels); at least
-// 95% of hit pixels show the cache.
+// RMSE of tile x tile means (tiles with at least half their pixels hit) <= 0.05 (face
+// averaging differs from per-point shading below a voxel, so the comparison is on tiles, not
+// pixels; tile 8 by default, 2 for the close-up check, where every face is gathered); at
+// least 95% of hit pixels have n >= kCacheShowSamples (shown, or gathered that long).
 inline constexpr uint32_t kCacheReferenceBounces = 16;
 struct CacheReferenceResult {
     uint64_t hitPixels = 0;
-    uint64_t showing = 0;       // hit pixels with n >= kCacheShowSamples
+    uint64_t showing = 0;       // hit pixels with n >= kCacheShowSamples (shown or gathered)
     uint64_t failedZ = 0;       // analytic mode
     double bias[3] = {0, 0, 0}; // relative, per channel
     double tileRmse = 0.0;      // image mode
@@ -279,15 +306,17 @@ struct CacheReferenceResult {
 };
 CacheReferenceResult checkCacheReference(uint32_t width, const std::vector<VisibilityTexel>& texels,
                                          const std::vector<GpuHistory>& history,
-                                         const std::vector<vec3>* reference, vec3 analytic);
+                                         const std::vector<vec3>* reference, vec3 analytic,
+                                         uint32_t tile = 8);
 
 // Revisit: `before` is the history after the still view converged, `after` the first frame
 // after the camera turned away for some frames and back to exactly the same camera. Passes if
-// at least 95% of the hit pixels of `after` show the cache (n >= kCacheShowSamples) and the
+// at least 95% of the hit pixels of `after` are cache-backed (n >= kCacheSeedSamples: shown,
+// or a gather pixel seeded from its entry) and the
 // relative RMSE of 8x8-tile luminance means of `after` against `before` is <= 0.05.
 struct CacheRevisitResult {
     uint64_t hitPixels = 0;
-    uint64_t showing = 0;
+    uint64_t showing = 0;       // hit pixels with n >= kCacheSeedSamples (cache-backed)
     double tileRmse = 0.0;
     std::string failure;
     bool passed() const { return failure.empty(); }

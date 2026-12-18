@@ -102,9 +102,13 @@ void main() {
                                          cp, pc.rootLevel);
             vec3 sum = vec3(0.0);
             float sumLum2 = 0.0;
-            // Young entries (new or just cut) take kCacheYoungBoost times the samples.
-            const uint count = cp.p.samples *
-                               (floor(entries.e[slot].n) < kCacheShowSamples ? kCacheYoungBoost : 1u);
+            // Refresh samples: per-entry budget (visible and carry, counters.samplesPerEntry) or
+            // params.samples (background). Young entries (new or just cut) take at least
+            // params.samples x kCacheYoungBoost.
+            const uint base = pc.mode == 1u ? cp.p.samples : counters.samplesPerEntry;
+            const uint count = floor(entries.e[slot].n) < kCacheShowSamples
+                                   ? max(base, cp.p.samples * kCacheYoungBoost)
+                                   : base;
             for (uint s = 0u; s < count; ++s) {
                 TvRng rng = tvRngForSample(slot, s, cp.p.frameLo, f.seed ^ kCacheSeedSalt);
                 const float u = tvRngNext(rng);

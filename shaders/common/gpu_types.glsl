@@ -166,6 +166,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvCacheCoun
     uint carryDispatch[3];
     uint visibleDropped;
     uint carryDropped;
+    uint samplesPerEntry;
+    uint reservedCounters[3];
 };
 struct TvCacheParams {
     uint64_t entries;
@@ -181,6 +183,9 @@ struct TvCacheParams {
     uint frameLo;
     uint64_t carryIn;
     uint64_t carryOut;
+    float budget;
+    float showFootprint;
+    uint reservedParams[2];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvCacheParamsRef {
     TvCacheParams p;

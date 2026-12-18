@@ -277,10 +277,18 @@ if(BUILD_TESTING)
              --cache-revisit-check)
     add_test(NAME gpu_cache_shadow COMMAND truvoxel ${_pt_common} --scene occluder --scene-size 128
              --cache-shadow-check)
+    # The shadow check with every face gathered per pixel (--cache-footprint 0).
+    add_test(NAME gpu_cache_shadow_gather COMMAND truvoxel ${_pt_common} --scene occluder
+             --scene-size 128 --cache-shadow-check --cache-footprint 0)
     add_test(NAME gpu_cache_noise COMMAND truvoxel ${_pt_common} --scene box --scene-size 64
              --cache-noise-check 32)
+    # Close-up: faces about 2.5 pixels wide, gathered per pixel; 4x4 tiles against a 256 spp
+    # reference (lavapipe: 0.045 gathered, 0.058 with every face shown flat; limit 0.05).
+    add_test(NAME gpu_cache_closeup COMMAND truvoxel --render-size 160x90 --validation
+             --scene box --scene-size 64 --cache-reference 128 --cache-reference-tile 4
+             --pt-reference-spp 256)
     set_tests_properties(gpu_cache_furnace gpu_cache_box gpu_cache_revisit gpu_cache_shadow
-                         gpu_cache_noise PROPERTIES LABELS gpu TIMEOUT 300)
+                         gpu_cache_noise gpu_cache_closeup gpu_cache_shadow_gather PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_temporal_terrain gpu_temporal_box gpu_denoise_box
                          gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
                          gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)
