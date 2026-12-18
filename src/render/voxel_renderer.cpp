@@ -17,6 +17,7 @@
 #include "gpu/upload.hpp"
 #include "render/denoise.hpp"
 #include "render/light_cache.hpp"
+#include "render/object_pool.hpp"
 #include "render/path_reference.hpp"
 #include "render/reprojection.hpp"
 #include "render/voxel_scene.hpp"
@@ -43,11 +44,20 @@ constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache
 
 // Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
 // cache parameters of the frame and the rebuild target.
-constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 416
-constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 512
-constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 544
-static_assert(sizeof(FrameUniforms) == 208);
-static_assert(kCacheParamsOffset == 416 && kCacheRebuildOffset == 512 && kUniformBytes == 544);
+constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 480
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 576
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 608
+static_assert(sizeof(FrameUniforms) == 240);
+static_assert(kCacheParamsOffset == 480 && kCacheRebuildOffset == 576 && kUniformBytes == 608);
+
+// Slot object buffer layout (M8): GpuInstance[kMaxObjectSlots], then voxel::BvhNode[2 *
+// kMaxObjectSlots] (a binary tree over at most kMaxObjectSlots leaves has fewer nodes), then
+// uint32_t[kMaxObjectSlots] (the BVH leaf slots).
+constexpr VkDeviceSize kObjectNodesOffset = kMaxObjectSlots * sizeof(GpuInstance);
+constexpr VkDeviceSize kObjectLeavesOffset =
+    kObjectNodesOffset + 2ull * kMaxObjectSlots * sizeof(voxel::BvhNode);
+constexpr VkDeviceSize kObjectBufferBytes = kObjectLeavesOffset + kMaxObjectSlots * sizeof(uint32_t);
+static_assert(sizeof(GpuInstance) == 224 && sizeof(voxel::BvhNode) == 32);
 constexpr uint32_t kCacheGroupSize = 64;        // 1D cache passes (see light_cache.hpp)
 constexpr uint64_t kCacheMinBackground = 256;   // backgroundMax = max(this, pixels / 16)
 constexpr uint64_t kCacheSmallTableSpacing = 8; // frames between rebuilds of a too-small table
@@ -326,7 +336,7 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
 
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
-        // This frame's uniforms, then a copy of the previous path-traced frame's (at +208),
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +240),
         // then the cache parameters (kCacheParamsOffset) and rebuild target (kCacheRebuildOffset).
         BufferDesc uniformsDesc;
         uniformsDesc.size = kUniformBytes;
@@ -355,6 +365,13 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
         cacheSourceDesc.memory = MemoryUsage::Upload;
         cacheSourceDesc.name = "voxel cache rebuild source";
         slot.cacheSource = createBuffer(context, allocator, cacheSourceDesc);
+
+        BufferDesc objectsDesc;
+        objectsDesc.size = kObjectBufferBytes;
+        objectsDesc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; // + SHADER_DEVICE_ADDRESS
+        objectsDesc.memory = MemoryUsage::Upload;
+        objectsDesc.name = "voxel objects";
+        slot.objects = createBuffer(context, allocator, objectsDesc);
     }
 
     BufferDesc statsDesc;
@@ -372,6 +389,7 @@ VoxelRenderer::~VoxelRenderer() {
         destroyBuffer(m_context, m_allocator, slot.statsReadback);
         destroyBuffer(m_context, m_allocator, slot.cacheReadback);
         destroyBuffer(m_context, m_allocator, slot.cacheSource);
+        destroyBuffer(m_context, m_allocator, slot.objects);
     }
     destroyBuffer(m_context, m_allocator, m_hashSet);
     destroyBuffer(m_context, m_allocator, m_stats);
@@ -570,6 +588,72 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
     uniforms.lodRecords = params.lod.enabled ? scene.lodRecords() : 0;
 
+    // Moving objects (M8). Slot s = params.objects[s]; slots whose shape is not resident are
+    // inactive. The instance records, BVH nodes and leaf slots go into this slot's objects
+    // buffer (the frame's own, like the uniforms). A change of the slots since the previous call
+    // (count, activity, shape, an active slot that moved, or an active slot whose matrices differ
+    // from the last frame's, e.g. a teleport with prevTransform = transform) sets
+    // m_objectsChanged, which the next path-traced frame reports as kPtObjectsMoved, and restarts
+    // the still count.
+    const uint32_t objectCount =
+        static_cast<uint32_t>(std::min<size_t>(params.objects.size(), kMaxObjectSlots));
+    if (params.objects.size() > kMaxObjectSlots && !m_warnedObjectSlots) {
+        m_warnedObjectSlots = true;
+        TV_LOG_WARN("%zu voxel objects exceed the %u object slots: the rest are ignored",
+                    params.objects.size(), kMaxObjectSlots);
+    }
+    std::vector<voxel::ObjectSlot> objectSlots =
+        voxel::makeSlots(params.objects.first(objectCount));
+    std::vector<const voxel::VoxelTree*> objectShapes(objectCount);
+    for (uint32_t s = 0; s < objectCount; ++s) {
+        objectShapes[s] = params.objects[s].shape;
+        if (objectSlots[s].active &&
+            (!params.objectPool || params.objectPool->address(objectShapes[s]).nodes == 0))
+            objectSlots[s].active = false;
+    }
+    bool objectsChanged = objectSlots.size() != m_lastSlots.size();
+    for (uint32_t s = 0; s < objectCount && !objectsChanged; ++s) {
+        const voxel::ObjectSlot& now = objectSlots[s];
+        const voxel::ObjectSlot& last = m_lastSlots[s];
+        objectsChanged = now.active != last.active || objectShapes[s] != m_lastShapes[s] ||
+                         (now.active && now.moved) ||
+                         (now.active && last.active &&
+                          (std::memcmp(&now.objectToWorld, &last.objectToWorld, sizeof(voxel::Mat3x4)) != 0 ||
+                           std::memcmp(&now.worldToObject, &last.worldToObject, sizeof(voxel::Mat3x4)) != 0));
+    }
+    if (objectsChanged) {
+        m_objectsChanged = true;
+        m_stillSamples = 0; // as sceneEdited(): the moved content must converge again
+    }
+
+    std::vector<GpuInstance> objectInstances(objectCount);
+    if (params.objectPool) {
+        for (uint32_t s = 0; s < objectCount; ++s)
+            objectInstances[s] = makeGpuInstance(objectSlots[s], objectShapes[s], *params.objectPool);
+    }
+    const voxel::InstanceBvh bvh = voxel::buildInstanceBvh(objectSlots);
+    TV_ASSERT(bvh.nodes.size() <= 2ull * kMaxObjectSlots && bvh.leafSlots.size() <= kMaxObjectSlots,
+              "VoxelRenderer::addPasses: instance BVH exceeds the object buffer");
+    {
+        uint8_t* base = static_cast<uint8_t*>(slot.objects.mapped());
+        if (objectCount > 0)
+            std::memcpy(base, objectInstances.data(), objectCount * sizeof(GpuInstance));
+        if (!bvh.nodes.empty())
+            std::memcpy(base + kObjectNodesOffset, bvh.nodes.data(),
+                        bvh.nodes.size() * sizeof(voxel::BvhNode));
+        if (!bvh.leafSlots.empty())
+            std::memcpy(base + kObjectLeavesOffset, bvh.leafSlots.data(),
+                        bvh.leafSlots.size() * sizeof(uint32_t));
+    }
+    uniforms.instances = slot.objects.address;
+    uniforms.bvhNodes = slot.objects.address + kObjectNodesOffset;
+    uniforms.bvhLeafSlots = slot.objects.address + kObjectLeavesOffset;
+    uniforms.instanceCount = objectCount;
+    uniforms.bvhNodeCount = static_cast<uint32_t>(bvh.nodes.size());
+    m_lastSlots = objectSlots;
+    m_lastInstances = objectInstances;
+    m_lastShapes = objectShapes;
+
     // The previous path-traced frame's uniforms. Copied into this slot after this frame's own,
     // so the path tracer and TAA read the previous camera from this slot's buffer.
     const FrameUniforms prevCopy = m_accumKey;
@@ -582,6 +666,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     bool trace = false;        // kPtTraceSample
     bool taaHavePrev = false;  // kTaaHavePrev
     bool edited = false;       // kPtEdited
+    bool objectsMoved = false; // kPtObjectsMoved
     uint32_t sampleIndex = 0;
     uint32_t readIdx = m_cur;  // previous frame's history, visibility and TAA buffers
     uint32_t writeIdx = m_cur; // this frame's; flipped below, so m_cur is always the last written
@@ -625,6 +710,8 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         if (reset || !sameCamera) m_stillSamples = 0;
         edited = m_sceneEdited;
         m_sceneEdited = false;
+        objectsMoved = m_objectsChanged;
+        m_objectsChanged = false;
         trace = pt.maxSamples == 0 || m_stillSamples < pt.maxSamples;
         sampleIndex = m_accumSamples;
         if (trace) {
@@ -901,7 +988,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetHistory : 0u) |
                            (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u) |
                            (cacheActive ? kPtLightCache : 0u) | (taa ? kPtJitter : 0u) |
-                           (edited ? kPtEdited : 0u);
+                           (edited ? kPtEdited : 0u) | (objectsMoved ? kPtObjectsMoved : 0u);
     const float historyCap = static_cast<float>(std::max<uint32_t>(pt.historyCap, 1u));
     const VkDeviceAddress cacheParamsAddr = frameAddr + kCacheParamsOffset;
     const VkDeviceAddress cacheRebuildAddr = frameAddr + kCacheRebuildOffset;

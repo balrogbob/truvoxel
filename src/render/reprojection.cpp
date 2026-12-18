@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "render/camera.hpp"
+#include "voxel/object.hpp"
 
 namespace tv {
 
@@ -22,6 +23,35 @@ bool projectVector(const FrameUniforms& frame, vec3 v, vec2& pixel) {
     pixel.x = ((ndcX + 1.0f) * 0.5f) * width - 0.5f - frame.jitterX;
     pixel.y = ((1.0f - ndcY) * 0.5f) * height - 0.5f - frame.jitterY;
     return true;
+}
+
+// The face and point-to-plane test of tapAccepted (the texel already decoded as a hit).
+bool sameFaceAndPlane(const FrameUniforms& prev, const VisibilityTexel& prevTexel,
+                      const DecodedVisibility& d, int32_t x, int32_t y, ivec3 nf, vec3 p,
+                      float tol, bool coarse) {
+    // The stored face code is bits 16..18 of y; 0 means the camera was inside a voxel.
+    const uint32_t faceCode = (prevTexel.y >> 16) & 7u;
+    if (faceCode == 0)
+        return false;
+    if (!coarse) {
+        if (faceCode != encodeFace(nf))
+            return false;
+    } else {
+        // Coarse: the visible face may flip between top and side within the pixel, so any
+        // face that does not oppose nf is the same surface.
+        const ivec3 nPrev = d.normal;
+        const int32_t facing = nPrev.x * nf.x + nPrev.y * nf.y + nPrev.z * nf.z;
+        if (facing < 0)
+            return false;
+    }
+    // Point-to-plane distance along nf, in the operation order of the GLSL mirror.
+    const vec3 q = hitPoint(prev, static_cast<uint32_t>(x), static_cast<uint32_t>(y), d.t);
+    const vec3 diff = q - p;
+    const float nfx = static_cast<float>(nf.x);
+    const float nfy = static_cast<float>(nf.y);
+    const float nfz = static_cast<float>(nf.z);
+    const float planeDist = (diff.x * nfx + diff.y * nfy) + diff.z * nfz;
+    return std::fabs(planeDist) <= tol;
 }
 
 } // namespace
@@ -86,24 +116,39 @@ bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, in
     const DecodedVisibility d = unpackVisibility(prevTexel);
     if (!d.hit)
         return false;
-    // The stored face code is bits 16..18 of y; 0 means the camera was inside a voxel.
-    const uint32_t faceCode = (prevTexel.y >> 16) & 7u;
+    // M8: a world pixel never reuses an object hit's history.
+    if (d.instance != 0)
+        return false;
+    return sameFaceAndPlane(prev, prevTexel, d, x, y, nf, p, tol, coarse);
+}
+
+bool tapAcceptedObject(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
+                       int32_t y, uint32_t instance, ivec3 nf, vec3 pL, float tol, bool coarse,
+                       const GpuInstance& inst) {
+    const DecodedVisibility d = unpackVisibility(prevTexel);
+    if (!d.hit || d.instance != instance)
+        return false;
+    // Face and plane tests in object space: the stored face is local (bits 19..21), the point
+    // is qL. Face code 0 (camera inside the object) never matches.
+    const uint32_t faceCode = encodeFace(d.normal);
     if (faceCode == 0)
         return false;
     if (!coarse) {
         if (faceCode != encodeFace(nf))
             return false;
     } else {
-        // Coarse: the visible face may flip between top and side within the pixel, so any
-        // face that does not oppose nf is the same surface.
         const ivec3 nPrev = d.normal;
         const int32_t facing = nPrev.x * nf.x + nPrev.y * nf.y + nPrev.z * nf.z;
         if (facing < 0)
             return false;
     }
-    // Point-to-plane distance along nf, in the operation order of the GLSL mirror.
+    voxel::Mat3x4 w2o{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            w2o.m[r][c] = inst.prevWorldToObject[4 * r + c];
     const vec3 q = hitPoint(prev, static_cast<uint32_t>(x), static_cast<uint32_t>(y), d.t);
-    const vec3 diff = q - p;
+    const vec3 qL = voxel::transformPoint(w2o, q);
+    const vec3 diff = qL - pL;
     const float nfx = static_cast<float>(nf.x);
     const float nfy = static_cast<float>(nf.y);
     const float nfz = static_cast<float>(nf.z);

@@ -33,6 +33,24 @@
 // pixel covers a voxel or more (coarse), columns narrower than a pixel make the visible face
 // flip between top and side within the pixel, so any face not opposing nf is accepted.
 
+//
+// Moving voxel objects (M8, voxel/object.hpp). `instances` below is the frame's GpuInstance
+// array (slot s at index s; persistent slots, so the previous frame's texels name the same
+// objects). For a pixel whose hit is object instance k = slot + 1 (local voxel x, local face
+// normal nf, local hit point pL = transformPoint(W2O, cameraPosition) +
+// transformVector(W2O, dir0) * t, W2O = instances[slot].worldToObject; world point p =
+// hitPoint(cur, px, py, t) for tol and coarse as above):
+//   - kPtSameCamera and !(flags & kInstanceMoved): taps = {(px, py) weight 1}; otherwise
+//     pPrev = transformPoint(prevObjectToWorld, pL) is projected into prev (with the jitter
+//     correction) instead of p, and the bilinear taps are taken as above.
+//   - a tap is kept iff prevTexel's instance == k, its face code equals nf's (or, coarse, its
+//     local normal satisfies dot(nPrev, nf) >= 0), and its local hit point
+//     qL = transformPoint(prevWorldToObject, hitPoint(prev, x, y, prev t)) satisfies
+//     |dot(qL - pL, nf)| <= tol.
+// A world pixel (instance 0) keeps a tap only if the tap's texel is a world hit (instance 0)
+// and passes the test above, so history never crosses between the world and an object (a
+// surface an object uncovers starts over). Object pixels' history is otherwise reused like
+// the world's; the matrices are those of the current frame's instance record.
 #include <cstdint>
 
 #include "core/math.hpp"
@@ -86,6 +104,15 @@ bool insidePrevFrame(const FrameUniforms& frame, vec2 q);
 // (point-to-plane distance; dot as in projectToPixel).
 bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
                  int32_t y, ivec3 nf, vec3 p, float tol, bool coarse);
+// M8: tapAccepted is the world pixel's rule and also requires the tap's texel to have
+// instance 0. For an object pixel (instance k = slot + 1, local face normal nf, local hit
+// point pL; `inst` = the current frame's instances[slot]) the object rule at the top of this
+// file: instance equal, face test on the local normals, plane test with
+// qL = transformPoint(inst.prevWorldToObject, hitPoint(prev, x, y, t)) (voxel::transformPoint
+// order; GpuInstance rows = voxel::Mat3x4).
+bool tapAcceptedObject(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
+                       int32_t y, uint32_t instance, ivec3 nf, vec3 pL, float tol, bool coarse,
+                       const GpuInstance& inst);
 
 // TAA sub-pixel jitter for frame number f: i = f % 16 + 1;
 // (halton(i, 2) - 0.5, halton(i, 3) - 0.5), halton(i, b) = radical inverse of i in base b.

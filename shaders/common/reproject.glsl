@@ -6,6 +6,7 @@
 
 #include "common/camera.glsl"
 #include "common/gpu_types.glsl"
+#include "common/scene_traverse.glsl"
 
 #define TV_REPROJECT_DISTANCE 1.5
 const float TV_REPROJECT_MIN_WEIGHT = 0.5;   // kReprojectMinWeight
@@ -116,11 +117,12 @@ bool tvInsidePrevFrame(TvFrameUniforms f, vec2 q) {
 // Same surface test as reprojection.cpp tapAccepted: the texel hit with face != 0; !coarse:
 // its face code equals nf's; coarse: dot(nPrev, nf) >= 0 (integer normals, exact); and its hit
 // point (from the previous frame's camera) lies within tol of p, measured along nf.
+// M8: a world pixel's tap must also be a world hit (instance 0); object texels never match.
 bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, vec3 p, float tol,
                    bool coarse) {
-    if (!tvVisHit(prevTexel))
+    if (!tvVisHit(prevTexel) || tvVisInstance(prevTexel) != 0u)
         return false;
-    const uint faceCode = (prevTexel.y >> 16) & 7u;
+    const uint faceCode = tvVisFaceCode(prevTexel);
     if (faceCode == 0u)
         return false;
     if (!coarse) {
@@ -134,6 +136,34 @@ bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, v
     }
     precise vec3 q = tvHitPoint(prev, uvec2(uint(tap.x), uint(tap.y)), tvVisT(prevTexel));
     precise vec3 diff = q - p;
+    precise float planeDist = (diff.x * float(nf.x) + diff.y * float(nf.y)) + diff.z * float(nf.z);
+    return abs(planeDist) <= tol;
+}
+
+// M8 object tap test (reprojection.hpp, tapAcceptedObject): the texel must be a hit of the same
+// instance (instId = slot + 1); the face test is on the local normals (equal codes, or coarse:
+// dot(nPrev, nf) >= 0); the plane test is in object space: qL = transformPoint(prevWorldToObject,
+// hitPoint(prev, tap, prev t)) and |dot(qL - pL, nf)| <= tol. inst = the current frame's record
+// of that slot (its prev matrices are the ones used).
+bool tvTapAcceptedObject(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, uint instId, ivec3 nf,
+                         vec3 pL, float tol, bool coarse, TvInstance inst) {
+    if (!tvVisHit(prevTexel) || tvVisInstance(prevTexel) != instId)
+        return false;
+    const uint faceCode = tvVisFaceCode(prevTexel);
+    if (faceCode == 0u)
+        return false;
+    if (!coarse) {
+        if (faceCode != tvEncodeFace(nf))
+            return false;
+    } else {
+        const ivec3 nPrev = tvDecodeFace(faceCode);
+        const int facing = nPrev.x * nf.x + nPrev.y * nf.y + nPrev.z * nf.z;
+        if (facing < 0)
+            return false;
+    }
+    precise vec3 q = tvHitPoint(prev, uvec2(uint(tap.x), uint(tap.y)), tvVisT(prevTexel));
+    precise vec3 qL = tvXformPoint(inst.prevWorldToObject, q);
+    precise vec3 diff = qL - pL;
     precise float planeDist = (diff.x * float(nf.x) + diff.y * float(nf.y)) + diff.z * float(nf.z);
     return abs(planeDist) <= tol;
 }

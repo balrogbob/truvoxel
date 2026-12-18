@@ -199,6 +199,19 @@ struct AppOptions {
     // frame count is set by the script (--frames is not allowed). Mutually exclusive with the
     // other checks; the view is Shaded and the unique count is on.
     bool editCheck = false;
+    // M8 moving voxel objects (voxel/object.hpp, render/object_pool.hpp). --objects N (0..4096):
+    // N demo objects (a crate, a rock and a lamp in turn: object k has shape k % 3) orbiting
+    // ahead of the scene's default camera. Their motion is a function of the frame number
+    // (60 frames per second of t); --objects-still holds them at t = 0. Objects are on for the
+    // plain run, --verify and --pt-reference (the CPU reference takes the last frame's objects,
+    // so --pt-reference also needs --objects-still); the other checks spawn none.
+    // --object-check N (2..256): N frames, path-traced, objects moving, a still camera; then the
+    // --verify traversal check with the objects (must pass), some pixels must hit objects, and
+    // the final HDR image must be finite. Needs --objects; --frames is N. Mutually exclusive
+    // with the other checks.
+    uint32_t objects = 0;
+    bool objectsStill = false;
+    uint32_t objectCheck = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };

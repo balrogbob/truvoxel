@@ -44,7 +44,7 @@
 // (TAA) uvec2 per pixel. All are (re)created together at the render size, imported with
 // initial = final = ComputeWrite (the read side as ComputeRead in the passes that read it).
 // Each slot's uniform buffer holds two FrameUniforms: this frame's and, right after it, a
-// copy of the previous path-traced frame's (prevFrame address = uniforms + 208), so no frame
+// copy of the previous path-traced frame's (prevFrame address = uniforms + 240), so no frame
 // reads another slot's buffer.
 //   kPtResetHistory: the buffers were just created, the previous frame was not path traced
 //     (any other view, History counting as path traced), or anything other than the camera
@@ -60,6 +60,19 @@
 //     away from the edit (a new shadow, a hole letting light in) shows within a few frames
 //     while surfaces keep their accumulated image. The light cache is not reset (its
 //     refresh drops entries whose cell is gone, and change detection cuts the rest).
+//   kPtObjectsMoved (M8): set when any active slot moved (ObjectSlot::moved), a slot's
+//     active state or shape changed, or an active slot's matrices differ from the previous
+//     frame's (a teleport) since the previous path-traced frame: gathered history
+//     n is capped to kObjectHistoryCap (the moving object's shadows and bounce light on the
+//     world update within that many frames). Like kPtEdited it restarts the maxSamples
+//     count (m_stillSamples = 0); it is not a reset.
+//   Objects (M8): each slot owns an Upload buffer "objects" (GpuInstance[kMaxObjectSlots],
+//     then voxel::BvhNode[2 * kMaxObjectSlots], then uint32_t[kMaxObjectSlots] leaf slots;
+//     created with the slot) written by addPasses from makeSlots(params.objects) and
+//     buildInstanceBvh: FrameUniforms::instances / bvhNodes / bvhLeafSlots point into it,
+//     instanceCount = slots used, bvhNodeCount = bvh.nodes.size(). The object
+//     fields of the previous frame's copy (prevFrame) are never read: reprojection uses the
+//     current instance records' prev matrices.
 //   kPtTraceSample: unless maxSamples > 0 and the camera has been still (kPtSameCamera) for
 //     maxSamples traced frames since the last reset or camera change.
 //   sampleIndex = frames traced since the last reset. frameUniforms().seed is
@@ -75,9 +88,9 @@
 // two recreated with the render size; that alone is not a reset). All are imported into each
 // cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
 // frames in flight are ordered by the graph like the M5 history.
-// GpuCacheParams (96 bytes) of the frame is written at offset 416 of the slot's uniform
+// GpuCacheParams (96 bytes) of the frame is written at offset 480 of the slot's uniform
 // buffer (budget = cacheBudget, showFootprint = cacheShowFootprint); GpuCacheRebuild after
-// it (512); the uniform buffer is 544 bytes. The cache's reset key includes the LOD fields
+// it (576); the uniform buffer is 608 bytes. The cache's reset key includes the LOD fields
 // like the history's (a bias change alters the scene the entries describe). Counters: 96 bytes, indirect
 // arguments at 16 (visible), 28 (background), 60 (carry).
 // backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).
@@ -95,6 +108,7 @@
 // counted frame (1..65535, then wraps with a clear). Recreated (old buffer through the DeletionQueue) when the render
 // size needs a larger capacity.
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "gpu/pipelines.hpp"
@@ -102,6 +116,7 @@
 #include "render/camera.hpp"
 #include "render/gpu_types.hpp"
 #include "render/graph.hpp"
+#include "voxel/object.hpp"
 
 namespace tv {
 
@@ -110,6 +125,7 @@ class DeviceAllocator;
 class BindlessHeap;
 class DeletionQueue;
 class GpuVoxelScene;
+class GpuObjectPool;
 class Uploader;
 struct PtImage;
 
@@ -158,6 +174,12 @@ struct LodSettings {
 
 struct VoxelFrameParams {
     Camera camera;
+    // Moving voxel objects (M8, voxel/object.hpp): slot s = objects[s] (persistent slots; at
+    // most kMaxObjectSlots are used, the rest ignored with a one-time warning). Every shape
+    // must be resident in objectPool (GpuObjectPool::sync before addPasses); a slot whose
+    // shape is not resident is drawn as inactive. Empty (or objectPool null): no objects.
+    std::span<const voxel::SceneObject> objects;
+    const GpuObjectPool* objectPool = nullptr;
     VkExtent2D renderExtent{0, 0}; // visibility/hdr size (may differ from the swapchain)
     DebugView view = DebugView::Shaded;
     bool countUnique = false;
@@ -226,6 +248,10 @@ public:
     // the device).
     LightCacheStats readCacheStatsNow() const;
     const FrameUniforms& frameUniforms() const { return m_lastUniforms; }
+    // Object slots and instance records of the most recent addPasses (for the checks: the
+    // CPU reference must use exactly these).
+    const std::vector<voxel::ObjectSlot>& lastObjectSlots() const { return m_lastSlots; }
+    const std::vector<GpuInstance>& lastInstances() const { return m_lastInstances; }
 
     // Reads the stats of the frame most recently submitted with countUnique (call after
     // waiting for the device, e.g. at the end of a --verify run).
@@ -253,6 +279,7 @@ private:
         Buffer statsReadback;  // FrameStats, MemoryUsage::Readback
         Buffer cacheReadback;  // GpuCacheCounters, MemoryUsage::Readback (M6)
         Buffer cacheSource;    // GpuCacheParams of the rebuild source table, Upload (M6)
+        Buffer objects;        // GpuInstance[] + BvhNode[] + leaf slots, Upload (M8)
         bool counted = false;  // this slot's last frame copied stats back
         bool cacheCounted = false; // this slot's last frame ran the cache passes (M6)
         uint64_t frameNumber = 0;
@@ -331,6 +358,12 @@ private:
     bool m_warnedTableSmall = false;
     uint32_t m_framesInFlight = 2;
     FrameUniforms m_lastUniforms{};
+    // M8 objects: last frame's slots (reprojection flags, kPtObjectsMoved detection).
+    std::vector<voxel::ObjectSlot> m_lastSlots;
+    std::vector<GpuInstance> m_lastInstances;
+    std::vector<const voxel::VoxelTree*> m_lastShapes; // per slot, to detect a shape change
+    bool m_objectsChanged = false; // since the last path-traced frame (kPtObjectsMoved)
+    bool m_warnedObjectSlots = false;
 };
 
 } // namespace tv

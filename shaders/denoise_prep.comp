@@ -46,7 +46,28 @@ float tvPixelFootprintAt(TvFrameUniforms f, float distance) {
 
 // A pixel takes part in the filter when it hit a voxel with a non-zero face normal.
 bool shadingHit(uvec4 v) {
-    return tvVisHit(v) && ((v.y >> 16) & 7u) != 0u;
+    return tvVisHit(v) && tvVisFaceCode(v) != 0u;
+}
+
+// Object-local vector to world space for an object hit (the tvXformVector order of
+// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
+vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
+    if (inst == 0u)
+        return v;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
+        r[k] = x;
+    }
+    return r;
+}
+
+// World-space shading normal of a hit: tvShadingNormal on the stored normal and the (local, for
+// object hits) face, rotated to world space for object hits.
+vec3 tvVisShadingNormal(uvec4 vis, uint stored, uint64_t instances) {
+    return tvObjToWorldDir(tvVisInstance(vis), instances, tvShadingNormal(stored, tvVisNormal(vis)));
 }
 
 // Demodulated illumination of a history entry: (mean - Le) / albedo, per channel, clamped
@@ -87,7 +108,8 @@ void main() {
         // (measured on the terrain fresh-history check: ratio 1.20 unweighted, 1.13 on 3x3,
         // 0.91 with this variant).
         const ivec3 face = tvVisNormal(vis);
-        const vec3 nP = tvShadingNormal(S.storedNormal, face);
+        const uint inst = tvVisInstance(vis);
+        const vec3 nP = tvVisShadingNormal(vis, S.storedNormal, f.instances);
         precise vec3 pP = tvHitPointAt(f, uvec2(pixel), tvVisT(vis));
         const float fpP = tvPixelFootprintAt(f, length(pP - f.cameraPosition));
         float m1 = 0.0;
@@ -99,7 +121,8 @@ void main() {
                 if (q.x < 0 || q.y < 0 || q.x >= width || q.y >= height)
                     continue;
                 const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
-                if (!shadingHit(qv) || tvVisNormal(qv) != face)
+                // Never across object/world or between objects (instance must match).
+                if (!shadingHit(qv) || tvVisInstance(qv) != inst || tvVisNormal(qv) != face)
                     continue;
                 const TvSurface qS = tvSurface(TvMaterialRef(pc.materials),
                                                TvLodRecordRef(f.lodRecords), tvVisLodLevel(qv), qv.w);
@@ -107,7 +130,7 @@ void main() {
                 const float l = tvLuminance(demodulated(qh, qS.albedo, qS.emission));
                 float w = 1.0;
                 if (dx != 0 || dy != 0) {
-                    const vec3 nQ = tvShadingNormal(qS.storedNormal, tvVisNormal(qv));
+                    const vec3 nQ = tvVisShadingNormal(qv, qS.storedNormal, f.instances);
                     precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qv));
                     const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
                     const float wp = exp(-abs(dot(nP, pQ - pP)) / (fpP + 1e-3));

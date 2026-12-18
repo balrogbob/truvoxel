@@ -42,7 +42,7 @@ void main() {
         vec3 dir;
         tvCameraRay(f, uvec2(pixel), origin, dir);
         colour = tvPrimaryMissRadiance(f, normalize(dir));
-    } else if (((vis.y >> 16) & 7u) == 0u) {
+    } else if (tvVisFaceCode(vis) == 0u) {
         colour = vec3(0.0);
     } else {
         const vec3 illum = imageLoad(tvImages2D[pc.inImage], pixel).rgb;

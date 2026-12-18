@@ -16,6 +16,7 @@
 #include "core/log.hpp"
 #include "render/camera.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree_view.hpp"
 
@@ -135,7 +136,7 @@ uint32_t cpuSurface(const voxel::RayHit& cpu) {
 
 // The tree's solid cell at p (lodQuery: the plain voxel when the view is disabled) has min
 // corner p, exponent `level` and surface id `surface` (the record index at level > 0, the
-// packed attribute at level 0).
+// packed attribute at level 0). Object shapes are checked with a null view (no LOD).
 bool cellMatches(voxel::TreeView tree, const voxel::LodView* view, ivec3 p,
                  uint32_t level, uint32_t surface) {
     if (!tree.contains(p))
@@ -146,58 +147,92 @@ bool cellMatches(voxel::TreeView tree, const voxel::LodView* view, ivec3 p,
     return level > 0 ? cell.record == surface : voxel::packAttr(cell.attr) == surface;
 }
 
+// One side of a pixel's comparison, in the space of its hit: the world (instance 0) or an
+// object's local space. `t` is the world ray parameter (equal to the local one).
+struct SpaceHit {
+    bool hit = false;
+    double t = 0.0;
+    ivec3 voxel{};
+    ivec3 normal{};
+    int32_t size = 1;      // cell size (1 << lodLevel; objects are never LOD)
+    uint32_t instance = 0; // 0 = world, s + 1 = object slot s
+    voxel::Ray ray{};      // the camera ray in that space
+};
+
+// The camera ray in the space of `instance` (world: unchanged; object: worldToObject, as the
+// scene trace builds it). Requires a valid instance.
+voxel::Ray spaceRay(std::span<const voxel::ObjectSlot> objects, uint32_t instance,
+                    const voxel::Ray& world) {
+    if (instance == 0)
+        return world;
+    const voxel::ObjectSlot& slot = objects[instance - 1];
+    return {voxel::transformPoint(slot.worldToObject, world.origin),
+            voxel::transformVector(slot.worldToObject, world.direction)};
+}
+
+// Is the hit a solid cell of its space's tree with the reported surface?
+bool hitIsSolid(voxel::TreeView tree, const voxel::LodView* view,
+                std::span<const voxel::ObjectSlot> objects, uint32_t instance, ivec3 voxel,
+                uint32_t level, uint32_t surface) {
+    if (instance == 0)
+        return cellMatches(tree, view, voxel, level, surface);
+    return cellMatches(objects[instance - 1].shape, nullptr, voxel, level, surface);
+}
+
 std::string describePixel(uint32_t x, uint32_t y, const voxel::Ray& ray,
                           const DecodedVisibility& gpu, const voxel::RayHit& cpu,
-                          const char* reason) {
-    char buf[1024];
+                          uint32_t cpuInstance, const char* reason) {
+    char buf[1100];
     std::snprintf(
         buf, sizeof buf,
         "pixel (%u,%u): %s; ray origin (%.7g,%.7g,%.7g) dir (%.7g,%.7g,%.7g); "
-        "GPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u; "
-        "CPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u",
+        "GPU hit=%d instance %u voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u; "
+        "CPU hit=%d instance %u voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g surface=%u",
         x, y, reason, ray.origin.x, ray.origin.y, ray.origin.z, ray.direction.x, ray.direction.y,
-        ray.direction.z, static_cast<int>(gpu.hit), gpu.voxel.x, gpu.voxel.y, gpu.voxel.z,
-        gpu.lodLevel, gpu.normal.x, gpu.normal.y, gpu.normal.z, static_cast<double>(gpu.t),
-        static_cast<unsigned>(gpuSurface(gpu)), static_cast<int>(cpu.hit), cpu.voxel.x,
-        cpu.voxel.y, cpu.voxel.z, cpu.lodLevel, cpu.normal.x, cpu.normal.y, cpu.normal.z,
-        static_cast<double>(cpu.t), static_cast<unsigned>(cpuSurface(cpu)));
+        ray.direction.z, static_cast<int>(gpu.hit), gpu.instance, gpu.voxel.x, gpu.voxel.y,
+        gpu.voxel.z, gpu.lodLevel, gpu.normal.x, gpu.normal.y, gpu.normal.z,
+        static_cast<double>(gpu.t), static_cast<unsigned>(gpuSurface(gpu)),
+        static_cast<int>(cpu.hit), cpuInstance, cpu.voxel.x, cpu.voxel.y, cpu.voxel.z,
+        cpu.lodLevel, cpu.normal.x, cpu.normal.y, cpu.normal.z, static_cast<double>(cpu.t),
+        static_cast<unsigned>(cpuSurface(cpu)));
     return std::string(buf);
 }
 
-// Grazing rule (a): same voxel, different face or t. Returns nullptr when accepted.
-const char* checkSameVoxel(const voxel::Ray& ray, const DecodedVisibility& gpu,
-                           const voxel::RayHit& cpu) {
-    const double eps = boundaryEps(ray, &cpu.voxel, nullptr);
-    const double dirLength = directionLength(ray);
-    const double tCpu = static_cast<double>(cpu.t);
-    const double tGpu = static_cast<double>(gpu.t);
+// Grazing rule (a): same voxel and instance, different face or t. Returns nullptr when accepted.
+const char* checkSameVoxel(const SpaceHit& gpu, const SpaceHit& cpu) {
+    const double eps = boundaryEps(cpu.ray, &cpu.voxel, nullptr);
+    const double dirLength = directionLength(cpu.ray);
+    const double tCpu = cpu.t;
+    const double tGpu = gpu.t;
     if (!(std::fabs(tGpu - tCpu) * dirLength <= eps))
         return "same voxel, t differs by more than eps (along the ray)";
-    if (!nearEdgeAt(ray, cpu.voxel, int32_t(1) << cpu.lodLevel, tCpu, eps))
+    if (!nearEdgeAt(cpu.ray, cpu.voxel, cpu.size, tCpu, eps))
         return gpu.normal == cpu.normal
                    ? "same voxel and face, t differs and the CPU hit point is not near an edge"
                    : "same voxel, face differs and the CPU hit point is not near an edge";
     return nullptr;
 }
 
-// Grazing rule (b): different voxels, or one side missed. Returns nullptr when accepted.
-const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility& gpu,
-                                 const voxel::RayHit& cpu) {
-    const bool gpuIsEarlier = gpu.hit && (!cpu.hit || static_cast<double>(gpu.t) <=
-                                                          static_cast<double>(cpu.t));
-    const ivec3 earlierVoxel = gpuIsEarlier ? gpu.voxel : cpu.voxel;
-    const int32_t earlierSize = int32_t(1) << (gpuIsEarlier ? gpu.lodLevel : cpu.lodLevel);
-    const ivec3* laterVoxel = nullptr;
-    int32_t laterSize = 1;
-    double laterT = 0.0;
-    if (gpu.hit && cpu.hit) {
-        laterVoxel = gpuIsEarlier ? &cpu.voxel : &gpu.voxel;
-        laterSize = int32_t(1) << (gpuIsEarlier ? cpu.lodLevel : gpu.lodLevel);
-        laterT = gpuIsEarlier ? static_cast<double>(cpu.t) : static_cast<double>(gpu.t);
-    }
+// Grazing rule (c): both sides hit, different instances (so one is an object): the two hits are
+// at the same distance along the ray, within eps (coplanar faces of the world and an object, or
+// of two objects). `worldRay` is the camera ray; t is the world parameter in every space. eps is
+// the larger of the two sides' boundary distances, each from its own space's coordinates.
+bool coplanarInstanceHits(const SpaceHit& gpu, const SpaceHit& cpu, const voxel::Ray& worldRay) {
+    const double eps = std::max(boundaryEps(gpu.ray, &gpu.voxel, nullptr),
+                                boundaryEps(cpu.ray, &cpu.voxel, nullptr));
+    return std::fabs(gpu.t - cpu.t) * directionLength(worldRay) <= eps;
+}
 
-    const double eps = boundaryEps(ray, &earlierVoxel, laterVoxel);
-    const double dirLength = directionLength(ray);
+// Grazing rule (b): different voxels or instances, or one side missed. Each side is tested in
+// its own space. Returns nullptr when accepted.
+const char* checkDifferentVoxels(const SpaceHit& gpu, const SpaceHit& cpu) {
+    const bool gpuIsEarlier = gpu.hit && (!cpu.hit || gpu.t <= cpu.t);
+    const SpaceHit& earlier = gpuIsEarlier ? gpu : cpu;
+    const SpaceHit* later = (gpu.hit && cpu.hit) ? (gpuIsEarlier ? &cpu : &gpu) : nullptr;
+
+    double eps = boundaryEps(earlier.ray, &earlier.voxel, nullptr);
+    if (later != nullptr)
+        eps = std::max(eps, boundaryEps(later->ray, &later->voxel, nullptr));
 
     // The earlier hit E: the CPU ray misses E's box but meets it grown by eps, or meets E's box
     // with its entry point within eps of an edge of E.
@@ -205,36 +240,38 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
     Vec3d exactHi{};
     Vec3d grownLo{};
     Vec3d grownHi{};
-    voxelBox(earlierVoxel, earlierSize, 0.0, exactLo, exactHi);
-    voxelBox(earlierVoxel, earlierSize, eps, grownLo, grownHi);
+    voxelBox(earlier.voxel, earlier.size, 0.0, exactLo, exactHi);
+    voxelBox(earlier.voxel, earlier.size, eps, grownLo, grownHi);
+    // E is tested with the ray of its own space.
     double tEntryExact = 0.0;
     double tEntryGrown = 0.0;
-    const bool meetsExact = slabEntry(ray, exactLo, exactHi, tEntryExact);
-    const bool meetsGrown = slabEntry(ray, grownLo, grownHi, tEntryGrown);
-    const bool earlierOk = meetsExact ? nearEdgeAt(ray, earlierVoxel, earlierSize, tEntryExact, eps)
+    const bool meetsExact = slabEntry(earlier.ray, exactLo, exactHi, tEntryExact);
+    const bool meetsGrown = slabEntry(earlier.ray, grownLo, grownHi, tEntryGrown);
+    const bool earlierOk = meetsExact ? nearEdgeAt(earlier.ray, earlier.voxel, earlier.size,
+                                                   tEntryExact, eps)
                                       : meetsGrown;
     if (!earlierOk)
         return "hits differ and the CPU ray does not pass within eps of the earlier hit";
 
-    // The later hit L, if any: the CPU ray meets L's box grown by eps, and its t is the slab
-    // entry into L's exact box (or into the grown box if the exact box is missed), within
+    // The later hit L, if any: its ray meets L's box grown by eps, and its t is the slab entry
+    // into L's exact box (or into the grown box if the exact box is missed), within
     // tol(t_L) + 2 eps / |dir|.
-    if (laterVoxel != nullptr) {
+    if (later != nullptr) {
         Vec3d lExactLo{};
         Vec3d lExactHi{};
         Vec3d lGrownLo{};
         Vec3d lGrownHi{};
-        voxelBox(*laterVoxel, laterSize, 0.0, lExactLo, lExactHi);
-        voxelBox(*laterVoxel, laterSize, eps, lGrownLo, lGrownHi);
+        voxelBox(later->voxel, later->size, 0.0, lExactLo, lExactHi);
+        voxelBox(later->voxel, later->size, eps, lGrownLo, lGrownHi);
         double tEntryL = 0.0;
         double tEntryLGrown = 0.0;
-        const bool laterExact = slabEntry(ray, lExactLo, lExactHi, tEntryL);
-        const bool laterGrown = slabEntry(ray, lGrownLo, lGrownHi, tEntryLGrown);
+        const bool laterExact = slabEntry(later->ray, lExactLo, lExactHi, tEntryL);
+        const bool laterGrown = slabEntry(later->ray, lGrownLo, lGrownHi, tEntryLGrown);
         if (!laterGrown)
             return "later hit: the CPU ray does not meet its voxel's box grown by eps";
         const double reference = laterExact ? tEntryL : tEntryLGrown;
-        const double slack = tolerance(laterT) + 2.0 * eps / dirLength;
-        if (!(std::fabs(laterT - reference) <= slack))
+        const double slack = tolerance(later->t) + 2.0 * eps / directionLength(later->ray);
+        if (!(std::fabs(later->t - reference) <= slack))
             return "later hit: t does not match the CPU ray's entry into its voxel";
     }
     return nullptr;
@@ -244,7 +281,8 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
 
 TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
-                                    const voxel::LodData* lod) {
+                                    const voxel::LodData* lod,
+                                    std::span<const voxel::ObjectSlot> objects) {
     TV_ASSERT(stride >= 1, "stride=%u", stride);
     TV_ASSERT(texels != nullptr);
     TV_ASSERT(frame.width > 0 && frame.height > 0, "render size %ux%u", frame.width, frame.height);
@@ -265,26 +303,59 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
             const DecodedVisibility gpu =
                 unpackVisibility(texels[static_cast<size_t>(y) * frame.width + x]);
             const voxel::Ray ray = cameraRay(frame, x, y);
-            const voxel::RayHit cpu = voxel::raycast(tree, ray, infinity, &view);
+
+            // CPU result: the scene trace (instance 0 is the world; no objects = the world trace).
+            voxel::SceneHit cpuScene;
+            if (objects.empty()) {
+                cpuScene.hit = voxel::raycast(tree, ray, infinity, &view);
+                cpuScene.worldNormal = vec3(cpuScene.hit.normal);
+                cpuScene.localOrigin = ray.origin;
+                cpuScene.localDir = ray.direction;
+            } else {
+                cpuScene = voxel::raycastScene(tree, &view, objects, ray, infinity);
+            }
+            const voxel::RayHit& cpu = cpuScene.hit;
+            const uint32_t cpuInstance = cpuScene.instance;
 
             ++result.checked;
             if (gpu.hit) {
                 ++result.gpuHits;
-                uniqueVoxels.insert(voxelKey(gpu.voxel));
+                if (gpu.instance == 0)
+                    uniqueVoxels.insert(voxelKey(gpu.voxel));
             }
             if (cpu.hit)
                 ++result.cpuHits;
 
-            // Exact: both miss, or the same voxel and face with t within tol(t) and the GPU's
-            // attributes equal to the stored ones.
+            // A GPU instance id outside the slots is a failure outright.
+            if (gpu.instance > objects.size()) {
+                ++result.mismatches;
+                if (result.firstMismatch.empty())
+                    result.firstMismatch = describePixel(x, y, ray, gpu, cpu, cpuInstance,
+                                                         "GPU instance id is not an object slot");
+                continue;
+            }
+
+            // A GPU hit naming a slot that is not active (no shape this frame) cannot be right.
+            if (gpu.hit && gpu.instance > 0 && !objects[gpu.instance - 1].active) {
+                ++result.mismatches;
+                if (result.firstMismatch.empty())
+                    result.firstMismatch = describePixel(x, y, ray, gpu, cpu, cpuInstance,
+                                                         "GPU instance slot inactive");
+                continue;
+            }
+
+            // Exact: both miss, or the same instance, voxel and face with t within tol(t) and the
+            // GPU's attributes equal to the stored ones.
             bool exact = false;
             if (!gpu.hit && !cpu.hit) {
                 exact = true;
-            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel &&
-                       gpu.lodLevel == cpu.lodLevel && gpu.normal == cpu.normal &&
+            } else if (gpu.hit && cpu.hit && gpu.instance == cpuInstance &&
+                       gpu.voxel == cpu.voxel && gpu.lodLevel == cpu.lodLevel &&
+                       gpu.normal == cpu.normal &&
                        std::fabs(static_cast<double>(gpu.t) - static_cast<double>(cpu.t)) <=
                            tolerance(static_cast<double>(cpu.t)) &&
-                       cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpuSurface(gpu))) {
+                       hitIsSolid(tree, &view, objects, gpu.instance, gpu.voxel, gpu.lodLevel,
+                                  gpuSurface(gpu))) {
                 exact = true;
             }
             if (exact) {
@@ -294,16 +365,38 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
 
             // Grazing: every reported hit must be a solid voxel with the reported material and
             // normal; then one of the two float-rounding rules must explain the difference.
+            SpaceHit gpuSpace;
+            gpuSpace.hit = gpu.hit;
+            gpuSpace.t = static_cast<double>(gpu.t);
+            gpuSpace.voxel = gpu.voxel;
+            gpuSpace.normal = gpu.normal;
+            gpuSpace.size = int32_t(1) << gpu.lodLevel;
+            gpuSpace.instance = gpu.instance;
+            gpuSpace.ray = spaceRay(objects, gpu.instance, ray);
+            SpaceHit cpuSpace;
+            cpuSpace.hit = cpu.hit;
+            cpuSpace.t = static_cast<double>(cpu.t);
+            cpuSpace.voxel = cpu.voxel;
+            cpuSpace.normal = cpu.normal;
+            cpuSpace.size = int32_t(1) << cpu.lodLevel;
+            cpuSpace.instance = cpuInstance;
+            cpuSpace.ray = spaceRay(objects, cpuInstance, ray);
+
             const char* problem = nullptr;
-            if (gpu.hit && !cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpuSurface(gpu))) {
+            if (gpu.hit && !hitIsSolid(tree, &view, objects, gpu.instance, gpu.voxel, gpu.lodLevel,
+                                       gpuSurface(gpu))) {
                 problem = "GPU hit is not a solid voxel with the reported surface";
-            } else if (cpu.hit && !cellMatches(tree, &view, cpu.voxel, cpu.lodLevel, cpuSurface(cpu))) {
+            } else if (cpu.hit && !hitIsSolid(tree, &view, objects, cpuInstance, cpu.voxel,
+                                              cpu.lodLevel, cpuSurface(cpu))) {
                 problem = "CPU hit is not a solid voxel with its stored surface";
-            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel &&
-                       gpu.lodLevel == cpu.lodLevel) {
-                problem = checkSameVoxel(ray, gpu, cpu);
+            } else if (gpu.hit && cpu.hit && gpu.instance == cpuInstance &&
+                       gpu.voxel == cpu.voxel && gpu.lodLevel == cpu.lodLevel) {
+                problem = checkSameVoxel(gpuSpace, cpuSpace);
+            } else if (gpu.hit && cpu.hit && gpu.instance != cpuInstance &&
+                       coplanarInstanceHits(gpuSpace, cpuSpace, ray)) {
+                // Rule (c): accepted as is (problem stays null).
             } else {
-                problem = checkDifferentVoxels(ray, gpu, cpu);
+                problem = checkDifferentVoxels(gpuSpace, cpuSpace);
             }
 
             if (problem == nullptr) {
@@ -312,7 +405,7 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
             }
             ++result.mismatches;
             if (result.firstMismatch.empty())
-                result.firstMismatch = describePixel(x, y, ray, gpu, cpu, problem);
+                result.firstMismatch = describePixel(x, y, ray, gpu, cpu, cpuInstance, problem);
         }
     }
 

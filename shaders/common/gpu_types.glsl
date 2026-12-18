@@ -53,9 +53,48 @@ struct TvFrameUniforms {
     float lodScale;      // M7: 0 = LOD off (voxel/lod.hpp)
     uint64_t lodNodes;   // TvNodeLod[node count]; 0 = LOD off
     uint64_t lodRecords; // TvLodRecord[]; set whenever lodNodes is
+    // M8 moving objects (voxel/object.hpp, scene_traverse.glsl).
+    uint64_t instances;    // TvInstance[instanceCount]
+    uint64_t bvhNodes;     // TvBvhNode[bvhNodeCount]
+    uint64_t bvhLeafSlots; // uint[]
+    uint instanceCount;
+    uint bvhNodeCount;     // 0 = no active object
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
+};
+
+// GpuInstance (gpu_types.hpp), 224 bytes. Matrix rows: m[0], m[1], m[2] = (a, b, c, d);
+// apply with tvXformPoint / tvXformVector (scene_traverse.glsl), never with a mat3x4 multiply
+// (the operation order is part of the contract).
+#define TV_MAX_OBJECT_SLOTS 4096u
+#define TV_INSTANCE_ACTIVE 1u
+#define TV_INSTANCE_MOVED 2u
+struct TvInstance {
+    vec4 worldToObject[3];
+    vec4 objectToWorld[3];
+    vec4 prevWorldToObject[3];
+    vec4 prevObjectToWorld[3];
+    uint64_t nodes;
+    uint64_t attrs;
+    uint rootLevel;
+    uint flags;
+    uint reserved0;
+    uint reserved1;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvInstanceRef {
+    TvInstance i[];
+};
+// voxel::BvhNode, 32 bytes: count > 0: leaf over leafSlots[leftOrFirst .. + count);
+// count == 0: children leftOrFirst and leftOrFirst + 1.
+struct TvBvhNode {
+    vec3 bmin;
+    uint leftOrFirst;
+    vec3 bmax;
+    uint count;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvBvhNodeRef {
+    TvBvhNode n[];
 };
 
 struct TvMaterial {
@@ -145,6 +184,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvTaaRef {
 #define TV_PT_JITTER 32u
 #define TV_PT_EDITED 64u        // M8: cap gathered history n to kEditHistoryCap
 const float kEditHistoryCap = 16.0;
+#define TV_PT_OBJECTS_MOVED 128u // M8: cap gathered history n to kObjectHistoryCap
+const float kObjectHistoryCap = 32.0;
 #define TV_TAA_HAVE_PREV 1u
 
 // Light cache (M6; see gpu_types.hpp and render/light_cache.hpp).
@@ -253,13 +294,55 @@ uvec4 tvPackVisibility(bool hit, ivec3 voxel, ivec3 normal, uint lodLevel, uint 
                      0x80000000u,
                  floatBitsToUint(t), attr);
 }
+// Object hits (M8, gpu_types.hpp): face code 7 marks the texel (the local face code moves to
+// the lodLevel bits); the instance id (slot + 1) is spread over spare bits. Instance 0 =
+// world or miss.
+#define TV_VIS_OBJECT_FACE 7u
+uvec4 tvPackObjectVisibility(uint instance, ivec3 voxel, ivec3 normal, float t, uint attr) {
+    return uvec4(uint(voxel.x) | (((instance >> 8) & 3u) << 14) | (uint(voxel.y) << 16) |
+                     (((instance >> 10) & 3u) << 30),
+                 uint(voxel.z) | (((instance >> 12) & 3u) << 14) | (TV_VIS_OBJECT_FACE << 16) |
+                     (tvEncodeFace(normal) << 19) | ((instance & 255u) << 23) | 0x80000000u,
+                 floatBitsToUint(t), attr);
+}
 bool tvVisHit(uvec4 v) { return (v.y & 0x80000000u) != 0u; }
-ivec3 tvVisVoxel(uvec4 v) { return ivec3(int(v.x & 0xFFFFu), int(v.x >> 16), int(v.y & 0xFFFFu)); }
-ivec3 tvVisNormal(uvec4 v) { return tvDecodeFace((v.y >> 16) & 7u); }
-uint tvVisLodLevel(uvec4 v) { return (v.y >> 19) & 15u; }
+bool tvVisIsObject(uvec4 v) { return tvVisHit(v) && ((v.y >> 16) & 7u) == TV_VIS_OBJECT_FACE; }
+uint tvVisInstance(uvec4 v) {
+    if (!tvVisIsObject(v)) return 0u;
+    return ((v.y >> 23) & 255u) | (((v.x >> 14) & 3u) << 8) | (((v.x >> 30) & 3u) << 10) |
+           (((v.y >> 14) & 3u) << 12);
+}
+// Voxel and face normal: object-local for object hits (see tvVisWorldNormal).
+ivec3 tvVisVoxel(uvec4 v) {
+    if (tvVisIsObject(v)) {
+        return ivec3(int(v.x & 0x3FFFu), int((v.x >> 16) & 0x3FFFu), int(v.y & 0x3FFFu));
+    }
+    return ivec3(int(v.x & 0xFFFFu), int(v.x >> 16), int(v.y & 0xFFFFu));
+}
+// Face code 0..6 of the hit (object hits: the local face); never 7. Use this, not the bits.
+uint tvVisFaceCode(uvec4 v) { return tvVisIsObject(v) ? (v.y >> 19) & 7u : (v.y >> 16) & 7u; }
+ivec3 tvVisNormal(uvec4 v) { return tvDecodeFace(tvVisFaceCode(v)); }
+uint tvVisLodLevel(uvec4 v) { return tvVisIsObject(v) ? 0u : (v.y >> 19) & 15u; }
 int tvVisCellSize(uvec4 v) { return 1 << int(tvVisLodLevel(v)); }
-uint tvVisSteps(uvec4 v) { return (v.y >> 23) & 0xFFu; }
+uint tvVisSteps(uvec4 v) { return tvVisIsObject(v) ? 0u : (v.y >> 23) & 0xFFu; }
 float tvVisT(uvec4 v) { return uintBitsToFloat(v.z); }
+// World-space face normal of a hit texel: vec3(tvVisNormal) for the world; for object hits
+// the local axis normal rotated by the instance's objectToWorld (vector part, the
+// tvXformVector order: (a * n.x + b * n.y) + c * n.z, written out here so this file needs no
+// other include). `instances` = frame.instances (only read for object hits).
+vec3 tvVisWorldNormal(uvec4 v, uint64_t instances) {
+    const vec3 n = vec3(tvVisNormal(v));
+    const uint inst = tvVisInstance(v);
+    if (inst == 0u) return n;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * n.x + m.y * n.y) + m.z * n.z;
+        r[k] = x;
+    }
+    return r;
+}
 
 uint64_t tvVoxelKey(ivec3 v) {
     return uint64_t(uint(v.x) & 0xFFFFu) | (uint64_t(uint(v.y) & 0xFFFFu) << 16) |

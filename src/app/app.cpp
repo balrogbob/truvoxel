@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "render/gpu_types.hpp"
 #include "render/light_cache.hpp"
 #include "render/light_list.hpp"
+#include "render/object_pool.hpp"
 #include "render/path_reference.hpp"
 #include "render/pt_common.hpp"
 #include "render/pt_compare.hpp"
@@ -43,6 +45,7 @@
 #include "render/voxel_renderer.hpp"
 #include "render/voxel_scene.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 #include "voxel/world.hpp"
@@ -317,11 +320,16 @@ void printUsage(std::FILE* out) {
                  "  --edit-workers N   chunk rebuild threads (0..256, default 0 = automatic)\n"
                  "  --edit-check       8 scripted edits, each settled (non-blocking commits) and updated in\n"
                  "                     place; then the --verify check on the world and validate()\n"
+                 "  --objects N        N demo objects (crate, rock, lamp) orbiting the default view (0..4096); in the\n"
+                 "                     window O spawns a tumbling crate ahead of the camera, P pauses motion\n"
+                 "  --objects-still    the demo objects stay at their t = 0 places (required with --pt-reference)\n"
+                 "  --object-check N   N path-traced frames with moving objects (N = 2..256, needs --objects):\n"
+                 "                     the --verify traversal check with objects, hits on objects, finite HDR\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
-                 "                     --cache-* checks, --stability-check, --lod-check and --edit-check are\n"
-                 "                     mutually exclusive\n"
+                 "                     --cache-* checks, --stability-check, --lod-check, --edit-check and\n"
+                 "                     --object-check are mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
@@ -486,6 +494,8 @@ struct OverlayInfo {
     const CommitRecord& lastCommit; // the last commit that changed the scene
     uint32_t chunksInFlight;  // worker jobs running (the last commit)
     uint32_t chunksPending;   // dirty chunks not yet submitted (the last commit)
+    uint32_t objectCount;     // M8: demo objects in the scene (0 = none)
+    bool objectsStill;        // --objects-still
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -609,8 +619,11 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
         text.print(1, row++, DebugText::Green, "lod: on (bias %.2f, F8)", static_cast<double>(o.lodBias));
     else
         text.print(1, row++, DebugText::Grey, "lod: off (F8)");
+    if (o.objectCount != 0)
+        text.print(1, row++, DebugText::Green, "objects: %u (%s)", o.objectCount,
+                   o.objectsStill ? "still" : "moving");
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  click to capture mouse (look, edit)");
-    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  Esc release mouse / quit");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  O spawn  P pause  Esc release mouse / quit");
 
     text.setBackground(false);
 }
@@ -785,14 +798,15 @@ bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>
 // the GPU unique-voxel count with the CPU count of the same texels. Returns true when it passed.
 bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
                      const ImageReadback& readback, const AppOptions& options,
-                     bool countedLastFrame, const voxel::LodData* lod) {
+                     bool countedLastFrame, const voxel::LodData* lod,
+                     std::span<const voxel::ObjectSlot> objects) {
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
     // The verified frame's own uniforms (lodScale included); the LOD data only when that frame used LOD.
     const FrameUniforms& frame = renderer.frameUniforms();
     const bool lodOnFrame = frame.lodNodes != 0 && frame.lodScale > 0.0f;
     TV_LOG_INFO("verify: level of detail %s", lodOnFrame ? "on" : "off");
     const TraversalCheckResult result =
-        checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr);
+        checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr, objects);
 
     TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing, %llu mismatches",
                 static_cast<unsigned long long>(result.checked), options.verifyStride,
@@ -887,7 +901,8 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
     FrameUniforms frame = renderer.frameUniforms();
     frame.seed = kPtReferenceSeed;
     const auto start = std::chrono::steady_clock::now();
-    const PtImage cpu = renderReference(tree, materials, lights, frame, options.ptReferenceSpp);
+    const PtImage cpu = renderReference(tree, materials, lights, frame, options.ptReferenceSpp,
+                                        0, nullptr, renderer.lastObjectSlots());
     const double cpuSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     TV_LOG_INFO("pt-reference: %ux%u, GPU %u spp, CPU %u spp (seed 0x%08X) in %.3f s", gpu.width,
@@ -1466,6 +1481,188 @@ bool runLodCheck(const AppOptions& options, const std::vector<LodCheckPhase>& ph
     return passed;
 }
 
+// M8 demo objects (--objects, --objects-still, --object-check; app.hpp). Three shapes are built
+// once: a crate (object k % 3 == 0), a rock and a lamp. Object k orbits ahead of the scene's
+// default camera with a radius, rate, phase, bob and tumble taken from a hash of k, so every
+// transform is a function of (k, t) and a run repeats. t = frame / 60 s (0 when still).
+constexpr uint32_t kObjectCheckMinFrames = 2;   // --object-check N: N frames
+constexpr uint32_t kObjectCheckMaxFrames = 256;
+constexpr uint32_t kDemoShapeCount = 3;         // crate, rock, lamp
+constexpr double kObjectFramesPerSecond = 60.0; // t advances this fast per frame (moving objects)
+constexpr float kSpawnDistance = 800.0f;              // O: crate spawn distance ahead (voxels, 2 m)
+constexpr float kDemoOrbitMin = 0.05f;          // orbit radius, of the scene size: 0.05 .. 0.2
+constexpr float kDemoOrbitSpan = 0.15f;
+constexpr float kDemoCentreAhead = 0.3f;        // orbit centre, of the scene size, ahead of the camera
+constexpr int32_t kCrateSize = 48;              // demo crate: voxels per side, wall thickness
+constexpr int32_t kCrateWall = 4;
+constexpr float kRockRadius = 24.0f;            // demo rock: sphere, in a 64^3 shape
+constexpr int32_t kLampSize = 12;               // demo lamp: an emissive cube
+
+// Deterministic hash of (k, salt) to [0, 1) (a PCG-style integer hash).
+float hashUnit(uint32_t k, uint32_t salt) {
+    uint32_t h = k * 747796405u + salt * 2891336453u + 0x9E3779B9u;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return static_cast<float>(h >> 8) * (1.0f / 16777216.0f);
+}
+
+voxel::VoxelAttr materialAttr(world::Material material) {
+    return voxel::VoxelAttr{static_cast<uint16_t>(material), 0};
+}
+
+void fillIfNonEmpty(voxel::VoxelTree& tree, ivec3 lo, ivec3 hi, voxel::VoxelAttr attr) {
+    if (lo.x < hi.x && lo.y < hi.y && lo.z < hi.z)
+        tree.fillBox(lo, hi, attr);
+}
+
+// A hollow crate of `size` voxels per side with walls `wall` thick, in horizontal bands of
+// size / 6 voxels alternating kRed and kWhite. The shape's corner is at the origin.
+void buildCrate(voxel::VoxelTree& tree, int32_t size, int32_t wall) {
+    const int32_t band = std::max(1, size / 6);
+    for (int32_t y0 = 0, index = 0; y0 < size; y0 += band, ++index) {
+        const int32_t y1 = std::min(size, y0 + band);
+        const voxel::VoxelAttr attr =
+            materialAttr(index % 2 == 0 ? world::kRed : world::kWhite);
+        fillIfNonEmpty(tree, {0, y0, 0}, {size, std::min(y1, wall), size}, attr);            // bottom
+        fillIfNonEmpty(tree, {0, std::max(y0, size - wall), 0}, {size, y1, size}, attr);    // top
+        const int32_t yLo = std::max(y0, wall);
+        const int32_t yHi = std::min(y1, size - wall);
+        fillIfNonEmpty(tree, {0, yLo, 0}, {size, yHi, wall}, attr);                         // -z
+        fillIfNonEmpty(tree, {0, yLo, size - wall}, {size, yHi, size}, attr);               // +z
+        fillIfNonEmpty(tree, {0, yLo, wall}, {wall, yHi, size - wall}, attr);               // -x
+        fillIfNonEmpty(tree, {size - wall, yLo, wall}, {size, yHi, size - wall}, attr);     // +x
+    }
+}
+
+// Demo shape kinds: 0 crate, 1 rock, 2 lamp. Each is a rootLevel 4 tree (64 voxels per side).
+std::unique_ptr<voxel::VoxelTree> makeDemoShape(uint32_t kind) {
+    auto tree = std::make_unique<voxel::VoxelTree>(4u);
+    if (kind == 0) {
+        buildCrate(*tree, kCrateSize, kCrateWall);
+    } else if (kind == 1) {
+        tree->fillSphere(vec3(32.0f, 32.0f, 32.0f), kRockRadius, materialAttr(world::kStone));
+    } else {
+        tree->fillBox({0, 0, 0}, {kLampSize, kLampSize, kLampSize}, materialAttr(world::kLamp));
+    }
+    return tree;
+}
+
+// The pivot (object-space point at the transform's position): the shape's centre.
+vec3 demoPivot(uint32_t kind) {
+    constexpr float kCentre[kDemoShapeCount] = {kCrateSize * 0.5f, 32.0f, kLampSize * 0.5f};
+    return vec3(kCentre[kind], kCentre[kind], kCentre[kind]);
+}
+
+// One demo object: its shape kind, its index k (the hash), and its orbit.
+struct DemoObject {
+    uint32_t kind = 0;
+    uint32_t k = 0;
+    vec3 centre{};       // orbit centre (world)
+    float radius = 0.0f; // orbit radius (voxels)
+};
+
+// The transform of a demo object at time t (seconds): it orbits the centre, bobs, and tumbles.
+voxel::RigidTransform demoTransform(const DemoObject& d, double t) {
+    const uint32_t k = d.k;
+    const float omega = 0.2f + 0.6f * hashUnit(k, 2); // orbit rate (rad/s)
+    const float phase = 6.2831853f * hashUnit(k, 3);
+    const float angle = phase + omega * static_cast<float>(t);
+    const vec3 position = d.centre + vec3(d.radius * std::cos(angle),
+                                          0.2f * d.radius * std::sin(2.0f * angle),
+                                          d.radius * std::sin(angle));
+    vec3 axis(2.0f * hashUnit(k, 6) - 1.0f, 2.0f * hashUnit(k, 7) - 1.0f,
+              2.0f * hashUnit(k, 8) - 1.0f);
+    axis = dot(axis, axis) > 1e-6f ? normalize(axis) : vec3(0.0f, 1.0f, 0.0f);
+    const float spin = 1.0f + 2.0f * hashUnit(k, 4); // tumble rate (rad/s)
+    voxel::RigidTransform transform;
+    transform.rotation = voxel::quatFromAxisAngle(axis, spin * static_cast<float>(t));
+    transform.position = position;
+    transform.pivot = demoPivot(d.kind); // rotate about the shape's centre, not its corner
+    return transform;
+}
+
+struct ObjectDemo {
+    std::array<std::unique_ptr<voxel::VoxelTree>, kDemoShapeCount> shapes; // stable addresses
+    std::vector<DemoObject> specs;            // parallel to objects
+    std::vector<voxel::SceneObject> objects;  // slot s = objects[s], persistent
+};
+
+// `count` objects for the scene of `sceneSize` voxels, placed at t = 0 (prevTransform = transform).
+void buildObjectDemo(ObjectDemo& demo, const Camera& camera, uint32_t sceneSize, uint32_t count) {
+    for (uint32_t kind = 0; kind < kDemoShapeCount; ++kind) {
+        demo.shapes[kind] = makeDemoShape(kind);
+    }
+    const float size = static_cast<float>(sceneSize);
+    const vec3 centre = camera.position + camera.forward() * (kDemoCentreAhead * size);
+    demo.specs.reserve(count);
+    demo.objects.reserve(count);
+    for (uint32_t k = 0; k < count; ++k) {
+        DemoObject d;
+        d.kind = k % kDemoShapeCount;
+        d.k = k;
+        d.centre = centre;
+        d.radius = size * (kDemoOrbitMin + kDemoOrbitSpan * hashUnit(k, 1));
+        voxel::SceneObject object;
+        object.shape = demo.shapes[d.kind].get();
+        object.transform = demoTransform(d, 0.0);
+        object.prevTransform = object.transform;
+        demo.specs.push_back(d);
+        demo.objects.push_back(object);
+    }
+}
+
+// Each frame: prevTransform takes last frame's transform, the transform moves to time t.
+void updateObjectDemo(ObjectDemo& demo, double t) {
+    for (size_t i = 0; i < demo.objects.size(); ++i) {
+        demo.objects[i].prevTransform = demo.objects[i].transform;
+        demo.objects[i].transform = demoTransform(demo.specs[i], t);
+    }
+}
+
+// --object-check: the last frame's visibility (traversal check with the objects, which must
+// pass), some texels on objects, and a finite HDR image. Returns true when all of that holds.
+bool runObjectCheck(const AppOptions& options, const voxel::World& target,
+                    const VoxelRenderer& renderer, const ImageReadback& visibility,
+                    const ImageReadback& hdr, bool lastFrameRecorded, bool countedLastFrame) {
+    if (!lastFrameRecorded) {
+        TV_LOG_ERROR("object-check: the last frame was not rendered");
+        return false;
+    }
+    const std::vector<voxel::ObjectSlot>& slots = renderer.lastObjectSlots();
+    bool passed = true;
+    if (slots.empty()) {
+        TV_LOG_ERROR("object-check: the last frame had no active object slots");
+        passed = false;
+    }
+    uint64_t objectPixels = 0;
+    const std::vector<VisibilityTexel> texels = copyTexels(visibility);
+    for (const VisibilityTexel& texel : texels) {
+        if (unpackVisibility(texel).instance != 0)
+            ++objectPixels;
+    }
+    if (objectPixels == 0) {
+        TV_LOG_ERROR("object-check: no pixel of the last frame hits an object");
+        passed = false;
+    }
+    const voxel::LodData worldLod = worldLodData(target);
+    if (!verifyLastFrame(target.view(), renderer, visibility, options, countedLastFrame, &worldLod,
+                         slots))
+        passed = false;
+    const uint64_t nonFinite = countNonFinite(copyRgb(hdr));
+    if (nonFinite != 0) {
+        TV_LOG_ERROR("object-check: %llu non-finite HDR values",
+                     static_cast<unsigned long long>(nonFinite));
+        passed = false;
+    }
+    TV_LOG_INFO("object-check: %zu objects, %llu of %zu pixels on objects, %llu non-finite HDR values: %s",
+                slots.size(), static_cast<unsigned long long>(objectPixels), texels.size(),
+                static_cast<unsigned long long>(nonFinite), passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
@@ -1632,6 +1829,13 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.editWorkers = parseUnsigned(arg, takeValue(argc, argv, i), 0, 256);
         } else if (std::strcmp(arg, "--edit-check") == 0) {
             opts.editCheck = true;
+        } else if (std::strcmp(arg, "--objects") == 0) {
+            opts.objects = parseUnsigned(arg, takeValue(argc, argv, i), 0, kMaxObjectSlots);
+        } else if (std::strcmp(arg, "--objects-still") == 0) {
+            opts.objectsStill = true;
+        } else if (std::strcmp(arg, "--object-check") == 0) {
+            opts.objectCheck = parseUnsigned(arg, takeValue(argc, argv, i), kObjectCheckMinFrames,
+                                             kObjectCheckMaxFrames);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -1644,10 +1848,33 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.taaCheck ? 1 : 0) + (opts.cacheReference != 0 ? 1 : 0) +
                       (opts.cacheRevisitCheck ? 1 : 0) + (opts.cacheShadowCheck ? 1 : 0) +
                       (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
-                      (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0);
+                      (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0) +
+                      (opts.objectCheck != 0 ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
-                   "--cache-* checks, --stability-check, --lod-check and --edit-check are mutually exclusive");
+                   "--cache-* checks, --stability-check, --lod-check, --edit-check and --object-check "
+                   "are mutually exclusive");
+    if (opts.objectsStill && opts.objects == 0)
+        usageError("--objects-still requires --objects N");
+    if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
+        usageError("--pt-reference with --objects requires --objects-still");
+    // The checks that spawn no demo objects (see objectsEnabled in the run); logged once, here.
+    const bool objectsIgnored = opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck ||
+                                cacheChecks || opts.stabilityCheck || opts.lodCheck != 0 ||
+                                opts.editCheck;
+    if (opts.objects != 0 && objectsIgnored)
+        TV_LOG_WARN("--objects is ignored with --temporal-check, --denoise-check, --taa-check, the "
+                    "--cache-* checks, --stability-check, --lod-check and --edit-check");
+    if (opts.objectCheck != 0) {
+        if (opts.objects == 0)
+            usageError("--object-check requires --objects N (N >= 1)");
+        if (framesGiven && opts.frames != opts.objectCheck)
+            usageError("--object-check " + std::to_string(opts.objectCheck) + " needs --frames " +
+                       std::to_string(opts.objectCheck) + ", got " + std::to_string(opts.frames));
+        opts.frames = opts.objectCheck;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.countUnique = true; // --verify's unique count is compared on the last frame
+    }
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
     if (tileGiven && opts.cacheReference == 0)
@@ -1872,6 +2099,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     RenderGraph graph(context, allocator, heap, profiler, deletions);
     Uploader uploader(context, allocator);
     GpuVoxelScene gpuScene(context, allocator);
+    GpuObjectPool objectPool(context, allocator, uploader, deletions); // M8 object shapes
     ImageReadback verifyReadback(context, allocator);
     ImageReadback screenshotReadback(context, allocator);
     ImageReadback denoiseReadback(context, allocator);
@@ -1982,8 +2210,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const uint32_t hdrPeriod = lodChecking ? options.lodCheck : (stabilityChecking ? kStabilityFrames : 0);
     // M8: --edit-check runs its own edits (the interactive edit tools are off in every scripted mode).
     const bool editChecking = options.editCheck;
+    // M8: --object-check runs on a still camera (scripted). The demo objects are on for the plain
+    // run, --verify and --pt-reference only; every other check spawns none.
+    const bool objectChecking = options.objectCheck != 0;
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
-                          cacheChecking || stabilityChecking || lodChecking || editChecking;
+                          cacheChecking || stabilityChecking || lodChecking || editChecking ||
+                          objectChecking;
+    const bool objectsEnabled = options.objects != 0 &&
+                                !(temporalChecking || denoiseChecking || taaChecking || cacheChecking ||
+                                  stabilityChecking || lodChecking || editChecking);
     const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking ||
                                stabilityChecking || lodChecking;
     const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking ||
@@ -2015,6 +2250,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // M8 editing: the interactive brush's repeat clocks (seconds since startTime; 0 = a press
     // acts at once), the last commit that changed the scene (overlay), and --edit-check's records.
     const bool editing = !scripted;
+    // M8 demo objects, built around the scene's default camera (the orbit centre does not follow
+    // the fly camera).
+    // Interactive runs build the shapes even without --objects, so O can spawn crates.
+    ObjectDemo objectDemo;
+    if (objectsEnabled || editing)
+        buildObjectDemo(objectDemo, sceneInfo.defaultCamera, options.sceneSize,
+                        objectsEnabled ? options.objects : 0);
+    double objectClock = 0.0;     // demo time (s): advances 1/kObjectFramesPerSecond per frame
+    bool objectsPaused = false;   // P toggles (interactive)
     double nextEraseAt = 0.0;
     double nextPlaceAt = 0.0;
     CommitRecord lastCommit;
@@ -2146,6 +2390,20 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (!scripted && window.keyPressed(Key::F7)) lightCacheOn = !lightCacheOn;
         if (!scripted && window.keyPressed(Key::F8)) lodOn = !lodOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
+        if (editing && window.keyPressed(Key::P)) objectsPaused = !objectsPaused;
+        if (editing && window.keyPressed(Key::O) && objectDemo.objects.size() < kMaxObjectSlots) {
+            // A crate 2 m ahead of the camera, tumbling in place (orbit radius 0).
+            DemoObject d;
+            d.kind = 0;
+            d.k = static_cast<uint32_t>(objectDemo.objects.size());
+            d.centre = camera.position + camera.forward() * kSpawnDistance;
+            voxel::SceneObject object;
+            object.shape = objectDemo.shapes[0].get();
+            object.transform = demoTransform(d, options.objectsStill ? 0.0 : objectClock);
+            object.prevTransform = object.transform;
+            objectDemo.specs.push_back(d);
+            objectDemo.objects.push_back(object);
+        }
 
         // Only reset the fence once we know work will be submitted for it.
         TV_VK_CHECK(vkResetFences(device, 1, &frame.inFlight));
@@ -2270,6 +2528,17 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             params.sunDirection = turnSunQuarter(params.sunDirection);
         if (options.sunSize != 0.0f)
             params.pathTrace.sunAngularRadius = static_cast<float>(options.sunSize * kDegToRad);
+        // M8: the objects move to their time for this frame. The pool uploads any new shape before
+        // the frame is recorded (the frames in flight keep the buffers they read).
+        if (!objectDemo.objects.empty()) {
+            const double objectTime = options.objectsStill ? 0.0 : objectClock;
+            if (!objectsPaused)
+                objectClock += 1.0 / kObjectFramesPerSecond;
+            updateObjectDemo(objectDemo, objectTime);
+            objectPool.sync(objectDemo.objects);
+            params.objects = std::span<const voxel::SceneObject>(objectDemo.objects);
+            params.objectPool = &objectPool;
+        }
         const ImageHandle visibility = renderer.addPasses(graph, gpuScene, hdr, params);
 
         // Readbacks for --verify and --screenshot happen on the last frame, before present.
@@ -2277,9 +2546,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
-            if (verifying || cacheChecking || editChecking)
+            if (verifying || cacheChecking || editChecking || objectChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
+            if (objectChecking)
+                hdrB.addPass(graph, "hdr_object_readback", hdr, renderExtent, 8);
             if (screenshotting)
                 screenshotReadback.addPass(graph, "screenshot_readback", hdr, renderExtent, 8);
             if (denoiseChecking)
@@ -2339,7 +2610,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    options.brushRadius,
                                    lastCommit,
                                    hudInFlight,
-                                   hudPending};
+                                   hudPending,
+                                   static_cast<uint32_t>(objectDemo.objects.size()),
+                                   options.objectsStill || objectsPaused};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -2520,7 +2793,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 // The world's own LOD (the arrays the GPU reads) and its committed voxels.
                 const voxel::LodData worldLod = worldLodData(voxelWorld);
                 if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options,
-                                     lastFrameCounted, &worldLod))
+                                     lastFrameCounted, &worldLod, renderer.lastObjectSlots()))
                     runFailed = true;
                 // The world's LOD against a full rebuild, so the check above is not only
                 // comparing the world with itself (--edit-check validates in runEditCheck).
@@ -2573,6 +2846,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     if (lodChecking && !runLodCheck(options, lodPhases))
         runFailed = true;
     if (editChecking && !runEditCheck(voxelWorld, editRecords, lastFrameRecorded))
+        runFailed = true;
+    if (objectChecking &&
+        !runObjectCheck(options, voxelWorld, renderer, verifyReadback, hdrB, lastFrameRecorded,
+                        lastFrameCounted))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the

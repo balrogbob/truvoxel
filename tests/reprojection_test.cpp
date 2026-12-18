@@ -1,6 +1,7 @@
 // Tests for temporal reuse of path-tracing history: the projection inverse, bilinear taps,
 // the same-surface test, tolerances, TAA jitter, and the previous-frame rule end to end on
 // the CPU (render/reprojection, render/camera, voxel/raycast).
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -445,4 +446,91 @@ TV_TEST(ReprojectCoarseFaceFlip) {
     // Without coarse, the same opposing face is accepted only when the codes match.
     TV_CHECK(tv::tapAccepted(prev, opposingTexel, x, y, ivec3{-1, 0, 0}, p, tol, false));
     TV_CHECK(!tv::tapAccepted(prev, opposingTexel, x, y, ivec3{1, 0, 0}, p, tol, false));
+}
+
+TV_TEST(ReprojectWorldRejectsObjectTexel) {
+    // M8: a world pixel never takes history from an object hit, even one on the same plane.
+    const Camera c = makeCamera(vec3(0.5f, 1.0f, -2.0f), 0.2f, -0.1f);
+    const FrameUniforms prev = makeFrame(c, 40, 30);
+    const uint32_t px = 12, py = 9;
+    const float t = 20.0f;
+    const vec3 p = tv::hitPoint(prev, px, py, t);
+    const float tol = 1.5f;
+
+    DecodedVisibility d;
+    d.hit = true;
+    d.voxel = ivec3{1, 2, 3};
+    d.normal = ivec3{0, 1, 0};
+    d.t = t;
+    d.instance = 0;
+    TV_CHECK(tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
+                             static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false));
+    d.instance = 3;
+    TV_CHECK(!tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
+                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, false));
+    TV_CHECK(!tv::tapAccepted(prev, tv::packVisibility(d), static_cast<int32_t>(px),
+                              static_cast<int32_t>(py), ivec3{0, 1, 0}, p, tol, true));
+}
+
+TV_TEST(ReprojectTapAcceptedObject) {
+    const Camera c = makeCamera(vec3(0.5f, 1.0f, -2.0f), 0.2f, -0.1f);
+    const FrameUniforms prev = makeFrame(c, 40, 30);
+    const int32_t px = 12, py = 9;
+    const float t = 20.0f;
+    const float tol = 1.5f;
+    const uint32_t instance = 5;
+
+    // Previous instance: identity matrices except a translation of (0, 2, 0) in the
+    // prevWorldToObject (row 1, d), so the local point of the same world hit is shifted by
+    // (0, 2, 0), along the face normal (0, 1, 0).
+    tv::GpuInstance inst{};
+    const float ident[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    std::copy(ident, ident + 12, inst.prevWorldToObject);
+    inst.prevWorldToObject[7] = 2.0f;
+
+    const vec3 q = tv::hitPoint(prev, static_cast<uint32_t>(px), static_cast<uint32_t>(py), t);
+    const vec3 pL = q + vec3(0.0f, 2.0f, 0.0f); // the local point of the current hit
+
+    DecodedVisibility d;
+    d.hit = true;
+    d.voxel = ivec3{7, 8, 9};
+    d.normal = ivec3{0, 1, 0};
+    d.t = t;
+    d.instance = instance;
+    d.material = 3;
+    const VisibilityTexel texel = tv::packVisibility(d);
+
+    // Same instance, same face, same local point: accepted.
+    TV_CHECK(tv::tapAcceptedObject(prev, texel, px, py, instance, ivec3{0, 1, 0}, pL, tol,
+                                   false, inst));
+    // Coarse: any non-opposing face is the same surface.
+    TV_CHECK(tv::tapAcceptedObject(prev, texel, px, py, instance, ivec3{0, 1, 0}, pL, tol,
+                                   true, inst));
+    // Half a tolerance off the plane: accepted; two tolerances off: rejected.
+    TV_CHECK(tv::tapAcceptedObject(prev, texel, px, py, instance,
+                                   ivec3{0, 1, 0}, pL + vec3(0.0f, 0.5f * tol, 0.0f), tol,
+                                   false, inst));
+    TV_CHECK(!tv::tapAcceptedObject(prev, texel, px, py, instance,
+                                    ivec3{0, 1, 0}, pL + vec3(0.0f, 2.0f * tol, 0.0f), tol,
+                                    false, inst));
+    // The untranslated point is not the local point of the previous hit: rejected.
+    TV_CHECK(!tv::tapAcceptedObject(prev, texel, px, py, instance, ivec3{0, 1, 0}, q, tol,
+                                    false, inst));
+    // Other face (not coarse), opposing face (coarse), other instance: rejected.
+    TV_CHECK(!tv::tapAcceptedObject(prev, texel, px, py, instance, ivec3{1, 0, 0}, pL, tol,
+                                    false, inst));
+    TV_CHECK(!tv::tapAcceptedObject(prev, texel, px, py, instance, ivec3{0, -1, 0}, pL, tol,
+                                    true, inst));
+    TV_CHECK(!tv::tapAcceptedObject(prev, texel, px, py, instance + 1, ivec3{0, 1, 0}, pL, tol,
+                                    false, inst));
+    // A world texel (instance 0) is never an object tap.
+    d.instance = 0;
+    TV_CHECK(!tv::tapAcceptedObject(prev, tv::packVisibility(d), px, py, instance,
+                                    ivec3{0, 1, 0}, pL, tol, false, inst));
+    // A miss is never accepted.
+    DecodedVisibility miss;
+    miss.hit = false;
+    miss.t = kInf;
+    TV_CHECK(!tv::tapAcceptedObject(prev, tv::packVisibility(miss), px, py, instance,
+                                    ivec3{0, 1, 0}, pL, tol, false, inst));
 }

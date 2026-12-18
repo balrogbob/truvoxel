@@ -97,7 +97,20 @@ void main() {
         vec2 q = vec2(0.0);
         bool ok;
         if (tvVisHit(vis)) {
-            const vec3 p = tvHitPoint(f, pixel, tvVisT(vis));
+            const uint inst = tvVisInstance(vis);
+            precise vec3 p = tvHitPoint(f, pixel, tvVisT(vis));
+            if (inst != 0u) {
+                // M8 (reprojection.hpp): an object pixel was at prevObjectToWorld * pL, pL being
+                // its hit point in object space (the primary traversal's ray).
+                const TvInstance I = TvInstanceRef(f.instances).i[inst - 1u];
+                vec3 camOrigin;
+                vec3 camDir;
+                tvCameraRay(f, pixel, camOrigin, camDir);
+                precise vec3 oL = tvXformPoint(I.worldToObject, f.cameraPosition);
+                precise vec3 dL = tvXformVector(I.worldToObject, camDir);
+                precise vec3 pL = oL + dL * tvVisT(vis);
+                p = tvXformPoint(I.prevObjectToWorld, pL);
+            }
             ok = tvProjectToPixel(prev, p, q);
         } else {
             vec3 origin;

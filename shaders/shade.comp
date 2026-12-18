@@ -135,9 +135,26 @@ vec3 skyColor(vec3 dir, vec3 sun) {
     return sky;
 }
 
-// Hash of a voxel coordinate to a bright, varied colour (VoxelId view).
-vec3 voxelColor(ivec3 v) {
+// Object-local vector to world space for an object hit (the tvXformVector order of
+// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
+vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
+    if (inst == 0u)
+        return v;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
+        r[k] = x;
+    }
+    return r;
+}
+
+// Hash of a voxel coordinate (and, for object hits, the instance id; instance 0 adds nothing)
+// to a bright, varied colour (VoxelId view).
+vec3 voxelColor(ivec3 v, uint inst) {
     uint h = uint(v.x) * 73856093u ^ uint(v.y) * 19349663u ^ uint(v.z) * 83492791u;
+    h ^= inst * 0x27d4eb2du;
     h ^= h >> 13;
     h *= 0x5bd1e995u;
     h ^= h >> 15;
@@ -170,7 +187,9 @@ void main() {
         const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w);
         const uint stored = S.storedNormal;
-        const vec3 n = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
+        // Object hits: the local normal rotated to world space (identity for world pixels).
+        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
+                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
         const float ndl = max(dot(n, f.sunDirection), 0.0);
         const vec3 lit = kSunColor * ndl + kSkyAmbient * (0.5 + 0.5 * n.y);
         colour = S.albedo * lit + S.emission;
@@ -181,7 +200,8 @@ void main() {
             break;
         const uint stored = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w).storedNormal;
-        const vec3 n = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
+        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
+                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
         colour = n * 0.5 + 0.5;
         break;
     }
@@ -217,8 +237,9 @@ void main() {
         // when the face has no entry (or the cache is off, pc.cache == 0).
         if (!hit)
             break;
+        // Object hits never use the light cache: magenta.
         float n = 0.0;
-        const bool found = pc.cache != uint64_t(0) &&
+        const bool found = !tvVisIsObject(vis) && pc.cache != uint64_t(0) &&
                            cacheLookup(pc.cache, tvVisVoxel(vis), tvEncodeFace(tvVisNormal(vis)),
                                        tvVisLodLevel(vis), n);
         if (!found) {
@@ -238,11 +259,11 @@ void main() {
     }
     case TV_VIEW_VOXEL_ID:
         if (hit)
-            colour = voxelColor(tvVisVoxel(vis));
+            colour = voxelColor(tvVisVoxel(vis), tvVisInstance(vis));
         break;
     case TV_VIEW_FACE:
         if (hit)
-            colour = vec3(tvVisNormal(vis)) * 0.5 + 0.5;
+            colour = tvVisWorldNormal(vis, f.instances) * 0.5 + 0.5;
         break;
     default:
         colour = vec3(1.0, 0.0, 1.0); // unknown view: magenta

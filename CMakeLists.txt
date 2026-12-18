@@ -78,6 +78,7 @@ add_library(tv_voxel STATIC
     src/voxel/lod.cpp
     src/voxel/tree_view.cpp
     src/voxel/world.cpp
+    src/voxel/object.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -129,6 +130,7 @@ add_library(tv_gpu STATIC
     src/render/voxel_scene.cpp
     src/render/readback.cpp
     src/render/voxel_renderer.cpp
+    src/render/object_pool.cpp
     # Window lives in platform/ but belongs here: Context depends on it and
     # Window depends on Vulkan types.
     src/platform/window.cpp
@@ -195,6 +197,8 @@ if(BUILD_TESTING)
         tests/light_cache_test.cpp
         tests/lod_test.cpp
         tests/world_test.cpp
+        tests/object_test.cpp
+        tests/object_render_test.cpp
         tests/stability_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
@@ -320,5 +324,18 @@ if(BUILD_TESTING)
                          gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
                          gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_pt_furnace gpu_pt_furnace_b4 gpu_pt_box gpu_pt_terrain gpu_pt_lights
+                         PROPERTIES LABELS gpu TIMEOUT 300)
+
+    # M8 moving voxel objects: 16 path-traced frames with objects moving (traversal check with the
+    # objects, hits on objects, finite HDR); the --verify check with still objects; the path tracer
+    # against the CPU reference with still objects (box 256: the 48-voxel demo objects would
+    # enclose the camera in a smaller room; here they cover about 2/3 of the view).
+    add_test(NAME gpu_object_check COMMAND truvoxel --render-size 240x135 --validation
+             --scene terrain --scene-size 256 --objects 8 --object-check 16)
+    add_test(NAME gpu_verify_objects COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 1024 --objects 24 --objects-still)
+    add_test(NAME gpu_pt_objects COMMAND truvoxel ${_pt_common} --scene box --scene-size 256
+             --objects 3 --objects-still --pt-reference 32)
+    set_tests_properties(gpu_object_check gpu_verify_objects gpu_pt_objects
                          PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

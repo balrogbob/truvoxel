@@ -246,8 +246,22 @@ exponent e through the visibility buffer and the light-cache key. Specification:
 Moving objects (debris, ships, placed structures) are small 64-trees of their own with a
 rigid transform. Traversal tests a ray against the world tree and against the objects
 whose bounds it crosses (an instance BVH rebuilt per frame), each in object space; the
-nearest hit wins, and hits carry an object id through the visibility buffer and the light
-cache key. The same instance layer is the TLAS of the hardware RT backend (M11).
+nearest hit wins, and hits carry an object id through the visibility buffer. The same
+instance layer is the TLAS of the hardware RT backend (M11).
+
+As built (src/voxel/object.hpp, shaders/common/scene_traverse.glsl): up to 4096 persistent
+object slots, each a shape of up to 4^7 voxels per side placed by a rigid transform (matrices
+computed in double, applied in float in a fixed operation order shared by CPU and GPU). The
+CPU rebuilds a binary BVH over the slots' world bounds every frame; every GPU trace (primary,
+shadow, bounce, cache refresh) walks it after the world ray. Object hits are traced at full
+detail (no LOD) and are not light-list sources (their emission reaches pixels through
+bounces). Object texels keep the instance id and object-local voxel and face (face code 7
+marks them). Object pixels are always path traced per pixel (they never use the light cache)
+and reproject through the previous transform; when any object moves, the gathered history is
+capped to 32 samples so moving shadows update. World cache entries include object shadows,
+and change detection cuts them when objects move. `--objects N` shows a demo (O spawns a
+crate, P pauses), and `--object-check` / `--verify` compare the GPU with the CPU scene ray
+cast.
 
 ### 6.3 Rigid bodies and destruction (M9)
 

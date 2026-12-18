@@ -661,7 +661,58 @@ TV_TEST(VisibilityLodLevelRoundTrip) {
     TV_CHECK_EQ((texel.y >> 19) & 0xFu, 15u);
     TV_CHECK_EQ(tv::unpackVisibility(texel).steps, 255u);
     TV_CHECK_EQ(tv::unpackVisibility(texel).lodLevel, 15u);
+    // A world e = 15 cell (a root-level group) is a world hit, not an object: face bits stay 0..6.
+    TV_CHECK(!tv::unpackVisibility(texel).instance);
     TV_CHECK(tv::unpackVisibility(texel).hit);
+}
+
+TV_TEST(VisibilityObjectRoundTrip) {
+    // M8 object hits: instance (1..4096) spread over bits 14/15 and 30/31 of x and y and the
+    // steps field; voxel coordinates up to 16383; decoded lodLevel 0, steps 0, instance back.
+    DecodedVisibility d;
+    d.hit = true;
+    d.t = 9.75f;
+    d.material = 200;
+    d.storedNormal = 0x8123;
+    for (uint32_t instance : {1u, 255u, 256u, 4096u, 1023u, 1024u, 3000u}) {
+        for (ivec3 v : {ivec3{0, 0, 0}, ivec3{16383, 16383, 16383}, ivec3{1234, 4321, 999}}) {
+            for (ivec3 n : {ivec3{1, 0, 0}, ivec3{0, 0, -1}, ivec3{0, 0, 0}}) {
+                d.instance = instance;
+                d.voxel = v;
+                d.normal = n;
+                d.steps = 42; // not stored for object hits
+                const VisibilityTexel texel = tv::packVisibility(d);
+                TV_CHECK(tv::unpackVisibility(texel).hit);
+                const DecodedVisibility back = tv::unpackVisibility(texel);
+                TV_CHECK_EQ(back.instance, instance);
+                TV_CHECK(back.voxel == v);
+                TV_CHECK(back.normal == n);
+                TV_CHECK_EQ(back.lodLevel, 0u);
+                TV_CHECK_EQ(back.steps, 0u);
+                TV_CHECK_EQ(back.material, uint16_t(200));
+                TV_CHECK_EQ(back.storedNormal, uint16_t(0x8123));
+                TV_CHECK_EQ(back.lodRecord, 0u);
+                TV_CHECK(back.t == d.t);
+                TV_CHECK_EQ(texel.w, 200u | (0x8123u << 16));
+                TV_CHECK_EQ((texel.y >> 16) & 7u, 7u);
+                TV_CHECK_EQ(tv::unpackVisibility(texel).instance, instance);
+            }
+        }
+    }
+    // Bit layout for instance 4096 (bit 12 -> y bit 14) and 1027 (bits 0..1, 8..9, 10).
+    d.instance = 4096;
+    d.voxel = ivec3{5, 6, 7};
+    d.normal = ivec3{0, 1, 0};
+    TV_CHECK_EQ(tv::packVisibility(d).x, 5u | (6u << 16));
+    TV_CHECK_EQ(tv::packVisibility(d).y, 7u | (1u << 14) | (7u << 16) | (3u << 19) | 0x80000000u);
+    d.instance = 1027; // 1027 = 0x403: bit 10 (x bit 30), bit 0 (y bits 23..)
+    TV_CHECK_EQ(tv::packVisibility(d).x, 5u | (6u << 16) | (1u << 30));
+    TV_CHECK_EQ(tv::packVisibility(d).y, 7u | (7u << 16) | (3u << 19) | (3u << 23) | 0x80000000u);
+    // A world hit (instance 0) keeps the world layout.
+    d.instance = 0;
+    d.lodLevel = 0;
+    d.steps = 0;
+    TV_CHECK_EQ(tv::packVisibility(d).y, 7u | (3u << 16) | 0x80000000u);
 }
 
 TV_TEST(VisibilityRoundTripMiss) {

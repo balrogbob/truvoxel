@@ -34,7 +34,28 @@ const float kKernel5[5] = float[](1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1
 
 // A pixel takes part in the filter when it hit a voxel with a non-zero face normal.
 bool shadingHit(uvec4 v) {
-    return tvVisHit(v) && ((v.y >> 16) & 7u) != 0u;
+    return tvVisHit(v) && tvVisFaceCode(v) != 0u;
+}
+
+// Object-local vector to world space for an object hit (the tvXformVector order of
+// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
+vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
+    if (inst == 0u)
+        return v;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
+        r[k] = x;
+    }
+    return r;
+}
+
+// World-space shading normal of a hit: tvShadingNormal on the stored normal and the (local, for
+// object hits) face, rotated to world space for object hits.
+vec3 tvVisShadingNormal(uvec4 vis, uint stored, uint64_t instances) {
+    return tvObjToWorldDir(tvVisInstance(vis), instances, tvShadingNormal(stored, tvVisNormal(vis)));
 }
 
 // Continuous world position of pixel `pixel` at distance t along its primary ray. Same
@@ -77,9 +98,11 @@ void main() {
     // Surface and illumination of the centre.
     const uvec2 pixelU = uvec2(pixel);
     precise vec3 pPos = tvHitPointAt(f, pixelU, tvVisT(centerVis));
-    const vec3 nP = tvShadingNormal(tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
-                                              tvVisLodLevel(centerVis), centerVis.w).storedNormal,
-                                    tvVisNormal(centerVis));
+    const uint centerInst = tvVisInstance(centerVis);
+    const vec3 nP = tvVisShadingNormal(centerVis,
+                                       tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                                 tvVisLodLevel(centerVis), centerVis.w).storedNormal,
+                                       f.instances);
     const vec3 illumP = center.rgb;
     const float footprint = tvPixelFootprintAt(f, length(pPos - f.cameraPosition));
     const float stepF = float(pc.step);
@@ -93,7 +116,9 @@ void main() {
             if (q.x < 0 || q.y < 0 || q.x >= width || q.y >= height)
                 continue;
             if (i != 0 || j != 0) {
-                if (!shadingHit(imageLoad(tvUImages2D[pc.visibility], q)))
+                // Taps of another instance (object or world) do not count.
+                const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
+                if (!shadingHit(qv) || tvVisInstance(qv) != centerInst)
                     continue;
             }
             const float w = blur3(i) * blur3(j);
@@ -121,13 +146,15 @@ void main() {
                 w = h;
             } else {
                 const uvec4 qVis = imageLoad(tvUImages2D[pc.visibility], q);
-                if (!shadingHit(qVis))
+                // weight 0 across instances: never blur between object and world or objects.
+                if (!shadingHit(qVis) || tvVisInstance(qVis) != centerInst)
                     continue;
                 precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qVis));
-                const vec3 nQ = tvShadingNormal(tvSurface(TvMaterialRef(pc.materials),
-                                                          TvLodRecordRef(f.lodRecords),
-                                                          tvVisLodLevel(qVis), qVis.w).storedNormal,
-                                                tvVisNormal(qVis));
+                const vec3 nQ = tvVisShadingNormal(qVis,
+                                                   tvSurface(TvMaterialRef(pc.materials),
+                                                             TvLodRecordRef(f.lodRecords),
+                                                             tvVisLodLevel(qVis), qVis.w).storedNormal,
+                                                   f.instances);
                 const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
                 const float wp = exp(-abs(dot(nP, pQ - pPos)) / (footprint * stepF + 1e-3));
                 const float wl = exp(-abs(lumP - tvLuminance(qSample.rgb)) / sigmaL);

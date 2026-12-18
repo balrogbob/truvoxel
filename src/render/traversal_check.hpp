@@ -7,6 +7,7 @@
 
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/object.hpp"
 #include "voxel/tree_view.hpp"
 
 namespace tv {
@@ -58,6 +59,19 @@ struct TraversalCheckResult {
 // level lodLevel and, for lodLevel > 0, record == the texel's w (the surface id; lodLevel 0:
 // attr A as before). cpuUniqueVoxels counts distinct (min corner) of hit cells, as
 // the GPU hash set does. With LOD disabled all of this is the M3 check unchanged.
+// Moving objects (M8): the CPU result is voxel::raycastScene(tree, view, objects, ray, +inf)
+// and the texel is decoded with its instance (gpu_types.hpp). Exact additionally requires the
+// same instance; for object hits "voxel", "face" and "stored attribute" are the object's
+// (local voxel, local face, the shape's attr). Grazing for a difference that involves an
+// object hit on either side: every reported object hit is a solid voxel of its shape with the
+// reported attr, and either |tGpu - tCpu| * |dir| <= eps, or the earlier hit's point (in its
+// own space: localOrigin + localDir * t, for the GPU side recomputed with the slot's
+// worldToObject) lies within eps of an edge of its voxel (within eps of two face planes),
+// with eps computed as above from the coordinates of that space (and world misses vs
+// object hits likewise). When both sides hit different instances, the difference is also
+// accepted as grazing if |tGpu - tCpu| * |dir| <= eps (coplanar object/world or object/object
+// faces). Object hits are not counted in cpuUniqueVoxels (the GPU's hash set
+// skips them). With no active slot this is the M7 check unchanged.
 // These rules assume the GPU builds the same ray bit for bit (camera.glsl uses `precise` and
 // invWidth/invHeight for that), so only traversal rounding differs. They deliberately do not
 // tolerate ray-setup error: an origin error of about 2e-3 voxels shifts t at face interiors
@@ -66,6 +80,7 @@ struct TraversalCheckResult {
 // near 1e-5, far above what bit-identical rays produce.
 TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
-                                    const voxel::LodData* lod = nullptr);
+                                    const voxel::LodData* lod = nullptr,
+                                    std::span<const voxel::ObjectSlot> objects = {});
 
 } // namespace tv

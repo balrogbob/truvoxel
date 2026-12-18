@@ -65,6 +65,34 @@
 // collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD off every
 // cell is a voxel (s = 1, e = 0) and this is the M4 estimator bit for bit.
 //
+// Moving voxel objects (M8, voxel/object.hpp): every trace above is a scene trace
+// (voxel::raycastScene on the CPU, tvTraceScene / tvOccludedScene on the GPU) over the world
+// and the frame's object slots, with the same tMax. The sun shadow ray is
+// occludedScene(o, l, TV_FAR). A surface is (instance, x, e, ngi, S, pL): ngi the integer
+// face normal and pL the hit point, both in the space of the hit (the world's for instance 0;
+// the object's local space otherwise: pL = hit.localOrigin + hit.localDir * hit.t, for the
+// primary hit from the camera ray transformed by worldToObject as tvTraceScene does). Per
+// bounce, for an object surface (instance i > 0, slot matrices O2W = objectToWorld):
+//   ns = transformVector(O2W, shadingNormal(sn, ngi)), ng = transformVector(O2W, vec3(ngi))
+//   o  = transformPoint(O2W, offsetFromFace(x, ngi, pL, 1))
+// (world surfaces: ns, ng, o exactly as before, ng = vec3(ngi)); everything else (sun NEE,
+// bounce, the dot tests) uses these world vectors unchanged. Differences for objects:
+//   - Emissive NEE skips the "v not inside cell (x, s)" test from an object surface (a world
+//     light voxel is never part of an object); the light is visible iff the scene trace
+//     (o, d, 1 + 1e-3) hits instance 0 at lodLevel 0 and voxel v (an object in between
+//     occludes it).
+//   - A bounce hit on an object (instance > 0) with emission Le2 adds beta * Le2 when
+//     -dot(wi, hit.worldNormal) > 0 (weight 1, like a collapsed cell: objects are never in
+//     the light list, so NEE never reaches them). World hits keep the rules above, using
+//     hit.normal as before.
+//   - Light cache (light_cache.hpp): a bounce hit on an object never looks up or inserts an
+//     entry (the path continues); an object pixel is never shown from or gathered into the
+//     cache, it is always traced per pixel like a cache-off pixel.
+// The next surface after a bounce is (hit.instance, hit.voxel, 0 or the world's lodLevel,
+// hit.normal, S2, hit.localOrigin + hit.localDir * hit.t). With no object slots (or none
+// active) every scene trace is the world trace and the estimator is the M7 one bit for bit.
+// Object surfaces use materials[attr] like world voxels (surfaceOf with lodLevel 0).
+//
 // Consequences (tested): in a closed box whose walls all have albedo a and emission Le, every
 // pixel converges to Le * (1 + a + ... + a^maxBounces); a flat floor of albedo a under a
 // uniform sky S (no sun) gives exactly a * S for maxBounces >= 1.

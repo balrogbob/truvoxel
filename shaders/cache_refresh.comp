@@ -93,7 +93,9 @@ void main() {
         const ivec3 nf = tvDecodeFace(face);
 
         // Material and stored normal of the cell: a short ray from just outside the face. The
-        // cell must still be a leaf of this frame's LOD, and be hit as (x, e) (M7).
+        // cell must still be a leaf of this frame's LOD, and be hit as (x, e) (M7). M8: this probe
+        // is the world's cell test, so it stays a world-only trace: an object in front of the
+        // face must not drop the entry (the samples below trace the scene, objects included).
         precise vec3 o0 = tvFacePoint(x, face, 0.5, 0.5, cs) + vec3(nf) * (0.5 * float(cs));
         const TvHit mh = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), tvLodFromFrame(f),
                                     pc.rootLevel, o0, vec3(-nf), float(cs));
@@ -118,7 +120,7 @@ void main() {
                 const float v = tvRngNext(rng);
                 precise vec3 p = tvFacePoint(x, face, u, v, cs);
                 const vec3 Ls = tvSanitize(tvPathFromSurface(
-                    sc, TV_PATH_CACHE_INSERT, vec3(0.0), x, e, nf, S, p, rng));
+                    sc, TV_PATH_CACHE_INSERT, 0u, vec3(0.0), x, e, nf, S, p, rng));
                 const float lum = tvLuminance(Ls);
                 sum += Ls;
                 sumLum2 += lum * lum;

@@ -10,6 +10,7 @@
 #include "render/camera.hpp"
 #include "render/light_list.hpp"
 #include "render/pt_common.hpp"
+#include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree_view.hpp"
 
@@ -55,25 +56,52 @@ pt::Surface surfaceOfHit(std::span<const GpuMaterial, kMaxMaterials> materials,
                          pt::surfaceId(hit.lodLevel, hit.lodRecord, hit.attr));
 }
 
+// Scene trace (pt_common.hpp, M8). With no object slots this is the world trace itself
+// (voxel::raycast, instance 0, the ray unchanged), so the M7 operations are kept exactly.
+voxel::SceneHit sceneTrace(voxel::TreeView tree, const voxel::LodView& view,
+                           std::span<const voxel::ObjectSlot> objects, const voxel::Ray& ray,
+                           float tMax) {
+    if (!objects.empty())
+        return voxel::raycastScene(tree, &view, objects, ray, tMax);
+    voxel::SceneHit scene;
+    scene.hit = voxel::raycast(tree, ray, tMax, &view);
+    scene.worldNormal = vec3(scene.hit.normal);
+    scene.localOrigin = ray.origin;
+    scene.localDir = ray.direction;
+    return scene;
+}
+
+// Shadow query: is any scene hit within tMax (occludedScene; equal to the world's hit flag
+// when there are no objects).
+bool sceneOccluded(voxel::TreeView tree, const voxel::LodView& view,
+                   std::span<const voxel::ObjectSlot> objects, const voxel::Ray& ray,
+                   float tMax) {
+    if (!objects.empty())
+        return voxel::occludedScene(tree, &view, objects, ray, tMax);
+    return voxel::raycast(tree, ray, tMax, &view).hit;
+}
+
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
 vec3 traceUnchecked(voxel::TreeView tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                    uint32_t py, uint32_t sampleIndex, const voxel::LodView& view) {
+                    uint32_t py, uint32_t sampleIndex, const voxel::LodView& view,
+                    std::span<const voxel::ObjectSlot> objects) {
     pt::Rng rng = pt::rngForSample(px, py, sampleIndex, frame.seed);
     const voxel::Ray primary = cameraRay(frame, px, py);
-    const voxel::RayHit first = voxel::raycast(tree, primary, kInf, &view);
-    if (!first.hit)
+    const voxel::SceneHit first = sceneTrace(tree, view, objects, primary, kInf);
+    if (!first.hit.hit)
         return pt::primaryMissRadiance(frame, normalize(primary.direction));
-    if (first.normal == ivec3{}) // camera inside a solid voxel
+    if (first.hit.normal == ivec3{}) // camera inside a solid voxel
         return vec3{};
 
-    const vec3 dir0 = primary.direction;
-    ivec3 x = first.voxel;
-    uint32_t e = first.lodLevel; // exponent of the current surface cell (s = 1 << e)
-    ivec3 ng = first.normal;
-    pt::Surface S = surfaceOfHit(materials, view, first);
-    vec3 p = primary.origin + dir0 * first.t;
+    ivec3 x = first.hit.voxel;
+    uint32_t e = first.hit.lodLevel; // exponent of the current surface cell (s = 1 << e)
+    ivec3 ng = first.hit.normal;     // face normal in the space of the hit
+    uint32_t instance = first.instance;
+    pt::Surface S = surfaceOfHit(materials, view, first.hit);
+    // Hit point in the space of the hit: world for instance 0, the object's local space else.
+    vec3 pL = first.localOrigin + first.localDir * first.hit.t;
 
     vec3 L = S.emission; // light seen directly
     vec3 beta{1.0f};
@@ -91,18 +119,29 @@ vec3 traceUnchecked(voxel::TreeView tree,
         const float b0 = pt::rngNext(rng);
         const float b1 = pt::rngNext(rng);
 
+        // Surface frame: world surfaces exactly as M7; an object surface's normals and origin
+        // are transformed from its local space (pt_common.hpp).
         const vec3 albedo = S.albedo;
-        const vec3 ns = pt::shadingNormal(S.storedNormal, ng);
-        const vec3 ngf(ng);
         const int32_t s = int32_t(1) << e;
-        const vec3 o = pt::offsetFromFace(x, ng, p, s);
+        vec3 ns{};
+        vec3 ngf{};
+        vec3 o{};
+        if (instance == 0) {
+            ns = pt::shadingNormal(S.storedNormal, ng);
+            ngf = vec3(ng);
+            o = pt::offsetFromFace(x, ng, pL, s);
+        } else {
+            const voxel::Mat3x4& toWorld = objects[instance - 1].objectToWorld;
+            ns = voxel::transformVector(toWorld, pt::shadingNormal(S.storedNormal, ng));
+            ngf = voxel::transformVector(toWorld, vec3(ng));
+            o = voxel::transformPoint(toWorld, pt::offsetFromFace(x, ng, pL, 1));
+        }
 
         // Sun NEE (no MIS).
         if (anyPositive(frame.sunRadiance)) {
             const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
             if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
-                const voxel::RayHit shadow = voxel::raycast(tree, {o, l}, kTFar, &view);
-                if (!shadow.hit)
+                if (!sceneOccluded(tree, view, objects, {o, l}, kTFar))
                     L = L + beta * albedo / pt::kPi * frame.sunRadiance *
                          (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
             }
@@ -117,7 +156,9 @@ vec3 traceUnchecked(voxel::TreeView tree,
             vec3 q{};
             ivec3 nlI{};
             float pdfArea = 0.0f;
-            if (!insideCell(x, s, v) && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
+            // An object surface never lies in the world's light cell, so the test is skipped.
+            const bool insideLight = instance == 0 && insideCell(x, s, v);
+            if (!insideLight && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
                 const vec3 d = q - o;
                 const float dist2 = dot(d, d);
                 const vec3 l = d / std::sqrt(dist2);
@@ -127,9 +168,10 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 if (cosL > 0.0f && dot(l, ngf) > 0.0f && cosS > 0.0f) {
                     const float pdfLight =
                         pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
-                    const voxel::RayHit toLight =
-                        voxel::raycast(tree, {o, d}, kLightRayTMax, &view);
-                    if (toLight.hit && toLight.lodLevel == 0 && toLight.voxel == v)
+                    const voxel::SceneHit toLight =
+                        sceneTrace(tree, view, objects, {o, d}, kLightRayTMax);
+                    if (toLight.instance == 0 && toLight.hit.hit && toLight.hit.lodLevel == 0 &&
+                        toLight.hit.voxel == v)
                         L = L + beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
                              pt::misPower(pdfLight, cosS / pt::kPi);
                 }
@@ -141,7 +183,8 @@ vec3 traceUnchecked(voxel::TreeView tree,
         if (dot(wi, ngf) <= 0.0f)
             break;
         beta = beta * albedo;
-        const voxel::RayHit hit = voxel::raycast(tree, {o, wi}, kTFar, &view);
+        const voxel::SceneHit scene = sceneTrace(tree, view, objects, {o, wi}, kTFar);
+        const voxel::RayHit& hit = scene.hit;
         if (!hit.hit) {
             L = L + beta * pt::skyRadiance(frame, wi);
             break;
@@ -151,9 +194,13 @@ vec3 traceUnchecked(voxel::TreeView tree,
 
         const pt::Surface S2 = surfaceOfHit(materials, view, hit);
         const vec3 Le2 = S2.emission;
-        const vec3 ny(hit.normal);
+        const vec3 ny = scene.instance == 0 ? vec3(hit.normal) : scene.worldNormal;
         const float lumLe = pt::luminance(Le2);
-        if (hit.lodLevel == 0) {
+        if (scene.instance > 0) {
+            // An object: objects are never in the light list, so the bounce gets weight 1.
+            if (lumLe > 0.0f && -dot(wi, ny) > 0.0f)
+                L = L + beta * Le2;
+        } else if (hit.lodLevel == 0) {
             // A voxel: add its emission with MIS against light sampling.
             const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
             const float cosL = -dot(wi, ny);
@@ -172,8 +219,9 @@ vec3 traceUnchecked(voxel::TreeView tree,
         x = hit.voxel;
         e = hit.lodLevel;
         ng = hit.normal;
+        instance = scene.instance;
         S = S2;
-        p = o + wi * hit.t;
+        pL = scene.localOrigin + scene.localDir * hit.t;
     }
     return L;
 }
@@ -183,16 +231,19 @@ vec3 traceUnchecked(voxel::TreeView tree,
 vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                     uint32_t py, uint32_t sampleIndex, const voxel::LodData* lod) {
+                     uint32_t py, uint32_t sampleIndex, const voxel::LodData* lod,
+                     std::span<const voxel::ObjectSlot> objects) {
     const voxel::LodView view = lodView(lod, frame);
-    const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view);
+    const vec3 L =
+        traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view, objects);
     return finiteNonNegative(L) ? L : vec3{};
 }
 
 PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
-                        uint32_t threads, const voxel::LodData* lod) {
+                        uint32_t threads, const voxel::LodData* lod,
+                        std::span<const voxel::ObjectSlot> objects) {
     TV_ASSERT(samples >= 1, "samples=%u", samples);
 
     PtImage image;
@@ -217,8 +268,8 @@ PtImage renderReference(voxel::TreeView tree,
             for (uint32_t px = 0; px < frame.width; ++px) {
                 double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumLum2 = 0.0;
                 for (uint32_t s = 0; s < samples; ++s) {
-                    const vec3 c =
-                        tracePathSample(tree, materials, lights, frame, px, py, s, lod);
+                    const vec3 c = tracePathSample(tree, materials, lights, frame, px, py, s,
+                                                   lod, objects);
                     sumR += double(c.x);
                     sumG += double(c.y);
                     sumB += double(c.z);

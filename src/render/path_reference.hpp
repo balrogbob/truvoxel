@@ -9,6 +9,7 @@
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/object.hpp"
 #include "voxel/tree_view.hpp"
 
 namespace tv {
@@ -29,11 +30,14 @@ struct PtImage {
 // Every trace uses the LodView {lod->nodes, frame.cameraPosition, frame.lodScale,
 // lod->records} (M7; disabled when lod is null or empty or frame.lodScale is 0, which is
 // bit-identical to M4). Hit surfaces come from pt::surfaceOf(materials, lod records, ...).
+// M8: every trace is a scene trace over `objects` (voxel::raycastScene / occludedScene; the
+// object rules of pt_common.hpp). Empty objects: bit-identical to M7.
 vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
                      uint32_t py, uint32_t sampleIndex,
-                     const voxel::LodData* lod = nullptr);
+                     const voxel::LodData* lod = nullptr,
+                     std::span<const voxel::ObjectSlot> objects = {});
 
 // Renders frame.width x frame.height with `samples` samples per pixel (sample indices
 // 0..samples-1, frame.seed as given; pass a seed different from the GPU's 0 to get an
@@ -43,6 +47,7 @@ vec3 tracePathSample(voxel::TreeView tree,
 PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
-                        uint32_t threads = 0, const voxel::LodData* lod = nullptr);
+                        uint32_t threads = 0, const voxel::LodData* lod = nullptr,
+                        std::span<const voxel::ObjectSlot> objects = {});
 
 } // namespace tv

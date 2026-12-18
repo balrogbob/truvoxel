@@ -124,6 +124,11 @@
 //   frame: atomicExchange(lastSeen, frameLo) != frameLo -> appended to the visible list, as
 //   above.
 // Sky pixels, face 0 and insert failures: the M5 path unchanged.
+// Moving objects (M8, pt_common.hpp): object pixels never touch the cache (traced like
+// cache-off pixels) and a bounce hit on an object never ends at an entry. Refresh samples of
+// world entries do trace the objects, so an entry holds the shadows and bounce light objects
+// cast on its face; when an object moves, the new samples disagree with the entry and change
+// detection cuts it like any other light change (no per-object invalidation).
 //
 // Bounce hits ending at the cache (pixel samples and refresh samples alike). In the M4 bounce
 // loop, after a bounce hit at cell (y, ey), face ny has added its MIS-weighted emission:

@@ -4,11 +4,15 @@
 // (light_cache.hpp, "Bounce hits ending at the cache") is added after each bounce hit's MIS
 // emission. M7 (voxel/lod.hpp): every trace uses the frame's LOD state (sc.lod), so hits are
 // cells of exponent lvl (size s = 1 << lvl, min corner x); with LOD off lvl is 0 throughout.
+// M8 (pt_common.hpp, "Moving voxel objects"): every trace is a scene trace (tvTraceScene /
+// tvOccludedScene over the world and the frame's objects). A surface on an object (instance
+// k > 0) is in object space (x, ngi, p local); its ns, ng and the ray origin o are taken to
+// world space with the instance's objectToWorld. Object hits never touch the light cache.
 #ifndef TV_PT_PATH_GLSL
 #define TV_PT_PATH_GLSL
 
 #include "common/gpu_types.glsl"
-#include "common/voxel_traverse.glsl"
+#include "common/scene_traverse.glsl"
 #include "common/pt_common.glsl"
 #include "common/light_cache.glsl"
 
@@ -48,10 +52,12 @@ bool tvCellContains(ivec3 x, int s, ivec3 v) {
 
 // Radiance added by the bounces from a surface point: `L0` is the radiance already accumulated
 // (pathtrace: the emission of the first surface; refresh: 0), beta starts at 1. The surface is
-// cell (x0, lvl0) with face normal ngi0 (non-zero), surface S0 (tvSurface), point p0.
+// cell (x0, lvl0) with face normal ngi0 (non-zero), surface S0 (tvSurface), point p0. inst0 is
+// the surface's instance (0 = world; otherwise slot + 1): for an object, x0, ngi0 and p0 are in
+// the object's space, and the bounce hits are taken from that space to world (M8).
 // Draws exactly 9 numbers per bounce from rng. Returns L.
-vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint lvl0, ivec3 ngi0,
-                       TvSurface S0, vec3 p0, inout TvRng rng) {
+vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, ivec3 x0, uint lvl0,
+                       ivec3 ngi0, TvSurface S0, vec3 p0, inout TvRng rng) {
     const TvFrameUniforms f = sc.f;
     vec3 L = L0;
     vec3 beta = vec3(1.0);
@@ -59,6 +65,7 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
     uint lvl = lvl0;
     ivec3 ngi = ngi0;
     TvSurface S = S0;
+    uint inst = inst0;
     precise vec3 p = p0;
 
     for (uint depth = 1u; depth <= f.maxBounces; ++depth) {
@@ -70,15 +77,28 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
 
         const int s = 1 << int(lvl);
         const vec3 albedo = S.albedo;
-        const vec3 ns = tvShadingNormal(S.storedNormal, ngi);
-        precise vec3 o = tvOffsetFromFace(x, ngi, p, s);
-        const vec3 ng = vec3(ngi);
+        const bool onObject = inst != 0u;
+        // Shading and geometric normals and the ray origin o (pt_common.hpp, M8): world surfaces
+        // exactly as before; object surfaces in object space, then to world.
+        vec3 ns;
+        vec3 ng;
+        precise vec3 o;
+        if (!onObject) {
+            ns = tvShadingNormal(S.storedNormal, ngi);
+            o = tvOffsetFromFace(x, ngi, p, s);
+            ng = vec3(ngi);
+        } else {
+            const TvInstance I = TvInstanceRef(f.instances).i[inst - 1u];
+            ns = tvXformVector(I.objectToWorld, tvShadingNormal(S.storedNormal, ngi));
+            ng = tvXformVector(I.objectToWorld, vec3(ngi));
+            o = tvXformPoint(I.objectToWorld, tvOffsetFromFace(x, ngi, p, 1));
+        }
 
         // Sun next-event estimation (no MIS).
         if (any(greaterThan(f.sunRadiance, vec3(0.0)))) {
             precise vec3 l = tvSampleCone(f.sunDirection, f.sunCosAngle, u[0], u[1]);
             if (dot(l, ng) > 0.0 && dot(l, ns) > 0.0 &&
-                !tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, l, TV_FAR).hit) {
+                !tvOccludedScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f, o, l, TV_FAR)) {
                 L += beta * albedo / kPi * f.sunRadiance * dot(l, ns) / tvConePdf(f.sunCosAngle);
             }
         }
@@ -92,7 +112,10 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
             precise vec3 q;
             ivec3 nl;
             float pdfArea;
-            if (!tvCellContains(x, s, v) && tvSampleVoxelLight(v, o, u[4], u[5], u[6], q, nl, pdfArea)) {
+            // The "v not in this cell" test is for world surfaces only: a light voxel is never
+            // part of an object (M8).
+            const bool insideOwnCell = !onObject && tvCellContains(x, s, v);
+            if (!insideOwnCell && tvSampleVoxelLight(v, o, u[4], u[5], u[6], q, nl, pdfArea)) {
                 precise vec3 d = q - o;
                 const float dist2 = dot(d, d);
                 precise vec3 ld = d / sqrt(dist2);
@@ -100,9 +123,11 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
                 const float cosS = dot(ld, ns);
                 if (cosL > 0.0 && dot(ld, ng) > 0.0 && cosS > 0.0) {
                     const float pdfLight = tvLuminance(Le) / f.lightTotalPower * pdfArea * dist2 / cosL;
-                    // Visible only if the ray reaches light voxel v itself (not a collapsed cell).
-                    const TvHit sh = tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, d, 1.0 + 1e-3);
-                    if (sh.hit && sh.level == 0u && sh.voxel == v) {
+                    // Visible only if the ray reaches light voxel v itself (not a collapsed cell),
+                    // in the world (an object in between occludes it).
+                    const TvSceneHit sh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f,
+                                                       o, d, 1.0 + 1e-3);
+                    if (sh.hit.hit && sh.instance == 0u && sh.hit.level == 0u && sh.hit.voxel == v) {
                         L += beta * albedo / kPi * Le * cosS / pdfLight
                              * tvMisPower(pdfLight, cosS / kPi);
                     }
@@ -116,7 +141,8 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
             break;
         }
         beta *= albedo;
-        const TvHit hit = tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, wi, TV_FAR);
+        const TvSceneHit bh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f, o, wi, TV_FAR);
+        const TvHit hit = bh.hit;
         if (!hit.hit) {
             L += beta * tvSkyRadiance(f, wi);
             break;
@@ -124,11 +150,18 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
         if (hit.normal == ivec3(0)) {   // start inside a solid voxel
             break;
         }
+        const uint hitInst = bh.instance;
 
         // Emission of the bounce hit.
         const TvSurface S2 = tvSurface(sc.materials, sc.records, hit.level, hit.attr);
         const vec3 Le2 = S2.emission;
-        if (hit.level == 0u) {
+        if (hitInst != 0u) {
+            // An object surface: objects are never light-list members, so NEE never reaches them;
+            // the bounce takes its emission with weight 1 (world normal, M8).
+            if (tvLuminance(Le2) > 0.0 && -dot(wi, bh.worldNormal) > 0.0) {
+                L += beta * Le2;
+            }
+        } else if (hit.level == 0u) {
             // A voxel: light reached by the bounce ray, with MIS against the light-selection pdf.
             const float nF = float(tvFacingFaceCount(hit.voxel, o));
             const float cosLb = -dot(wi, vec3(hit.normal));
@@ -143,7 +176,8 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
         }
 
         // Light cache: the bounce hit's face ends the path when it has a usable entry (M6).
-        if (cacheMode != TV_PATH_CACHE_NONE) {
+        // An object hit never looks up or inserts an entry (M8): the path continues.
+        if (cacheMode != TV_PATH_CACHE_NONE && hitInst == 0u) {
             const uint64_t key = tvCacheKey(hit.voxel, tvEncodeFace(hit.normal), hit.level);
             const uint wh = f.width * f.height;
             int slot;
@@ -170,11 +204,14 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint l
             }
         }
 
+        // The next surface: the hit's instance, cell and face normal (local to the hit's space),
+        // and its point in that space (localOrigin + localDir * t; world: o + wi * t).
         x = hit.voxel;
         lvl = hit.level;
         ngi = hit.normal;
         S = S2;
-        p = o + wi * hit.t;
+        inst = hitInst;
+        p = bh.localOrigin + bh.localDir * hit.t;
     }
 
     return L;

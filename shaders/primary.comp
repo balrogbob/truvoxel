@@ -13,7 +13,7 @@
 #include "common/bindless.glsl"
 #include "common/gpu_types.glsl"
 #include "common/camera.glsl"
-#include "common/voxel_traverse.glsl"
+#include "common/scene_traverse.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -67,11 +67,21 @@ void main() {
         vec3 origin;
         vec3 dir;
         tvCameraRay(frame, pixel, origin, dir);
-        const TvHit hit = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), tvLodFromFrame(frame),
-                                     pc.rootLevel, origin, dir, TV_FAR);
+        // M8: the world and the frame's moving objects (scene_traverse.glsl). Object hits store
+        // their object-local voxel and normal (tvPackObjectVisibility).
+        const TvSceneHit sh = tvTraceScene(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
+                                           tvLodFromFrame(frame), pc.rootLevel, frame, origin, dir,
+                                           TV_FAR);
+        const TvHit hit = sh.hit;
+        const bool objectHit = sh.instance != 0u;
 
-        const uvec4 texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.level, hit.steps,
-                                             hit.t, hit.attr);
+        uvec4 texel;
+        if (objectHit) {
+            texel = tvPackObjectVisibility(sh.instance, hit.voxel, hit.normal, hit.t, hit.attr);
+        } else {
+            texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.level, hit.steps, hit.t,
+                                     hit.attr);
+        }
         imageStore(tvUImages2D[pc.visibility], ivec2(pixel), texel);
         if (pc.visibilityCopy != 0ul) {
             TvVisBufRef(pc.visibilityCopy).v[pixel.y * frame.width + pixel.x] = texel;
@@ -80,7 +90,10 @@ void main() {
         if (counting) {
             if (hit.hit) {
                 atomicAdd(sHits, 1u);
-
+            }
+            // Unique-voxel hash set: world hits only (an object's voxel is in object space, not
+            // a world voxel; objects are not counted as unique world voxels).
+            if (hit.hit && !objectHit) {
                 // Unique-voxel hash set (tvHashSlotValue, see gpu_types.hpp). Probe at most 64
                 // slots from hash(key) & mask. Plain load first: equal to this frame's value ->
                 // already counted; same epoch with another key -> next slot; otherwise (empty or
@@ -118,7 +131,7 @@ void main() {
             }
 
             atomicAdd(sSteps, hit.steps);   // <= 64 * (3 * 65536 + 8): fits in 32 bits
-            atomicMax(sMaxSteps, hit.steps);
+            atomicMax(sMaxSteps, hit.steps);   // hit.steps: sum over the world and objects
         }
     }
 

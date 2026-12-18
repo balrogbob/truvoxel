@@ -33,7 +33,7 @@ const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "step
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
-// read by every voxel pass through its device address. 208 bytes.
+// read by every voxel pass through its device address. 240 bytes.
 struct FrameUniforms {
     vec3 cameraPosition;   // ray origin, tree space
     float tanHalfFovY;     // tan(vertical fov / 2)
@@ -72,8 +72,18 @@ struct FrameUniforms {
     uint64_t lodNodes;     // voxel::NodeLod[node count] (GpuVoxelScene::lod()); 0 = LOD off
     uint64_t lodRecords;   // voxel::LodRecord[] (GpuVoxelScene::lodRecords()); set whenever
                            // lodNodes is (the appearance of LOD hits, voxel/lod.hpp)
+    // Moving voxel objects (M8, voxel/object.hpp). Every traversal of the frame traces the
+    // scene (tvTraceScene): the world, then the objects found through the instance BVH.
+    uint64_t instances;    // GpuInstance[instanceCount] (slot s at index s; inactive slots
+                           // have flags 0); any valid address when instanceCount == 0
+    uint64_t bvhNodes;     // voxel::BvhNode[bvhNodeCount] (32 B each; node 0 = root)
+    uint64_t bvhLeafSlots; // uint32_t[]: voxel::InstanceBvh::leafSlots
+    uint32_t instanceCount;// slots (active or not); 0 = no objects
+    uint32_t bvhNodeCount; // 0 = no active object (no object is traced)
 };
-static_assert(sizeof(FrameUniforms) == 208);
+static_assert(sizeof(FrameUniforms) == 240);
+static_assert(offsetof(FrameUniforms, instances) == 208);
+static_assert(offsetof(FrameUniforms, instanceCount) == 232);
 static_assert(offsetof(FrameUniforms, lodScale) == 188);
 static_assert(offsetof(FrameUniforms, lodNodes) == 192);
 static_assert(offsetof(FrameUniforms, sunRadiance) == 112);
@@ -91,6 +101,29 @@ static_assert(offsetof(FrameUniforms, debugView) == 80);
 //   dir  = forward + right * (ndcX * tanHalfFovY * aspect) + up * (ndcY * tanHalfFovY)
 //   (not normalized; t is in units of dir), origin = cameraPosition.
 // Implemented in render/camera.cpp.
+
+// --- Moving voxel objects (M8, voxel/object.hpp) --------------------------------------------
+
+inline constexpr uint32_t kMaxObjectSlots = 4096;  // instance ids 1..4096 fit the visibility
+                                                   // texel's 14 instance bits
+inline constexpr uint32_t kInstanceActive = 1u;    // GpuInstance::flags
+inline constexpr uint32_t kInstanceMoved = 2u;     // ObjectSlot::moved: reproject even with
+                                                   // kPtSameCamera (reprojection.hpp)
+// One object slot as the shaders see it (written by the CPU into the frame slot's instance
+// buffer from voxel::ObjectSlot). 224 bytes, scalar layout. Each matrix is 3 rows of
+// (a, b, c, d) = voxel::Mat3x4 (row i at index 4 * i), applied as voxel/object.hpp says.
+struct GpuInstance {
+    float worldToObject[12];
+    float objectToWorld[12];
+    float prevWorldToObject[12];
+    float prevObjectToWorld[12];
+    uint64_t nodes;      // voxel::Node[] of the shape (object-local indices: node 0 = its root)
+    uint64_t attrs;      // voxel::VoxelAttr[] of the shape
+    uint32_t rootLevel;  // shape root level (<= voxel::kMaxObjectRootLevel)
+    uint32_t flags;      // kInstanceActive | kInstanceMoved
+    uint32_t reserved[2];
+};
+static_assert(sizeof(GpuInstance) == 224);
 
 // Material table entry, indexed by VoxelAttr::material (0..255; entry 0 unused). 32 bytes.
 struct GpuMaterial {
@@ -206,6 +239,10 @@ inline constexpr uint32_t kPtJitter = 32u;      // TAA sub-pixel jitter is on th
 // history n to kEditHistoryCap before adding this frame's sample.
 inline constexpr uint32_t kPtEdited = 64u;
 inline constexpr float kEditHistoryCap = 16.0f;
+// M8: an object moved, appeared or disappeared since the previous frame (voxel_renderer.hpp):
+// cap every pixel's gathered history n to kObjectHistoryCap (after the kPtEdited cap).
+inline constexpr uint32_t kPtObjectsMoved = 128u;
+inline constexpr float kObjectHistoryCap = 32.0f;
 
 // Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
 // remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.
@@ -287,7 +324,7 @@ static_assert(sizeof(GpuCacheCounters) == 96);
 static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
 
 // Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
-// the two FrameUniforms (offset 416). 96 bytes.
+// the two FrameUniforms (offset 480). 96 bytes.
 struct GpuCacheParams {
     uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
     uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order
@@ -327,7 +364,7 @@ struct CachePush {
 };
 static_assert(sizeof(CachePush) == 64);
 
-// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 512
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 576
 // when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
 struct GpuCacheRebuild {
     uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)
@@ -348,6 +385,20 @@ static_assert(sizeof(GpuCacheRebuild) == 32);
 // 5 +z, 6 -z: the face normal), bits 19..22 lodLevel (e of the hit cell, 0..15; voxel is
 // the cell's min corner, M7), bits 23..30 min(steps, 255), bit 31 hit.
 // A miss is (0, min(steps, 255) << 23, floatBitsToUint(+inf), 0).
+//
+// Object hits (M8): face bits = 7 (kVisObjectFace; world face codes are 0..6, so the field
+// marks the texel), the object-local face code moves to bits 19..21 (objects have no LOD
+// level), and the object's instance id i = slot + 1 (1..kMaxObjectSlots, 14 bits) is spread
+// over bits the world uses for large coordinates and steps:
+//   x = vx | (i >> 8 & 3) << 14 | vy << 16 | (i >> 10 & 3) << 30
+//   y = vz | (i >> 12 & 3) << 14 | 7 << 16 | face << 19 | (i & 255) << 23 | 1 << 31
+//   z = floatBitsToUint(t) (the world-ray t, = object-space t), w = attr (VoxelAttr word)
+// with (vx, vy, vz) the object-local voxel (each < 16384 = 4^kMaxObjectRootLevel) and face
+// the object-local axis face code (1..6; 0 if the ray started inside the object). Steps are
+// not stored for object hits (decoded as 0). Decoded: lodLevel 0, instance i, voxel/normal
+// local; the world normal needs the instance (tvVisWorldNormal, gpu_types.glsl).
+// World hits and misses: instance 0 and the layout above unchanged.
+inline constexpr uint32_t kVisObjectFace = 7;
 struct VisibilityTexel {
     uint32_t x, y, z, w;
 };
@@ -363,6 +414,8 @@ struct DecodedVisibility {
     uint16_t material = 0;     // lodLevel 0 only (0 when lodLevel > 0)
     uint16_t storedNormal = 0; // lodLevel 0 only (0 when lodLevel > 0)
     uint32_t lodRecord = 0;    // lodLevel > 0 only: the LodRecord index (w)
+    uint32_t instance = 0;     // 0 = world (or miss); s + 1 = object slot s (M8): voxel and
+                               // normal are then object-local, lodLevel 0, steps 0
 };
 
 uint32_t encodeFace(ivec3 normal); // (0,0,0) -> 0, (+1,0,0) -> 1, (-1,0,0) -> 2, ... (-z) -> 6

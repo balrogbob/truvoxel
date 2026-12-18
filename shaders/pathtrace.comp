@@ -19,7 +19,7 @@
 #include "common/bindless.glsl"
 #include "common/gpu_types.glsl"
 #include "common/camera.glsl"
-#include "common/voxel_traverse.glsl"
+#include "common/scene_traverse.glsl"
 #include "common/pt_common.glsl"
 #include "common/reproject.glsl"
 #include "common/light_cache.glsl"
@@ -63,14 +63,25 @@ vec3 estimate(uvec2 pixel, TvPathScene sc, vec3 dir0, uvec4 vis, uint cacheMode)
     }
 
     TvRng rng = tvRngForSample(pixel.x, pixel.y, pc.sampleIndex, f.seed);
-    ivec3 x = tvVisVoxel(vis);
-    const uint lvl = tvVisLodLevel(vis);   // cell exponent of the first hit (M7)
+    ivec3 x = tvVisVoxel(vis);   // object-local for an object hit (M8)
+    const uint lvl = tvVisLodLevel(vis);   // cell exponent of the first hit (M7); 0 on objects
     const TvSurface S = tvSurface(sc.materials, sc.records, lvl, vis.w);   // M7: LOD cells blend
     precise float t = tvVisT(vis);
-    precise vec3 p = f.cameraPosition + dir0 * t;
+    const uint inst = tvVisInstance(vis);   // 0 = world, slot + 1 = object (M8)
+    precise vec3 p;
+    if (inst == 0u) {
+        p = f.cameraPosition + dir0 * t;
+    } else {
+        // The object-space ray the primary traversal used (tvTraceScene: worldToObject of the
+        // camera ray), so pL is the hit point in object space.
+        const TvInstance I = TvInstanceRef(f.instances).i[inst - 1u];
+        precise vec3 oL = tvXformPoint(I.worldToObject, f.cameraPosition);
+        precise vec3 dL = tvXformVector(I.worldToObject, dir0);
+        p = oL + dL * t;
+    }
 
     const vec3 Le = S.emission;   // light seen directly
-    return tvPathFromSurface(sc, cacheMode, Le, x, lvl, ngi, S, p, rng);
+    return tvPathFromSurface(sc, cacheMode, inst, Le, x, lvl, ngi, S, p, rng);
 }
 
 // History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
@@ -99,16 +110,40 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
     const float tol = tvReprojectTolerance(f, p);
     const bool coarse = tvPixelFootprint(f, length(p - f.cameraPosition)) >= 1.0;
 
+    // M8 (reprojection.hpp): an object pixel works in object space. pL is the hit point of the
+    // camera ray in the object's space (the primary traversal's ray); its prev-frame point is
+    // prevObjectToWorld * pL. A moving instance never takes the same-camera shortcut.
+    const uint inst = tvVisInstance(vis);
+    TvInstance I;
+    precise vec3 pL = vec3(0.0);
+    bool moved = false;
+    if (inst != 0u) {
+        I = TvInstanceRef(f.instances).i[inst - 1u];
+        vec3 camOrigin;
+        vec3 camDir;
+        tvCameraRay(f, pixel, camOrigin, camDir);
+        precise vec3 oL = tvXformPoint(I.worldToObject, f.cameraPosition);
+        precise vec3 dL = tvXformVector(I.worldToObject, camDir);
+        pL = oL + dL * tvVisT(vis);
+        moved = (I.flags & TV_INSTANCE_MOVED) != 0u;
+    }
+
     ivec2 tapPos[4];
     float tapW[4];
     uint count = 0u;
-    if (sameCamera) {
+    if (sameCamera && !moved) {
         tapPos[0] = ivec2(pixel);
         tapW[0] = 1.0;
         count = 1u;
     } else {
+        // Where the surface was in the previous frame: the world point, or for an object
+        // prevObjectToWorld * pL.
+        precise vec3 pPrev = p;
+        if (inst != 0u) {
+            pPrev = tvXformPoint(I.prevObjectToWorld, pL);
+        }
         vec2 q;
-        if (!tvProjectToPixel(fp, p, q)) {
+        if (!tvProjectToPixel(fp, pPrev, q)) {
             return none;
         }
         q += tvJitterCorrection(f, fp); // history lives at unjittered pixel centres
@@ -131,7 +166,13 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
         const uint ti = uint(tap.y) * w + uint(tap.x);
         wAll += tapW[k];
         const uvec4 prevTexel = TvVisBufRef(pc.prevVisibility).v[ti];
-        if (!tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse)) {
+        bool accepted;
+        if (inst == 0u) {
+            accepted = tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse);
+        } else {
+            accepted = tvTapAcceptedObject(fp, prevTexel, tap, inst, nf, pL, tol, coarse, I);
+        }
+        if (!accepted) {
             continue;
         }
         const TvHistory hk = TvHistoryRef(pc.historyPrev).h[ti];
@@ -171,8 +212,10 @@ void main() {
     uint cacheMode = TV_PATH_CACHE_NONE;
     bool haveEntry = false;
     TvCacheEntry entry;
-    if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis)) {
-        const uint face = (vis.y >> 16) & 7u;
+    // M8: an object pixel is never shown from, gathered into or inserted into the cache; it is
+    // traced like a cache-off pixel.
+    if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis) && tvVisInstance(vis) == 0u) {
+        const uint face = tvVisFaceCode(vis);
         if (face != 0u) {
             TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
             bool created;
@@ -195,6 +238,7 @@ void main() {
                         if ((pc.flags & TV_PT_RESET_HISTORY) == 0u && (pc.flags & TV_PT_HAVE_PREV) != 0u) {
                             h = gatherHistory(pixel, f, vis);
                             if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
+                            if ((pc.flags & TV_PT_OBJECTS_MOVED) != 0u) h.n = min(h.n, kObjectHistoryCap);
                         }
                         if (h.n == 0.0) {
                             h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
@@ -223,6 +267,8 @@ void main() {
         h = gatherHistory(pixel, f, vis);
         // M8: after an in-place scene edit, history weight is capped so the view re-converges.
         if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
+        // M8: after a moving object changed the scene, the same cap (kObjectHistoryCap).
+        if ((pc.flags & TV_PT_OBJECTS_MOVED) != 0u) h.n = min(h.n, kObjectHistoryCap);
     }
     // A gather pixel with no history of its own starts from the face's value with the weight of
     // kCacheSeedSamples samples (per-pixel detail then fades in over a few frames).

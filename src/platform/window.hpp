@@ -19,6 +19,7 @@ enum class Key : uint8_t {
     W, A, S, D, Q, E, Shift, Ctrl, Space, Tab,
     Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0,
     F1, F2, F12, F5, F6, F7, F8,
+    O, P,
     Count
 };
 
