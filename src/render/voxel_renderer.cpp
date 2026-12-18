@@ -889,7 +889,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const VkDeviceAddress lightsAddr = scene.lights();
     const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetHistory : 0u) |
                            (sameCamera ? kPtSameCamera : 0u) | (havePrev ? kPtHavePrev : 0u) |
-                           (cacheActive ? kPtLightCache : 0u);
+                           (cacheActive ? kPtLightCache : 0u) | (taa ? kPtJitter : 0u);
     const float historyCap = static_cast<float>(std::max<uint32_t>(pt.historyCap, 1u));
     const VkDeviceAddress cacheParamsAddr = frameAddr + kCacheParamsOffset;
     const VkDeviceAddress cacheRebuildAddr = frameAddr + kCacheRebuildOffset;

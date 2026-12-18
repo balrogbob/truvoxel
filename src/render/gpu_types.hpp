@@ -197,6 +197,10 @@ inline constexpr uint32_t kPtResetHistory = 2u; // ignore all previous history (
 inline constexpr uint32_t kPtSameCamera = 4u;   // camera unchanged except jitter: no reprojection
 inline constexpr uint32_t kPtHavePrev = 8u;     // historyPrev/prevVisibility/prevFrame are valid
 inline constexpr uint32_t kPtLightCache = 16u;  // use the light cache (render/light_cache.hpp)
+inline constexpr uint32_t kPtJitter = 32u;      // TAA sub-pixel jitter is on this frame (set
+                                                // whenever TAA is on, even on a frame whose
+                                                // jitter happens to be (0, 0)): shown cache
+                                                // pixels accumulate (light_cache.hpp)
 
 // Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
 // remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.

@@ -137,6 +137,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvTaaRef {
 #define TV_PT_SAME_CAMERA 4u
 #define TV_PT_HAVE_PREV 8u
 #define TV_PT_LIGHT_CACHE 16u
+#define TV_PT_JITTER 32u
 #define TV_TAA_HAVE_PREV 1u
 
 // Light cache (M6; see gpu_types.hpp and render/light_cache.hpp).

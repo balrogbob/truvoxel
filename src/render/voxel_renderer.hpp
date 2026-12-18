@@ -57,7 +57,8 @@
 //   kPtTraceSample: unless maxSamples > 0 and the camera has been still (kPtSameCamera) for
 //     maxSamples traced frames since the last reset or camera change.
 //   sampleIndex = frames traced since the last reset. frameUniforms().seed is
-//   PathTraceSettings::seed. Jitter: haltonJitter(frameNumber) when taa is on, else 0.
+//   PathTraceSettings::seed. Jitter: haltonJitter(frameNumber) when taa is on, else 0;
+//   kPtJitter is set exactly when taa is on.
 //
 // Light cache buffers (GpuOnly, created on the first frame that uses the cache, recreated when
 // cacheEntries changes): two tables of GpuCacheEntry[cacheEntries] (the current one and the

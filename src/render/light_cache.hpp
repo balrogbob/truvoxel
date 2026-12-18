@@ -83,9 +83,29 @@
 //     M6 expression's value (float(1) * height is exact).
 //   if floor(entry.n) >= kCacheShowSamples and span <= params.showFootprint: the pixel shows
 //   the cache and traces nothing:
-//     c = Le(m) + entry.mean; write GpuHistory {mean = c,
-//       lum2 = (lum(Le) + lum(entry.mean))^2 + entry.var, n = min(floor(entry.n),
-//       historyCap)} to historyCur and c (tvHalfSafe) to the output image.
+//     shown = cacheDisplayHistory(Le(m), entry, historyCap), i.e. c = Le(m) + entry.mean,
+//       {mean = c, lum2 = (lum(Le) + lum(entry.mean))^2 + entry.var, n = min(floor(entry.n),
+//       historyCap)}.
+//     Without kPtJitter: h = shown.
+//     With kPtJitter (TAA on), shown pixels accumulate: h = the pixel's gathered history
+//       (gatherHistory exactly as for a traced pixel; none when kPtResetHistory is set or
+//       kPtHavePrev is clear);
+//       if h.n == 0: h = cacheDisplayHistory(Le, entry, kCacheSeedSamples) (seed, as gather
+//         pixels are seeded);
+//       else: h.n = min(h.n, min(floor(entry.n), kCacheShowWindow)); then add `shown` as one
+//         sample: h.n = min(h.n + 1, historyCap); h.mean += (shown.mean - h.mean) / h.n;
+//         h.lum2 += (shown.lum2 - h.lum2) / h.n.
+//     Write h to historyCur and h.mean (tvHalfSafe) to the output image.
+//     Why: under jitter a pixel's primary ray lands on a different sub-pixel face each frame;
+//     replacing the history by that one face's value every frame made the pixel jump between
+//     neighbouring faces' values, and TAA (10% blend, neighbourhood clamp) passed much of it
+//     through as shimmer (terrain 1024, 240x135, still camera: relative flicker of the top
+//     third 0.017 vs 0.003 with the cache off). Averaging over a window of kCacheShowWindow
+//     frames antialiases the faces like traced pixels' own accumulation does (0.004). The
+//     window bounds the lag behind an entry that is still converging or drifting (a light
+//     change cuts the entry below kCacheShowSamples, so the pixel leaves this rule and the
+//     gather rule replaces its history at once). Without jitter the pixel hits the same face
+//     every frame and there is nothing to average, so it shows the entry with no lag.
 //     (Second moment of Le + X with luminance linear; the denoiser's variance n then comes
 //     from the cache.)
 //   otherwise the gather path (M5 per-pixel path): gather history; if no history was gathered
@@ -246,6 +266,7 @@ inline constexpr uint32_t kCacheDetectRuns = 3;       // cut on this many disagr
 inline constexpr uint32_t kCacheYoungBoost = 4;       // young entries: at least samples x this
 inline constexpr uint32_t kCacheMaxSamplesPerEntry = 8; // refresh budget ceiling per entry
 inline constexpr float kCacheSeedSamples = 8.0f;      // weight of a gather pixel's seed
+inline constexpr float kCacheShowWindow = 16.0f;      // frames a shown pixel averages under TAA
 inline constexpr float kCacheDetectRelative = 0.1f;
 inline constexpr float kCacheDetectAbsolute = 1e-4f;
 inline constexpr float kCacheResetSamples = 1.0f;      // after a cut

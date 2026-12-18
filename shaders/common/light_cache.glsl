@@ -16,6 +16,7 @@ const float kCacheReadSamples = 4.0;        // bounces end at the entry from her
 const uint kCacheYoungBoost = 4u;           // young entries (floor(n) < kCacheShowSamples): at least samples x this
 const uint kCacheMaxSamplesPerEntry = 8u;   // refresh budget ceiling per entry (cache_args)
 const float kCacheSeedSamples = 8.0;        // weight of a gather pixel's seed (cacheDisplayHistory)
+const float kCacheShowWindow = 16.0;         // frames a shown pixel averages under TAA (TV_PT_JITTER)
 const float kCacheDetectMinSamples = 16.0;  // change detection only on entries this old
 const float kCacheDetectSigma = 2.0;
 const uint kCacheDetectRuns = 3u;           // cut on this many disagreeing batches in a row, one direction

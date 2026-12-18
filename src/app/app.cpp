@@ -125,6 +125,9 @@ constexpr uint32_t kLodCheckMaxFrames = 256;
 constexpr uint32_t kLodCheckPhases = 2;        // LOD off, then LOD on
 constexpr uint32_t kStabilityFrames = 64;      // --stability-check: frames rendered
 constexpr uint32_t kLodImageTile = 8;          // tile size of the LOD image comparison
+constexpr double kStabilityCacheLimit = 0.008; // the same with the cache on (terrain 256:
+                                                // 0.0049; 0.0117 when shown pixels replace their
+                                                // history every frame, the pre-fix shimmer)
 constexpr double kStabilityLimit = 0.012;      // relative flicker of frames 62 and 63 (terrain 256
                                                 // at 240x135 on lavapipe: 0.005; 0.042 without
                                                 // the TAA jitter correction)
@@ -223,7 +226,7 @@ void printUsage(std::FILE* out) {
                  "  --history N        history cap: samples per pixel kept by the path tracer, 1..%u\n"
                  "                     (default 512)\n"
                  "  --cache on|off     world-space light cache (default on; F7 toggles); the M5 checks\n"
-                 "                     turn it off\n"
+                 "                     turn it off; --stability-check follows it\n"
                  "  --cache-entries N  cache table capacity, a power of two, 65536..67108864\n"
                  "                     (default 2097152)\n"
                  "  --cache-samples N  refresh samples per cache entry per frame, 1..16 (default 1)\n"
@@ -280,9 +283,8 @@ void printUsage(std::FILE* out) {
                  "                     checks turn it off; --verify keeps it\n"
                  "  --lod-bias F       LOD bias, 0.25..8 pixels (default 1)\n"
                  "  --stability-check  still-camera flicker guard for TAA: 64 frames, the HDR images of\n"
-                 "                     frames 62 and 63 compared (relative difference limit 0.012, mean luminance\n"
-                 "                     at least 0.01); LOD and\n"
-                 "                     the cache off\n"
+                 "                     frames 62 and 63 compared (relative difference limit 0.012, 0.008 with the cache on; mean luminance\n"
+                 "                     at least 0.01); LOD off; the cache follows --cache\n"
                  "  --lod-check F      LOD off, then on, F frames each (16..256), still camera; steps ratio,\n"
                  "                     flicker of the top third and tile difference of the last frames; --frames\n"
                  "                     is 2 F\n"
@@ -1144,19 +1146,20 @@ HdrPair captureHdrPair(const ImageReadback& first, const ImageReadback& second) 
 // --stability-check: flicker of the still path-traced view between frames 62 and 63 of 64
 // (frameDifference over all rows). Passes if no pixel is non-finite, relative <= limit and the
 // mean luminance of frame 62 is at least kMinMeanLum.
-bool runStabilityCheck(const HdrPair& pair) {
+bool runStabilityCheck(const HdrPair& pair, bool cacheOn) {
     if (!pair.captured) {
         TV_LOG_ERROR("stability-check: the last frames were not rendered (the window closed early?)");
         return false;
     }
     const FrameDiff d = frameDifference(pair.a, pair.b, pair.width, pair.height, 0, pair.height);
+    const double limit = cacheOn ? kStabilityCacheLimit : kStabilityLimit;
     const bool lumOk = d.meanLum >= kMinMeanLum;                                     // false for NaN
-    const bool passed = d.nonFinite == 0 && d.relative <= kStabilityLimit && lumOk; // false for NaN
-    TV_LOG_INFO("stability-check: frames %u and %u of %u, %ux%u, non-finite pixels %llu",
+    const bool passed = d.nonFinite == 0 && d.relative <= limit && lumOk; // false for NaN
+    TV_LOG_INFO("stability-check: frames %u and %u of %u, %ux%u, cache %s, non-finite pixels %llu",
                 kStabilityFrames - 2, kStabilityFrames - 1, kStabilityFrames, pair.width, pair.height,
-                static_cast<unsigned long long>(d.nonFinite));
+                cacheOn ? "on" : "off", static_cast<unsigned long long>(d.nonFinite));
     TV_LOG_INFO("stability-check: meanAbs %.6f relative %.6f limit %.4f -> %s", d.meanAbs, d.relative,
-                kStabilityLimit, passed ? "PASS" : "FAIL");
+                limit, passed ? "PASS" : "FAIL");
     TV_LOG_INFO("stability-check: meanLum %.6f min %.4f -> %s", d.meanLum, kMinMeanLum,
                 lumOk ? "PASS" : "FAIL");
     return passed;
@@ -1446,7 +1449,7 @@ AppOptions parseOptions(int argc, char** argv) {
     // The M5 checks test the per-pixel path tracer, so the light cache is off for them.
     const bool m5Checks = opts.ptReference != 0 || opts.temporalCheck || opts.denoiseCheck != 0 ||
                           opts.taaCheck;
-    if (m5Checks || opts.stabilityCheck) opts.lightCache = false;
+    if (m5Checks) opts.lightCache = false;
     // M7: every M4..M6 check and --stability-check force LOD off (--verify and --lod-check do not;
     // --lod-check sets LOD per phase).
     if (m5Checks || cacheChecks || opts.stabilityCheck) opts.lod = false;
@@ -1722,7 +1725,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool cacheShadowing = options.cacheShadowCheck;
     const bool cacheNoising = options.cacheNoiseCheck != 0;
     const bool cacheChecking = cacheReferencing || cacheRevisiting || cacheShadowing || cacheNoising;
-    // M7: --stability-check (still, LOD and cache off) and --lod-check (LOD per phase) fix the
+    // M7: --stability-check (still, LOD off, cache as --cache) and --lod-check (LOD per phase) fix the
     // view, the camera and the settings too. The HDR frames they read: period-2 and period-1.
     const bool stabilityChecking = options.stabilityCheck;
     const bool lodChecking = options.lodCheck != 0;
@@ -2196,7 +2199,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     if (stabilityChecking) {
         HdrPair pair;
         if (lastFrameRecorded) pair = captureHdrPair(hdrA, hdrB); // the device is idle here
-        if (!runStabilityCheck(pair)) runFailed = true;
+        if (!runStabilityCheck(pair, lightCacheOn)) runFailed = true;
     }
     if (lodChecking && !runLodCheck(options, lodPhases))
         runFailed = true;

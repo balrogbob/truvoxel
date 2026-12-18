@@ -6,7 +6,9 @@
 // common/pt_path.glsl. Each pixel first gathers its previous history (reprojected with
 // common/reproject.glsl, rule in render/reprojection.hpp), then adds one sample to it when
 // TV_PT_TRACE_SAMPLE is set. With TV_PT_LIGHT_CACHE (M6, render/light_cache.hpp, "Pixels") a
-// pixel whose hit face has a converged cache entry shows the entry instead.
+// pixel whose hit face has a converged cache entry shows the entry instead. With TV_PT_JITTER
+// (TAA on) a shown pixel accumulates over a window of kCacheShowWindow frames instead of
+// replacing its history each frame, so the sub-pixel jitter does not make it shimmer.
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
@@ -40,7 +42,7 @@ layout(push_constant, scalar) uniform PathTracePush {
     uint visibility;         // storage image index (R32G32B32A32_UINT, read)
     uint outImage;           // storage image index (R16G16B16A16_SFLOAT, written: mean)
     uint rootLevel;
-    uint flags;              // TV_PT_* (TRACE_SAMPLE, RESET_HISTORY, SAME_CAMERA, HAVE_PREV, LIGHT_CACHE)
+    uint flags;              // TV_PT_* (TRACE_SAMPLE, RESET_HISTORY, SAME_CAMERA, HAVE_PREV, LIGHT_CACHE, JITTER)
     uint sampleIndex;        // RNG stream index
     float historyCap;        // >= 1
     uint64_t cache;          // TvCacheParams* when TV_PT_LIGHT_CACHE (render/light_cache.hpp)
@@ -188,8 +190,23 @@ void main() {
                 const float span = z > 0.0 ? (float(tvVisCellSize(vis)) * float(f.height)) / (2.0 * f.tanHalfFovY * z) : 1e30;
                 if (floor(entry.n) >= kCacheShowSamples && span <= cp.p.showFootprint) {
                     const TvHistory shown = tvCacheDisplayHistory(Le, entry, pc.historyCap);
-                    TvHistoryRef(pc.historyCur).h[i] = shown;
-                    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(shown.mean), 1.0));
+                    TvHistory h = shown;
+                    if ((pc.flags & TV_PT_JITTER) != 0u) {
+                        h = TvHistory(vec3(0.0), 0.0, 0.0);
+                        if ((pc.flags & TV_PT_RESET_HISTORY) == 0u && (pc.flags & TV_PT_HAVE_PREV) != 0u) {
+                            h = gatherHistory(pixel, f, vis);
+                        }
+                        if (h.n == 0.0) {
+                            h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
+                        } else {
+                            h.n = min(h.n, min(floor(entry.n), kCacheShowWindow));
+                            h.n = min(h.n + 1.0, pc.historyCap);
+                            h.mean = h.mean + (shown.mean - h.mean) / h.n;
+                            h.lum2 = h.lum2 + (shown.lum2 - h.lum2) / h.n;
+                        }
+                    }
+                    TvHistoryRef(pc.historyCur).h[i] = h;
+                    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(h.mean), 1.0));
                     return;
                 }
                 haveEntry = true;

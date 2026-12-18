@@ -69,14 +69,18 @@ struct AppOptions {
     // (the CPU side uses buildLod(tree) with the frame's camera and lodScale).
     bool lod = true;
     float lodBias = 1.0f;
-    // --stability-check: still-camera flicker guard for TAA (the fdb147c jitter fix). Forces
-    // the path view, denoise and TAA on, the cache and LOD off, the scene camera unmoved;
+    // --stability-check: still-camera flicker guard for TAA (the fdb147c jitter fix) and, with
+    // the cache on, for shown cache faces under jitter (light_cache.hpp, "shown pixels"). Forces
+    // the path view, denoise and TAA on and LOD off, the scene camera unmoved; the cache
+    // follows --cache (default on; CI runs it both ways);
     // renders 64 frames (--frames is fixed: 64) and downloads the final HDR image (the image
     // present samples, after TAA) of frames 62 and 63. d = frameDifference(f62, f63, all
     // rows) (render/stability.hpp). Logs d.meanAbs, d.relative; passes if d.nonFinite == 0 and
     // d.relative <= kStabilityLimit and d.meanLum >= kMinMeanLum (0.01: not a black image)
-    // (0.012: lavapipe measures 0.005 on the CI scene, and
-    // 0.042 with the jitter correction removed).
+    // (0.012: lavapipe measures, on the CI scene, 0.005 with the cache off and 0.042 with the
+    // jitter correction removed; with the cache on the limit is
+    // kStabilityCacheLimit = 0.008: 0.0049 measured, 0.0117 with the pre-fix shown pixels).
+    // The M7 --lod-check is unchanged.
     bool stabilityCheck = false;
     // --lod-check F (16..256): two phases of F frames each with a still camera, path view,
     // denoise, TAA and cache at their option values, unique counting on (FrameStats): LOD
