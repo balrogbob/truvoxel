@@ -58,11 +58,12 @@
 //   maxBounces == 0 therefore shows only emission and the primary sky: no direct light.
 //
 // Level of detail (M7, voxel/lod.hpp): every trace above uses the frame's LodView, so hits
-// are cells, whose surface is the blend of the voxels visible in them (lod.hpp, Appearance); "cell (x, s) contains v" is x <= v < x + s on every axis. Light sampling stays
-// per voxel. The combined estimator is still unbiased for the simplified scene: a direction
-// that reaches a light voxel at level 0 is weighted by MIS as before, one that reaches an
-// emissive collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD
-// off every cell is a voxel (s = 1, e = 0) and this is the M4 estimator bit for bit.
+// are cells, whose surface is the blend of the voxels visible in them (lod.hpp, Appearance);
+// "cell (x, s) contains v" is x <= v < x + s on every axis. Light sampling stays per voxel.
+// The combined estimator is still unbiased for the simplified scene: a direction that
+// reaches a light voxel at level 0 is weighted by MIS as before, one that reaches an emissive
+// collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD off every
+// cell is a voxel (s = 1, e = 0) and this is the M4 estimator bit for bit.
 //
 // Consequences (tested): in a closed box whose walls all have albedo a and emission Le, every
 // pixel converges to Le * (1 + a + ... + a^maxBounces); a flat floor of albedo a under a

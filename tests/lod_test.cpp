@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <random>
 #include <span>
@@ -272,29 +273,33 @@ std::vector<LodMaterial> randomMaterials(std::mt19937& gen, int count) {
     return mats;
 }
 
-// Random solids of materials 1..6, some with stored normals, plus a buried box.
-void fillRandomScene(VoxelTree& tree, std::mt19937& gen) {
-    std::uniform_int_distribution<int32_t> pos(0, 15);
+// Random solids of materials 1..6, some with stored normals, plus a buried box. `extent` is the
+// tree's side (16 or 64) and `count` the number of random sets.
+void fillRandomScene(VoxelTree& tree, std::mt19937& gen, int32_t extent = 16, int count = 1200) {
+    std::uniform_int_distribution<int32_t> pos(0, extent - 1);
     std::uniform_int_distribution<int> mat(1, 6);
     std::uniform_int_distribution<int> withNormal(0, 2);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
-    for (int i = 0; i < 1200; ++i) {
+    for (int i = 0; i < count; ++i) {
         uint16_t normal = 0;
         if (withNormal(gen) != 0)
             normal = encodeNormal(normalize(vec3{u(gen) - 0.5f, u(gen) - 0.5f, u(gen) + 0.3f}));
         tree.set(ivec3{pos(gen), pos(gen), pos(gen)},
                  VoxelAttr{static_cast<uint16_t>(mat(gen)), normal});
     }
-    tree.fillBox(ivec3{4, 4, 4}, ivec3{12, 12, 12}, VoxelAttr{3, encodeNormal(vec3{0, 1, 0})});
+    tree.fillBox(ivec3{extent / 4, extent / 4, extent / 4},
+                 ivec3{3 * extent / 4, 3 * extent / 4, 3 * extent / 4},
+                 VoxelAttr{3, encodeNormal(vec3{0, 1, 0})});
 }
 
-// Terrain-like 16^3 scene: a surface at y = 8 for x < 8 that steps down to y = 4 for x >= 8.
+// Terrain-like scene of side `extent` (16 or 64): a surface at y = extent/2 for x < extent/2
+// that steps down to y = extent/4 for x >= extent/2 (for 16: y = 8, then 4).
 // Grass (material 1, normal up) is the top voxel of each column, dirt (material 2) below it.
-void fillTerrain(VoxelTree& tree) {
+void fillTerrain(VoxelTree& tree, int32_t extent = 16) {
     const uint16_t up = encodeNormal(vec3{0.0f, 1.0f, 0.0f});
-    for (int32_t z = 0; z < 16; ++z)
-        for (int32_t x = 0; x < 16; ++x) {
-            const int32_t top = x < 8 ? 8 : 4;
+    for (int32_t z = 0; z < extent; ++z)
+        for (int32_t x = 0; x < extent; ++x) {
+            const int32_t top = x < extent / 2 ? extent / 2 : extent / 4;
             for (int32_t y = 0; y < top; ++y) {
                 const VoxelAttr a = y == top - 1 ? VoxelAttr{1, up} : VoxelAttr{2, 0};
                 tree.set(ivec3{x, y, z}, a);
@@ -735,6 +740,31 @@ TV_TEST(LodRgb9e5RoundTrip) {
     TV_CHECK((unpackRgb9e5(word) == vec3{1.0f, 1.5f, 0.0f}));
 }
 
+TV_TEST(LodRgb9e5EdgeCases) {
+    // 1.9999999 rounds its mantissa up to 512 at e = 16, so the exponent is bumped: the
+    // result is 256 * 2^-7 = 2 exactly.
+    TV_CHECK(unpackRgb9e5(packRgb9e5(vec3{1.9999999f, 0.0f, 0.0f})).x == 2.0f);
+    TV_CHECK_EQ(packRgb9e5(vec3{1.9999999f, 0.0f, 0.0f}) & 511u, 256u);
+
+    // Below 2^-25 every channel rounds to mantissa 0 (the smallest scale is 2^-24 at e = 0).
+    const uint32_t tiny = packRgb9e5(vec3{1.0e-9f, 1.0e-9f, 1.0e-9f});
+    TV_CHECK_EQ(tiny & 0x7FFFFFFu, 0u); // all three 9-bit mantissas
+    TV_CHECK(unpackRgb9e5(tiny) == vec3{});
+
+    // NaN and negative channels encode as 0 (clamped), without disturbing the other channels.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    TV_CHECK_EQ(packRgb9e5(vec3{nan, nan, nan}), 0u);
+    TV_CHECK((unpackRgb9e5(packRgb9e5(vec3{-1.0f, -5.0f, -1.0e9f})) == vec3{}));
+    TV_CHECK((unpackRgb9e5(packRgb9e5(vec3{-3.0f, 0.5f, nan})) == vec3{0.0f, 0.5f, 0.0f}));
+
+    // At and above the top of the range every channel clamps to exactly 65408.
+    for (const float big : {65408.0f, 65409.0f, 70000.0f, 1.0e30f,
+                            std::numeric_limits<float>::infinity()}) {
+        TV_CHECK(unpackRgb9e5(packRgb9e5(vec3{big, 0.0f, 0.0f})).x == 65408.0f);
+        TV_CHECK((unpackRgb9e5(packRgb9e5(vec3{0.0f, big, big})) == vec3{0.0f, 65408.0f, 65408.0f}));
+    }
+}
+
 TV_TEST(LodRecordAttrUnpacks) {
     const uint16_t enc = encodeNormal(vec3{0.0f, 0.0f, 1.0f});
     const LodRecord r{0, 0, uint32_t(enc) | (uint32_t(7) << 16), 0};
@@ -798,5 +828,61 @@ TV_TEST(LodBuriedCellUsesUnweightedAverage) {
     // Unweighted ties go to the lowest index: the material-2 voxel (local index 0) wins.
     TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[lodGroupRecord(data.nodes[block], 0)]).material, 2);
     TV_CHECK_EQ(tv::voxel::lodRecordAttr(data.records[data.nodes[block].recordBase]).material, 2);
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+TV_TEST(LodBlendNormalCancelsToZero) {
+    // Two isolated voxels with opposite stored normals. Both have all six face neighbours empty,
+    // so their face weights are equal (6) and the weighted normal sum is exactly zero.
+    VoxelTree tree(2); // 16^3
+    const uint16_t plusX = encodeNormal(vec3{1.0f, 0.0f, 0.0f});
+    const uint16_t minusX = encodeNormal(vec3{-1.0f, 0.0f, 0.0f});
+    tree.set(ivec3{2, 2, 2}, VoxelAttr{1, plusX});
+    tree.set(ivec3{9, 9, 9}, VoxelAttr{1, minusX});
+    const std::vector<LodMaterial> mats = {LodMaterial{}, LodMaterial{vec3{0.5f, 0.5f, 0.5f}, vec3{}}};
+    const LodData data = buildLod(tree, mats);
+    // The root cell covers both voxels: its normal is 0, not an arbitrary direction.
+    const LodRecord& root = data.records[data.nodes[0].recordBase];
+    TV_CHECK_EQ(root.normalMaterial & 0xFFFFu, 0u);
+    // Sanity: a cell holding just one of the voxels keeps its normal, so the zero above comes
+    // from the cancellation and not from the normals being dropped.
+    const uint32_t block = childSlot(tree, 0, localIndex(0, 0, 0)); // holds (2,2,2)
+    // (A single voxel is no solid group, so the block's own cell record is the one to read.)
+    const LodRecord& single = data.records[data.nodes[block].recordBase];
+    TV_CHECK(dot(decodeNormal(static_cast<uint16_t>(single.normalMaterial & 0xFFFFu)),
+                 vec3{1.0f, 0.0f, 0.0f}) > 0.99f);
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+TV_TEST(LodBlendNormalAbsentIsZero) {
+    // Solid voxels with no stored normal anywhere: every record's normal is 0.
+    VoxelTree tree(2); // 16^3
+    tree.fillBox(ivec3{0, 0, 0}, ivec3{16, 16, 16}, VoxelAttr{1, 0});
+    tree.set(ivec3{5, 5, 5}, VoxelAttr{2, 0});
+    tree.eraseBox(ivec3{10, 0, 0}, ivec3{11, 16, 16});
+    const std::vector<LodMaterial> mats = {LodMaterial{}, LodMaterial{vec3{0.5f, 0.5f, 0.5f}, vec3{}},
+                                           LodMaterial{vec3{0.2f, 0.2f, 0.2f}, vec3{}}};
+    const LodData data = buildLod(tree, mats);
+    for (const LodRecord& r : data.records)
+        TV_CHECK_EQ(r.normalMaterial & 0xFFFFu, 0u);
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+TV_TEST(LodBlendMatchesBruteForceRandom64) {
+    // 64^3 (root level 3): group and node records at level >= 3 are content-checked too.
+    VoxelTree tree(3);
+    std::mt19937 gen(0x64B1);
+    fillRandomScene(tree, gen, 64, 3000);
+    const std::vector<LodMaterial> mats = randomMaterials(gen, 7);
+    const LodData data = buildLod(tree, mats);
+    TV_REQUIRE(tree.validate());
+    checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
+}
+
+TV_TEST(LodBlendMatchesBruteForceTerrain64) {
+    VoxelTree tree(3); // 64^3 (root level 3)
+    fillTerrain(tree, 64);
+    const std::vector<LodMaterial> mats = terrainMaterials();
+    const LodData data = buildLod(tree, mats);
     checkAllRecords(tree, data, mats, 0, tree.rootLevel(), ivec3{0, 0, 0});
 }

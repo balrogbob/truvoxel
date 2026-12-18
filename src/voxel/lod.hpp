@@ -85,11 +85,12 @@
 // "Surface"). Voxels (e = 0) are unchanged.
 //
 // Cost: buildLod visits every live node once; the face weights come from the same per-
-// direction exposure masks (a voxel's w_v is the number of directions whose mask has its bit). Exposure tests a voxel's neighbours inside its
-// level-1 node with mask bit operations; across node boundaries it fetches the mask of each of
-// the 6 neighbouring level-1 nodes once per node (0 = empty or outside the tree) and tests the
-// 16 voxels of that face with bit operations, never one tree query per voxel (a solid 2048^2
-// terrain must not take seconds). Uploads rebuild it whole (M7).
+// direction exposure masks (a voxel's w_v is the number of directions whose mask has its
+// bit). Exposure tests a voxel's neighbours inside its level-1 node with mask bit operations;
+// across node boundaries it fetches the mask of each of the 6 neighbouring level-1 nodes once
+// per node (0 = empty or outside the tree) and tests the 16 voxels of that face with bit
+// operations, never one tree query per voxel (a solid 2048^2 terrain must not take seconds).
+// Uploads rebuild it whole (M7). Records: about 4.5 per node on terrain (2048: 2.4 M, 38 MB).
 #include <cstdint>
 #include <span>
 #include <vector>
