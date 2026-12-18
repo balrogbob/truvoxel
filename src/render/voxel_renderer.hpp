@@ -117,6 +117,7 @@
 #include "render/gpu_types.hpp"
 #include "render/graph.hpp"
 #include "voxel/object.hpp"
+#include "voxel/water_surface.hpp"
 
 namespace tv {
 
@@ -180,6 +181,12 @@ struct VoxelFrameParams {
     // shape is not resident is drawn as inactive. Empty (or objectPool null): no objects.
     std::span<const voxel::SceneObject> objects;
     const GpuObjectPool* objectPool = nullptr;
+    // Water (M10, voxel/water_surface.hpp): uploaded by addPasses into the frame slot's water
+    // buffer (grown as needed) and described by FrameUniforms::water*; null or empty: no water.
+    // waterMoved: the surface changed since the last frame (path-traced history is capped as
+    // for moving objects, kPtObjectsMoved).
+    const voxel::WaterSurface* water = nullptr;
+    bool waterMoved = false;
     VkExtent2D renderExtent{0, 0}; // visibility/hdr size (may differ from the swapchain)
     DebugView view = DebugView::Shaded;
     bool countUnique = false;
@@ -280,6 +287,8 @@ private:
         Buffer cacheReadback;  // GpuCacheCounters, MemoryUsage::Readback (M6)
         Buffer cacheSource;    // GpuCacheParams of the rebuild source table, Upload (M6)
         Buffer objects;        // GpuInstance[] + BvhNode[] + leaf slots, Upload (M8)
+        Buffer water;          // uint32_t[waterWidth * waterDepth] cells, Upload (M10); grown on demand
+        uint64_t waterBytes = 0; // capacity of `water` in bytes (0 = not created)
         bool counted = false;  // this slot's last frame copied stats back
         bool cacheCounted = false; // this slot's last frame ran the cache passes (M6)
         uint64_t frameNumber = 0;

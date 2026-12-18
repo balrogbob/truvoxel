@@ -44,11 +44,11 @@ constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache
 
 // Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
 // cache parameters of the frame and the rebuild target.
-constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 480
-constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 576
-constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 608
-static_assert(sizeof(FrameUniforms) == 240);
-static_assert(kCacheParamsOffset == 480 && kCacheRebuildOffset == 576 && kUniformBytes == 608);
+constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 576
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 672
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 704
+static_assert(sizeof(FrameUniforms) == 288);
+static_assert(kCacheParamsOffset == 576 && kCacheRebuildOffset == 672 && kUniformBytes == 704);
 
 // Slot object buffer layout (M8): GpuInstance[kMaxObjectSlots], then voxel::BvhNode[2 *
 // kMaxObjectSlots] (a binary tree over at most kMaxObjectSlots leaves has fewer nodes), then
@@ -390,6 +390,7 @@ VoxelRenderer::~VoxelRenderer() {
         destroyBuffer(m_context, m_allocator, slot.cacheReadback);
         destroyBuffer(m_context, m_allocator, slot.cacheSource);
         destroyBuffer(m_context, m_allocator, slot.objects);
+        destroyBuffer(m_context, m_allocator, slot.water);
     }
     destroyBuffer(m_context, m_allocator, m_hashSet);
     destroyBuffer(m_context, m_allocator, m_stats);
@@ -621,7 +622,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                           (std::memcmp(&now.objectToWorld, &last.objectToWorld, sizeof(voxel::Mat3x4)) != 0 ||
                            std::memcmp(&now.worldToObject, &last.worldToObject, sizeof(voxel::Mat3x4)) != 0));
     }
-    if (objectsChanged) {
+    if (objectsChanged || params.waterMoved) { // M10: the water surface moved (same cap)
         m_objectsChanged = true;
         m_stillSamples = 0; // as sceneEdited(): the moved content must converge again
     }
@@ -653,6 +654,43 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     m_lastSlots = objectSlots;
     m_lastInstances = objectInstances;
     m_lastShapes = objectShapes;
+
+    // Water (M10, voxel/water_surface.hpp, FrameUniforms::water*): the cells go into this slot's
+    // water buffer (Upload, grown as needed; a replaced buffer is retired, since in-flight frames
+    // of this slot may still read it). Null or empty water: waterWidth 0 and no cells uploaded.
+    const voxel::WaterSurface* water = params.water;
+    if (water != nullptr && !water->empty()) {
+        const uint64_t cellCount = static_cast<uint64_t>(water->width) * water->depth;
+        TV_ASSERT(water->cells.size() == cellCount, "VoxelRenderer::addPasses: water cells %zu for %llu",
+                  water->cells.size(), static_cast<unsigned long long>(cellCount));
+        const uint64_t bytes = cellCount * sizeof(uint32_t);
+        if (!slot.water || slot.waterBytes < bytes) {
+            const uint64_t capacity = std::max<uint64_t>(bytes, 2ull * slot.waterBytes);
+            retirePersistent(slot.water, m_context, m_allocator, m_deletions, m_frameNumber);
+            BufferDesc waterDesc;
+            waterDesc.size = capacity;
+            waterDesc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; // + SHADER_DEVICE_ADDRESS
+            waterDesc.memory = MemoryUsage::Upload;
+            waterDesc.name = "voxel water cells";
+            slot.water = createBuffer(m_context, m_allocator, waterDesc);
+            slot.waterBytes = capacity;
+        }
+        std::memcpy(slot.water.mapped(), water->cells.data(), bytes);
+        uniforms.waterCells = slot.water.address;
+        uniforms.waterOriginX = water->originX;
+        uniforms.waterOriginZ = water->originZ;
+        uniforms.waterWidth = water->width;
+        uniforms.waterDepth = water->depth;
+        uniforms.waterCellLog2 = water->cellLog2;
+        uniforms.waterBaseY = water->baseY;
+        uniforms.waterMinY = water->minY();
+        uniforms.waterMaxY = water->maxY();
+        uniforms.waterMaterial = water->material;
+    } else {
+        uniforms.waterCells = slot.objects.address; // any valid address: waterWidth == 0
+        uniforms.waterWidth = 0;
+        uniforms.waterMaterial = 0;
+    }
 
     // The previous path-traced frame's uniforms. Copied into this slot after this frame's own,
     // so the path tracer and TAA read the previous camera from this slot's buffer.

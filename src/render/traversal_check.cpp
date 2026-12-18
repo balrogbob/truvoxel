@@ -170,12 +170,30 @@ voxel::Ray spaceRay(std::span<const voxel::ObjectSlot> objects, uint32_t instanc
             voxel::transformVector(slot.worldToObject, world.direction)};
 }
 
-// Is the hit a solid cell of its space's tree with the reported surface?
+// M10: is p a water voxel of the surface (inside a column's [baseY + bottom, baseY + top),
+// level 0, surface = the packed water attribute {material, 0})?
+bool waterCellMatches(const voxel::WaterSurface* water, ivec3 p, uint32_t level,
+                      uint32_t surface) {
+    if (water == nullptr || water->empty() || level != 0 ||
+        surface != voxel::packAttr({static_cast<uint16_t>(water->material), 0}))
+        return false;
+    uint32_t i = 0;
+    uint32_t k = 0;
+    if (!water->cellAt(static_cast<float>(p.x) + 0.5f, static_cast<float>(p.z) + 0.5f, i, k))
+        return false;
+    const int32_t lo = water->baseY + static_cast<int32_t>(water->bottom(i, k));
+    const int32_t hi = water->baseY + static_cast<int32_t>(water->top(i, k));
+    return p.y >= lo && p.y < hi;
+}
+
+// Is the hit a solid cell of its space's tree (or, M10, a water voxel) with the reported
+// surface?
 bool hitIsSolid(voxel::TreeView tree, const voxel::LodView* view,
                 std::span<const voxel::ObjectSlot> objects, uint32_t instance, ivec3 voxel,
-                uint32_t level, uint32_t surface) {
+                uint32_t level, uint32_t surface, const voxel::WaterSurface* water) {
     if (instance == 0)
-        return cellMatches(tree, view, voxel, level, surface);
+        return cellMatches(tree, view, voxel, level, surface) ||
+               waterCellMatches(water, voxel, level, surface);
     return cellMatches(objects[instance - 1].shape, nullptr, voxel, level, surface);
 }
 
@@ -282,7 +300,8 @@ const char* checkDifferentVoxels(const SpaceHit& gpu, const SpaceHit& cpu) {
 TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
                                     const voxel::LodData* lod,
-                                    std::span<const voxel::ObjectSlot> objects) {
+                                    std::span<const voxel::ObjectSlot> objects,
+                                    const voxel::WaterSurface* water) {
     TV_ASSERT(stride >= 1, "stride=%u", stride);
     TV_ASSERT(texels != nullptr);
     TV_ASSERT(frame.width > 0 && frame.height > 0, "render size %ux%u", frame.width, frame.height);
@@ -290,6 +309,12 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
     TraversalCheckResult result;
     std::unordered_set<uint64_t> uniqueVoxels;
     const float infinity = std::numeric_limits<float>::infinity();
+    const bool hasWater = water != nullptr && !water->empty();
+    // M10: a water hit is a world hit with the water material (primary.comp keeps it out of the
+    // unique-voxel hash set; it is excluded here too).
+    const auto isWaterHit = [&](const DecodedVisibility& v) {
+        return hasWater && v.instance == 0 && v.lodLevel == 0 && v.material == water->material;
+    };
     voxel::LodView view;
     view.camera = frame.cameraPosition;
     view.scale = frame.lodScale;
@@ -306,13 +331,13 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
 
             // CPU result: the scene trace (instance 0 is the world; no objects = the world trace).
             voxel::SceneHit cpuScene;
-            if (objects.empty()) {
+            if (objects.empty() && !hasWater) {
                 cpuScene.hit = voxel::raycast(tree, ray, infinity, &view);
                 cpuScene.worldNormal = vec3(cpuScene.hit.normal);
                 cpuScene.localOrigin = ray.origin;
                 cpuScene.localDir = ray.direction;
             } else {
-                cpuScene = voxel::raycastScene(tree, &view, objects, ray, infinity);
+                cpuScene = voxel::raycastScene(tree, &view, objects, water, ray, infinity);
             }
             const voxel::RayHit& cpu = cpuScene.hit;
             const uint32_t cpuInstance = cpuScene.instance;
@@ -320,7 +345,7 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
             ++result.checked;
             if (gpu.hit) {
                 ++result.gpuHits;
-                if (gpu.instance == 0)
+                if (gpu.instance == 0 && !isWaterHit(gpu))
                     uniqueVoxels.insert(voxelKey(gpu.voxel));
             }
             if (cpu.hit)
@@ -355,7 +380,7 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
                        std::fabs(static_cast<double>(gpu.t) - static_cast<double>(cpu.t)) <=
                            tolerance(static_cast<double>(cpu.t)) &&
                        hitIsSolid(tree, &view, objects, gpu.instance, gpu.voxel, gpu.lodLevel,
-                                  gpuSurface(gpu))) {
+                                  gpuSurface(gpu), water)) {
                 exact = true;
             }
             if (exact) {
@@ -384,10 +409,10 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
 
             const char* problem = nullptr;
             if (gpu.hit && !hitIsSolid(tree, &view, objects, gpu.instance, gpu.voxel, gpu.lodLevel,
-                                       gpuSurface(gpu))) {
+                                       gpuSurface(gpu), water)) {
                 problem = "GPU hit is not a solid voxel with the reported surface";
             } else if (cpu.hit && !hitIsSolid(tree, &view, objects, cpuInstance, cpu.voxel,
-                                              cpu.lodLevel, cpuSurface(cpu))) {
+                                              cpu.lodLevel, cpuSurface(cpu), water)) {
                 problem = "CPU hit is not a solid voxel with its stored surface";
             } else if (gpu.hit && cpu.hit && gpu.instance == cpuInstance &&
                        gpu.voxel == cpu.voxel && gpu.lodLevel == cpu.lodLevel) {

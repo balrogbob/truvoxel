@@ -79,6 +79,7 @@ add_library(tv_voxel STATIC
     src/voxel/tree_view.cpp
     src/voxel/world.cpp
     src/voxel/object.cpp
+    src/voxel/water_surface.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -99,6 +100,14 @@ add_library(tv_physics STATIC
 )
 target_link_libraries(tv_physics PUBLIC tv_voxel)
 tv_configure_target(tv_physics)
+
+# Water (M10): shallow-water simulation and buoyancy.
+add_library(tv_water STATIC
+    src/water/water_sim.cpp
+    src/water/buoyancy.cpp
+)
+target_link_libraries(tv_water PUBLIC tv_voxel tv_physics)
+tv_configure_target(tv_water)
 
 # CPU side of rendering: camera, shared GPU struct packing, traversal verification, scenes.
 add_library(tv_scene STATIC
@@ -145,7 +154,7 @@ add_library(tv_gpu STATIC
     # Window depends on Vulkan types.
     src/platform/window.cpp
 )
-target_link_libraries(tv_gpu PUBLIC tv_core tv_scene tv_physics volk glfw)
+target_link_libraries(tv_gpu PUBLIC tv_core tv_scene tv_physics tv_water volk glfw)
 target_compile_definitions(tv_gpu PRIVATE
     GLFW_INCLUDE_NONE
     # Hot reload bakes absolute source/compiler paths into the binary: keep it out of Release.
@@ -214,8 +223,12 @@ if(BUILD_TESTING)
         tests/physics_collide_test.cpp
         tests/physics_scene_test.cpp
         tests/physics_islands_test.cpp
+        tests/water_surface_test.cpp
+        tests/water_sim_test.cpp
+        tests/buoyancy_test.cpp
+        tests/water_optics_test.cpp
     )
-    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics)
+    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics tv_water)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     add_test(NAME unit COMMAND tv_tests)
@@ -359,4 +372,17 @@ if(BUILD_TESTING)
     add_test(NAME gpu_physics_check COMMAND truvoxel --render-size 96x54 --validation
              --scene terrain --scene-size 256 --physics --physics-check 240)
     set_tests_properties(gpu_physics_check PROPERTIES LABELS gpu TIMEOUT 300)
+
+    # M10 water: a flood over the terrain with three crates and a rock dropped over the deepest
+    # water and a hull moving across it: volume drift, wake, floating crates, resting rock, no
+    # killed body, traversal with the water (--water-check implies --water and --physics); the
+    # traversal check of the same scene with the water stepping; and the path tracer against the CPU
+    # reference with the frozen water seen from a camera over the basin.
+    add_test(NAME gpu_water_check COMMAND truvoxel --render-size 96x54 --validation
+             --scene terrain --scene-size 256 --water-check 240)
+    add_test(NAME gpu_verify_water COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 256 --water)
+    add_test(NAME gpu_pt_water COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
+             --water --water-still --pt-reference 64 --camera 32740,30125,32600,0,-30)
+    set_tests_properties(gpu_water_check gpu_verify_water gpu_pt_water PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

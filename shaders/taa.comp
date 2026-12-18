@@ -129,13 +129,17 @@ void main() {
         if (ok) {
             const vec4 hist = sampleHistory(pc.historyIn, size, q);
 
-            // Colour box of the current 3x3 neighbourhood, in YCoCg.
+            // Colour box of the current 3x3 neighbourhood, in YCoCg. M10: only neighbours of the
+            // centre's class (water or not) take part, so water colour is not pulled to the sky.
+            const bool centreWater = tvWaterVis(f, vis);
             vec3 lo = vec3(1.0e30);
             vec3 hi = vec3(-1.0e30);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     const ivec2 p = clamp(ivec2(pixel) + ivec2(dx, dy), ivec2(0),
                                           ivec2(size) - 1);
+                    if (tvWaterVis(f, imageLoad(tvUImages2D[pc.visibility], p)) != centreWater)
+                        continue;
                     const vec3 y = rgbToYCoCg(loadCurrent(p).rgb);
                     lo = min(lo, y);
                     hi = max(hi, y);

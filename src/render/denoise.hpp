@@ -8,6 +8,10 @@
 // material's emission and albedo; ns = shading normal (pt::shadingNormal of the texel);
 // P = hitPoint(frame, px, py, t); fp = pixelFootprint(frame, |P - cameraPosition|);
 // lum = pt::luminance. Non-hit pixels ("sky") are never filtered and never used as taps.
+// Water (M10, pt_common.hpp "Water (M10)"): a water pixel uses albedo vec3(1) in the demodulation,
+// the remodulation and the variance, is passed through by atrous.comp (never filtered), and
+// takes only same-class taps (water or not) in denoise_prep's fresh-history bilateral and in
+// taa.comp's colour box. Taps of the other class are never used (water edge stop).
 //
 // denoise_prep.comp: reads GpuHistory h (this frame's), writes RGBA32F (illum, var):
 //   sky: (0, 0, 0, -1)

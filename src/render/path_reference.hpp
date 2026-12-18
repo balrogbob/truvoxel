@@ -10,6 +10,7 @@
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/object.hpp"
+#include "voxel/water_surface.hpp"
 #include "voxel/tree_view.hpp"
 
 namespace tv {
@@ -32,12 +33,14 @@ struct PtImage {
 // bit-identical to M4). Hit surfaces come from pt::surfaceOf(materials, lod records, ...).
 // M8: every trace is a scene trace over `objects` (voxel::raycastScene / occludedScene; the
 // object rules of pt_common.hpp). Empty objects: bit-identical to M7.
+// M10: water (pt_common.hpp, "Water"): scene traces include `water`; null or empty: as M9.
 vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
                      uint32_t py, uint32_t sampleIndex,
                      const voxel::LodData* lod = nullptr,
-                     std::span<const voxel::ObjectSlot> objects = {});
+                     std::span<const voxel::ObjectSlot> objects = {},
+                     const voxel::WaterSurface* water = nullptr);
 
 // Renders frame.width x frame.height with `samples` samples per pixel (sample indices
 // 0..samples-1, frame.seed as given; pass a seed different from the GPU's 0 to get an
@@ -48,6 +51,7 @@ PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
                         uint32_t threads = 0, const voxel::LodData* lod = nullptr,
-                        std::span<const voxel::ObjectSlot> objects = {});
+                        std::span<const voxel::ObjectSlot> objects = {},
+                        const voxel::WaterSurface* water = nullptr);
 
 } // namespace tv

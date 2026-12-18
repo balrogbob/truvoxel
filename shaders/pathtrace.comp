@@ -81,7 +81,8 @@ vec3 estimate(uvec2 pixel, TvPathScene sc, vec3 dir0, uvec4 vis, uint cacheMode)
     }
 
     const vec3 Le = S.emission;   // light seen directly
-    return tvPathFromSurface(sc, cacheMode, inst, Le, x, lvl, ngi, S, p, rng);
+    // M10: a water first surface takes the primary ray's direction (unit) as its incoming direction.
+    return tvPathFromSurfaceAt(sc, cacheMode, inst, Le, x, lvl, ngi, S, p, normalize(dir0), rng);
 }
 
 // History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
@@ -214,7 +215,9 @@ void main() {
     TvCacheEntry entry;
     // M8: an object pixel is never shown from, gathered into or inserted into the cache; it is
     // traced like a cache-off pixel.
-    if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis) && tvVisInstance(vis) == 0u) {
+    // M10: a water first surface never uses the cache (it is traced like an object pixel).
+    if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis) && tvVisInstance(vis) == 0u &&
+        !tvWaterVis(f, vis)) {
         const uint face = tvVisFaceCode(vis);
         if (face != 0u) {
             TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);

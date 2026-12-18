@@ -48,7 +48,7 @@ void main() {
         const vec3 illum = imageLoad(tvImages2D[pc.inImage], pixel).rgb;
         const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w);
-        colour = S.emission + S.albedo * illum;
+        colour = S.emission + tvDenoiseAlbedo(f, vis, S.albedo) * illum;
     }
 
     imageStore(tvImages2D[pc.outImage], pixel, vec4(tvHalfSafe(colour), 1.0));

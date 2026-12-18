@@ -90,7 +90,8 @@ void main() {
 
     const vec4 center = imageLoad(tvImages2D[pc.inImage], pixel);
     const uvec4 centerVis = imageLoad(tvUImages2D[pc.visibility], pixel);
-    if (!shadingHit(centerVis)) {
+    // M10: water pixels are not filtered (passed through), like sky.
+    if (!shadingHit(centerVis) || tvWaterVis(f, centerVis)) {
         imageStore(tvImages2D[pc.outImage], pixel, center);
         return;
     }
@@ -118,7 +119,7 @@ void main() {
             if (i != 0 || j != 0) {
                 // Taps of another instance (object or world) do not count.
                 const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
-                if (!shadingHit(qv) || tvVisInstance(qv) != centerInst)
+                if (!shadingHit(qv) || tvVisInstance(qv) != centerInst || tvWaterVis(f, qv))
                     continue;
             }
             const float w = blur3(i) * blur3(j);
@@ -147,7 +148,7 @@ void main() {
             } else {
                 const uvec4 qVis = imageLoad(tvUImages2D[pc.visibility], q);
                 // weight 0 across instances: never blur between object and world or objects.
-                if (!shadingHit(qVis) || tvVisInstance(qVis) != centerInst)
+                if (!shadingHit(qVis) || tvVisInstance(qVis) != centerInst || tvWaterVis(f, qVis))
                     continue;
                 precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qVis));
                 const vec3 nQ = tvVisShadingNormal(qVis,

@@ -7,6 +7,13 @@
 
 namespace tv {
 
+// Integer pair (M10: a water grid origin, x = world x, y = world z).
+struct ivec2 {
+    int32_t x = 0;
+    int32_t y = 0;
+    constexpr bool operator==(const ivec2&) const = default;
+};
+
 struct ivec3 {
     int32_t x = 0, y = 0, z = 0;
     constexpr ivec3() = default;

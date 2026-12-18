@@ -155,4 +155,14 @@ SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const Object
 bool occludedScene(TreeView world, const LodView* lod, std::span<const ObjectSlot> slots,
                    const Ray& ray, float tMax);
 
+// M10: the scene cast with water (water_surface.hpp). After the world and the objects, the
+// water is cast with tMax' = best.hit ? best.t : tMax; its hit replaces best iff t < best.t
+// (any tie keeps the world or object hit). A water hit has instance 0, worldNormal =
+// vec3(normal), lodLevel 0. water == nullptr or water->empty(): the cast above exactly.
+// occludedScene ignores water (water casts no shadows; light under the surface is attenuated
+// by waterTransmittance in the path tracer instead).
+struct WaterSurface;
+SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const ObjectSlot> slots,
+                      const WaterSurface* water, const Ray& ray, float tMax);
+
 } // namespace tv::voxel

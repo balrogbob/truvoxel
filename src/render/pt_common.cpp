@@ -198,4 +198,51 @@ uint16_t lightMaterial(const GpuLight& light) {
     return static_cast<uint16_t>(light.voxelZMat >> 16);
 }
 
+bool isWaterSurface(const FrameUniforms& frame, uint32_t instance, uint32_t lodLevel,
+                    uint16_t material) {
+    return frame.waterMaterial != 0u && instance == 0u && lodLevel == 0u &&
+           uint32_t(material) == frame.waterMaterial;
+}
+
+float waterF0(float ior) {
+    const float r = (1.0f - ior) / (1.0f + ior);
+    return r * r;
+}
+
+float waterFresnel(float cosi, float f0) {
+    const float c = std::min(std::max(cosi, 0.0f), 1.0f);
+    const float m = 1.0f - c;
+    const float m2 = m * m;
+    const float m5 = m2 * m2 * m;
+    return f0 + (1.0f - f0) * m5;
+}
+
+vec3 waterReflect(vec3 d, vec3 n, float cosi) {
+    return d + n * (2.0f * cosi);
+}
+
+vec3 waterRefract(vec3 d, vec3 n, float cosi, float eta) {
+    const float k = 1.0f - eta * eta * (1.0f - cosi * cosi);
+    const float sq = std::sqrt(std::max(k, 0.0f));
+    const vec3 t = d * eta + n * (eta * cosi - sq);
+    return normalize(t);
+}
+
+vec3 waterOffset(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, bool refracted) {
+    vec3 o = offsetFromFace(voxel, faceNormal, hitPoint, 1);
+    if (refracted) {
+        for (int a = 0; a < 3; ++a) {
+            if (faceNormal[a] != 0)
+                o[a] -= static_cast<float>(faceNormal[a]) * (2.0f * kRayOffset);
+        }
+    }
+    return o;
+}
+
+vec3 waterTransmit(const voxel::WaterSurface* water, vec3 origin, vec3 dir, float t) {
+    if (water == nullptr || water->empty())
+        return vec3(1.0f);
+    return voxel::waterTransmittance(*water, origin, dir, t);
+}
+
 } // namespace tv::pt

@@ -13,6 +13,7 @@
 #include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree_view.hpp"
+#include "voxel/water_surface.hpp"
 
 namespace tv {
 
@@ -56,13 +57,15 @@ pt::Surface surfaceOfHit(std::span<const GpuMaterial, kMaxMaterials> materials,
                          pt::surfaceId(hit.lodLevel, hit.lodRecord, hit.attr));
 }
 
-// Scene trace (pt_common.hpp, M8). With no object slots this is the world trace itself
-// (voxel::raycast, instance 0, the ray unchanged), so the M7 operations are kept exactly.
+// Scene trace (pt_common.hpp, M8, M10). With no object slots and no water this is the world
+// trace itself (voxel::raycast, instance 0, the ray unchanged), so the M7 operations are kept
+// exactly; otherwise voxel::raycastScene (which casts the water after the world and objects).
 voxel::SceneHit sceneTrace(voxel::TreeView tree, const voxel::LodView& view,
-                           std::span<const voxel::ObjectSlot> objects, const voxel::Ray& ray,
-                           float tMax) {
-    if (!objects.empty())
-        return voxel::raycastScene(tree, &view, objects, ray, tMax);
+                           std::span<const voxel::ObjectSlot> objects,
+                           const voxel::WaterSurface* water, const voxel::Ray& ray, float tMax) {
+    const bool hasWater = water != nullptr && !water->empty();
+    if (!objects.empty() || hasWater)
+        return voxel::raycastScene(tree, &view, objects, water, ray, tMax);
     voxel::SceneHit scene;
     scene.hit = voxel::raycast(tree, ray, tMax, &view);
     scene.worldNormal = vec3(scene.hit.normal);
@@ -72,7 +75,7 @@ voxel::SceneHit sceneTrace(voxel::TreeView tree, const voxel::LodView& view,
 }
 
 // Shadow query: is any scene hit within tMax (occludedScene; equal to the world's hit flag
-// when there are no objects).
+// when there are no objects). Water casts no shadows (M10): the sun shadow ignores it.
 bool sceneOccluded(voxel::TreeView tree, const voxel::LodView& view,
                    std::span<const voxel::ObjectSlot> objects, const voxel::Ray& ray,
                    float tMax) {
@@ -86,10 +89,12 @@ vec3 traceUnchecked(voxel::TreeView tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
                     uint32_t py, uint32_t sampleIndex, const voxel::LodView& view,
-                    std::span<const voxel::ObjectSlot> objects) {
+                    std::span<const voxel::ObjectSlot> objects,
+                    const voxel::WaterSurface* water) {
+    const bool hasWater = water != nullptr && !water->empty();
     pt::Rng rng = pt::rngForSample(px, py, sampleIndex, frame.seed);
     const voxel::Ray primary = cameraRay(frame, px, py);
-    const voxel::SceneHit first = sceneTrace(tree, view, objects, primary, kInf);
+    const voxel::SceneHit first = sceneTrace(tree, view, objects, water, primary, kInf);
     if (!first.hit.hit)
         return pt::primaryMissRadiance(frame, normalize(primary.direction));
     if (first.hit.normal == ivec3{}) // camera inside a solid voxel
@@ -102,6 +107,9 @@ vec3 traceUnchecked(voxel::TreeView tree,
     pt::Surface S = surfaceOfHit(materials, view, first.hit);
     // Hit point in the space of the hit: world for instance 0, the object's local space else.
     vec3 pL = first.localOrigin + first.localDir * first.hit.t;
+    // M10: the current surface is water, and the incoming unit direction of the path.
+    bool onWater = pt::isWaterSurface(frame, instance, e, S.material);
+    vec3 dIn = normalize(primary.direction);
 
     vec3 L = S.emission; // light seen directly
     vec3 beta{1.0f};
@@ -126,67 +134,99 @@ vec3 traceUnchecked(voxel::TreeView tree,
         vec3 ns{};
         vec3 ngf{};
         vec3 o{};
-        if (instance == 0) {
-            ns = pt::shadingNormal(S.storedNormal, ng);
-            ngf = vec3(ng);
-            o = pt::offsetFromFace(x, ng, pL, s);
-        } else {
-            const voxel::Mat3x4& toWorld = objects[instance - 1].objectToWorld;
-            ns = voxel::transformVector(toWorld, pt::shadingNormal(S.storedNormal, ng));
-            ngf = voxel::transformVector(toWorld, vec3(ng));
-            o = voxel::transformPoint(toWorld, pt::offsetFromFace(x, ng, pL, 1));
-        }
-
-        // Sun NEE (no MIS).
-        if (anyPositive(frame.sunRadiance)) {
-            const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
-            if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
-                if (!sceneOccluded(tree, view, objects, {o, l}, kTFar))
-                    L = L + beta * albedo / pt::kPi * frame.sunRadiance *
-                         (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+        vec3 od{};  // origin of this bounce's (or the water event's) ray
+        vec3 wd{};  // its unit direction
+        if (!onWater) {
+            if (instance == 0) {
+                ns = pt::shadingNormal(S.storedNormal, ng);
+                ngf = vec3(ng);
+                o = pt::offsetFromFace(x, ng, pL, s);
+            } else {
+                const voxel::Mat3x4& toWorld = objects[instance - 1].objectToWorld;
+                ns = voxel::transformVector(toWorld, pt::shadingNormal(S.storedNormal, ng));
+                ngf = voxel::transformVector(toWorld, vec3(ng));
+                o = voxel::transformPoint(toWorld, pt::offsetFromFace(x, ng, pL, 1));
             }
-        }
 
-        // Emissive NEE with power-heuristic MIS against the bounce strategy.
-        if (lightCount > 0) {
-            const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
-            const GpuLight& light = lights.lights[j];
-            const ivec3 v = pt::lightVoxel(light);
-            const vec3 Le = materials[pt::lightMaterial(light)].emission;
-            vec3 q{};
-            ivec3 nlI{};
-            float pdfArea = 0.0f;
-            // An object surface never lies in the world's light cell, so the test is skipped.
-            const bool insideLight = instance == 0 && insideCell(x, s, v);
-            if (!insideLight && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
-                const vec3 d = q - o;
-                const float dist2 = dot(d, d);
-                const vec3 l = d / std::sqrt(dist2);
-                const vec3 nl(nlI);
-                const float cosL = -dot(l, nl);
-                const float cosS = dot(l, ns);
-                if (cosL > 0.0f && dot(l, ngf) > 0.0f && cosS > 0.0f) {
-                    const float pdfLight =
-                        pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
-                    const voxel::SceneHit toLight =
-                        sceneTrace(tree, view, objects, {o, d}, kLightRayTMax);
-                    if (toLight.instance == 0 && toLight.hit.hit && toLight.hit.lodLevel == 0 &&
-                        toLight.hit.voxel == v)
-                        L = L + beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
-                             pt::misPower(pdfLight, cosS / pt::kPi);
+            // Sun NEE (no MIS). M10: the term is multiplied by the water transmittance of the
+            // segment to the sun (1 when no water is under the origin).
+            if (anyPositive(frame.sunRadiance)) {
+                const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
+                if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
+                    if (!sceneOccluded(tree, view, objects, {o, l}, kTFar)) {
+                        vec3 Ls = beta * albedo / pt::kPi * frame.sunRadiance *
+                                  (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+                        if (hasWater)
+                            Ls = Ls * pt::waterTransmit(water, o, l, kTFar);
+                        L = L + Ls;
+                    }
                 }
             }
+
+            // Emissive NEE with power-heuristic MIS against the bounce strategy.
+            if (lightCount > 0) {
+                const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
+                const GpuLight& light = lights.lights[j];
+                const ivec3 v = pt::lightVoxel(light);
+                const vec3 Le = materials[pt::lightMaterial(light)].emission;
+                vec3 q{};
+                ivec3 nlI{};
+                float pdfArea = 0.0f;
+                // An object surface never lies in the world's light cell, so the test is skipped.
+                const bool insideLight = instance == 0 && insideCell(x, s, v);
+                if (!insideLight && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
+                    const vec3 d = q - o;
+                    const float dist2 = dot(d, d);
+                    const vec3 l = d / std::sqrt(dist2);
+                    const vec3 nl(nlI);
+                    const float cosL = -dot(l, nl);
+                    const float cosS = dot(l, ns);
+                    if (cosL > 0.0f && dot(l, ngf) > 0.0f && cosS > 0.0f) {
+                        const float pdfLight =
+                            pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
+                        // A water surface between the surface and the light blocks it (M10).
+                        const voxel::SceneHit toLight =
+                            sceneTrace(tree, view, objects, water, {o, d}, kLightRayTMax);
+                        if (toLight.instance == 0 && toLight.hit.hit && toLight.hit.lodLevel == 0 &&
+                            toLight.hit.voxel == v) {
+                            vec3 Ls = beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
+                                      pt::misPower(pdfLight, cosS / pt::kPi);
+                            if (hasWater)
+                                Ls = Ls * pt::waterTransmit(water, o, l, std::sqrt(dist2));
+                            L = L + Ls;
+                        }
+                    }
+                }
+            }
+
+            // Cosine bounce.
+            const vec3 wi = pt::sampleCosineHemisphere(ns, b0, b1);
+            if (dot(wi, ngf) <= 0.0f)
+                break;
+            beta = beta * albedo;
+            od = o;
+            wd = wi;
+        } else {
+            // Water event (M10, pt_common.hpp): Fresnel choice with b0; beta unchanged.
+            const vec3 n(ng);
+            const float cosi = std::min(std::max(-dot(dIn, n), 0.0f), 1.0f);
+            const float F = pt::waterFresnel(cosi, pt::waterF0(voxel::kWaterIor));
+            if (b0 < F) {
+                wd = pt::waterReflect(dIn, n, cosi);
+                od = pt::waterOffset(x, ng, pL, false);
+            } else {
+                wd = pt::waterRefract(dIn, n, cosi, 1.0f / voxel::kWaterIor);
+                od = pt::waterOffset(x, ng, pL, true);
+            }
         }
 
-        // Bounce.
-        const vec3 wi = pt::sampleCosineHemisphere(ns, b0, b1);
-        if (dot(wi, ngf) <= 0.0f)
-            break;
-        beta = beta * albedo;
-        const voxel::SceneHit scene = sceneTrace(tree, view, objects, {o, wi}, kTFar);
+        const voxel::SceneHit scene = sceneTrace(tree, view, objects, water, {od, wd}, kTFar);
         const voxel::RayHit& hit = scene.hit;
+        // Water absorption of the segment (M10): multiplies beta before the hit is used.
+        if (hasWater)
+            beta = beta * pt::waterTransmit(water, od, wd, hit.hit ? hit.t : kTFar);
         if (!hit.hit) {
-            L = L + beta * pt::skyRadiance(frame, wi);
+            L = L + beta * pt::skyRadiance(frame, wd);
             break;
         }
         if (hit.normal == ivec3{}) // started inside a solid voxel
@@ -196,23 +236,26 @@ vec3 traceUnchecked(voxel::TreeView tree,
         const vec3 Le2 = S2.emission;
         const vec3 ny = scene.instance == 0 ? vec3(hit.normal) : scene.worldNormal;
         const float lumLe = pt::luminance(Le2);
+        // M10: a water hit, or any hit after a water event, is specular (weight 1 emission).
+        const bool hitWater = pt::isWaterSurface(frame, scene.instance, hit.lodLevel, S2.material);
+        const bool specular = onWater || hitWater;
         if (scene.instance > 0) {
             // An object: objects are never in the light list, so the bounce gets weight 1.
-            if (lumLe > 0.0f && -dot(wi, ny) > 0.0f)
+            if (lumLe > 0.0f && -dot(wd, ny) > 0.0f)
                 L = L + beta * Le2;
-        } else if (hit.lodLevel == 0) {
+        } else if (hit.lodLevel == 0 && !specular) {
             // A voxel: add its emission with MIS against light sampling.
             const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
-            const float cosL = -dot(wi, ny);
+            const float cosL = -dot(wd, ny);
             const float dist2 = hit.t * hit.t;
             if (lumLe > 0.0f && lightCount > 0 && nF > 0 && cosL > 0.0f) {
                 const float pdfLight =
                     lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
-                L = L + beta * Le2 * pt::misPower(dot(wi, ns) / pt::kPi, pdfLight);
+                L = L + beta * Le2 * pt::misPower(dot(wd, ns) / pt::kPi, pdfLight);
             }
         } else {
-            // A collapsed cell: NEE never counts it, so the bounce gets weight 1.
-            if (lumLe > 0.0f && -dot(wi, ny) > 0.0f)
+            // A collapsed cell or a specular hit: NEE never counts it, so weight 1.
+            if (lumLe > 0.0f && -dot(wd, ny) > 0.0f)
                 L = L + beta * Le2;
         }
 
@@ -222,6 +265,8 @@ vec3 traceUnchecked(voxel::TreeView tree,
         instance = scene.instance;
         S = S2;
         pL = scene.localOrigin + scene.localDir * hit.t;
+        onWater = hitWater;
+        dIn = wd;
     }
     return L;
 }
@@ -232,10 +277,11 @@ vec3 tracePathSample(voxel::TreeView tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
                      uint32_t py, uint32_t sampleIndex, const voxel::LodData* lod,
-                     std::span<const voxel::ObjectSlot> objects) {
+                     std::span<const voxel::ObjectSlot> objects,
+                     const voxel::WaterSurface* water) {
     const voxel::LodView view = lodView(lod, frame);
-    const vec3 L =
-        traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view, objects);
+    const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view,
+                                  objects, water);
     return finiteNonNegative(L) ? L : vec3{};
 }
 
@@ -243,7 +289,8 @@ PtImage renderReference(voxel::TreeView tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
                         uint32_t threads, const voxel::LodData* lod,
-                        std::span<const voxel::ObjectSlot> objects) {
+                        std::span<const voxel::ObjectSlot> objects,
+                        const voxel::WaterSurface* water) {
     TV_ASSERT(samples >= 1, "samples=%u", samples);
 
     PtImage image;
@@ -269,7 +316,7 @@ PtImage renderReference(voxel::TreeView tree,
                 double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumLum2 = 0.0;
                 for (uint32_t s = 0; s < samples; ++s) {
                     const vec3 c = tracePathSample(tree, materials, lights, frame, px, py, s,
-                                                   lod, objects);
+                                                   lod, objects, water);
                     sumR += double(c.x);
                     sumG += double(c.y);
                     sumB += double(c.z);

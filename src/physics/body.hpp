@@ -78,6 +78,8 @@ struct RigidBody {
     voxel::quat orientation{};     // unit
     vec3 linearVelocity{};         // voxels / s
     vec3 angularVelocity{};        // rad / s, world axes
+    vec3 force{};                  // external force for the next step (addForce; applied in
+    vec3 torque{};                 // every substep, cleared after the step), world axes
     bool awake = true;
     float sleepTimer = 0.0f;       // seconds with velocities below the sleep thresholds
     bool touchingWorld = false;    // had a world contact in the last step

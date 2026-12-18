@@ -92,8 +92,11 @@ void main() {
                 atomicAdd(sHits, 1u);
             }
             // Unique-voxel hash set: world hits only (an object's voxel is in object space, not
-            // a world voxel; objects are not counted as unique world voxels).
-            if (hit.hit && !objectHit) {
+            // a world voxel; objects are not counted as unique world voxels). M10: water hits
+            // (instance 0, level 0, the water material) are not world voxels either.
+            const bool waterHit = hit.hit && !objectHit && hit.level == 0u &&
+                                  tvIsWaterMaterial(frame, hit.attr & 0xFFFFu);
+            if (hit.hit && !objectHit && !waterHit) {
                 // Unique-voxel hash set (tvHashSlotValue, see gpu_types.hpp). Probe at most 64
                 // slots from hash(key) & mask. Plain load first: equal to this frame's value ->
                 // already counted; same epoch with another key -> next slot; otherwise (empty or

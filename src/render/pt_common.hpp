@@ -96,11 +96,68 @@
 // Consequences (tested): in a closed box whose walls all have albedo a and emission Le, every
 // pixel converges to Le * (1 + a + ... + a^maxBounces); a flat floor of albedo a under a
 // uniform sky S (no sun) gives exactly a * S for maxBounces >= 1.
+//
+// Water (M10, docs/PLAN.md §6.4, voxel/water_surface.hpp). Shared by the GPU (pt_common.glsl,
+// pt_path.glsl, water_traverse.glsl) and this CPU reference; names prefixed tvWater / waterX.
+//   Water surface: a hit with instance 0, lodLevel 0 and material == frame.waterMaterial
+//     (non-zero), any voxel of that material (isWaterSurface). Water voxels are not in the tree,
+//     so they are never light-list members and never in LOD cells.
+//   Bounces: one loop iteration is one bounce, and a water event is one bounce too. A surface
+//     that is water (the first surface, or the hit of the previous bounce) takes the water event
+//     below instead of the NEE and the cosine bounce. The 9 numbers are drawn anyway, in order.
+//   Water event (no NEE, no light cache at a water surface):
+//     n = the face normal (world, outward); d = the incoming unit direction (the camera ray,
+//     normalized, for the first surface; the direction traced to the surface otherwise);
+//     cosi = clamp(-dot(d, n), 0, 1); F = Schlick(cosi, F0), F0 = ((1 - ior)/(1 + ior))^2 with
+//     ior = voxel::kWaterIor (waterFresnel: f0 + (1 - f0) * (1 - cosi)^5, the power by products).
+//     if u7 < F: reflect, d' = d + 2 cosi n, origin = waterOffset(voxel, n, p, false) (air side).
+//     else:      refract, eta = 1 / ior, d' = normalize(eta d + (eta cosi - sqrt(1 - eta^2 (1 - cosi^2))) n),
+//                origin = waterOffset(voxel, n, p, true) (water side).
+//     waterOffset = offsetFromFace(voxel, n, p, 1); refracted: the face-axis coordinate moves by
+//     -2 kRayOffset along n (so it lies inside the water voxel). The lateral coordinates are as
+//     offsetFromFace's, so they stay inside the column.
+//     beta is unchanged: the Fresnel choice is sampled with probability F (reflect) or 1 - F
+//     (refract), and the weights are F/F and (1 - F)/(1 - F). Radiance is not scaled by eta^2
+//     (the path never leaves the surface through the water-to-air side, see Limits).
+//     The new ray is traced with tMax TV_FAR; its hit is handled like a bounce hit below.
+//   Bounce hit on water (a diffuse bounce reaches water): its emission (none in practice) is
+//     weight 1, like the hit after a water event: no light sampling reaches water, and the
+//     specular chain has no NEE. A bounce that hits a light voxel after a water event takes its
+//     emission with weight 1 for the same reason; a hit on a non-water voxel is otherwise as M4.
+//   Absorption: every segment multiplies its contribution by waterTransmittance(origin, dir, t)
+//     (waterTransmit below): bounce and water-event segments multiply beta before their hit (t =
+//     hit distance, TV_FAR for a sky miss), sun NEE multiplies its term (t = TV_FAR), emissive
+//     NEE multiplies its term (t = light distance, dir = unit direction). Above water the factor
+//     is exactly 1 and is skipped when frame.waterWidth == 0 (the CPU: water null or empty).
+//   Shadow rays: the sun shadow (occludedScene) ignores water. The emissive NEE visibility trace
+//     is a scene trace (tvTraceScene), so a water surface between a surface and a light blocks
+//     that light's NEE sample; such a light is reached only by bounces through the water (its
+//     path below the surface is absorbed). This is a deliberate choice (NEE would otherwise see
+//     the light through the surface without refraction and without absorption).
+//   Primary ray: traced in air, as always. A camera under water is not special-cased: the
+//     primary ray does not see the surface from inside, and its path below the surface is not
+//     absorbed (documented limitation).
+//   Light cache: no lookup or insert at a water surface (bounce hits and pixel first hits). Other
+//     faces keep the cache after a water event: the cached face irradiance is diffuse and does
+//     not depend on the path that reached the face.
+//   Denoiser (denoise_prep, atrous, remodulate, taa): a water pixel demodulates and remodulates
+//     with albedo vec3(1). atrous passes water pixels through unchanged; a non-water pixel takes
+//     no water taps. denoise_prep's fresh-history bilateral and taa's colour box take only taps
+//     of the same class (water or not). Reprojection needs no rule: a tap already matches the
+//     same voxel face, and water voxels move with the water level.
+//   Shaded view (shade.comp): a water pixel is colour = F * sky(reflected) + (1 - F) *
+//     albedo * (sun * max(0, n.sun) + ambient * (0.5 + 0.5 n.y)), n = the face normal, F from the
+//     normalized camera ray; no cache lookup and no emission term.
+//   Limits: a ray that starts below the surface does not hit it from inside (water hits are
+//     air-to-water faces only, water_surface.hpp), so it crosses the surface unrefracted and
+//     without total internal reflection. Radiance is not scaled by eta^2. Emission reached through
+//     water is weight 1 (see above).
 #include <cstdint>
 
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/water_surface.hpp"
 
 namespace tv::pt {
 
@@ -218,5 +275,31 @@ uint32_t surfaceId(uint32_t lodLevel, uint32_t lodRecord, voxel::VoxelAttr attr)
 // Light voxel and material of a list entry.
 ivec3 lightVoxel(const GpuLight& light);
 uint16_t lightMaterial(const GpuLight& light);
+
+// Water (M10, the rules at the top of this file). GLSL: tvWaterVis, tvWaterF0, tvWaterFresnel,
+// tvWaterReflect, tvWaterRefract, tvWaterOffset (pt_common.glsl), tvWaterTransmittance
+// (water_traverse.glsl).
+
+// True if a hit (instance, lodLevel, material id) is water in this frame: instance 0, lodLevel 0
+// and material != 0 == frame.waterMaterial.
+bool isWaterSurface(const FrameUniforms& frame, uint32_t instance, uint32_t lodLevel,
+                    uint16_t material);
+// ((1 - ior) / (1 + ior))^2 (r = (1 - ior) / (1 + ior), r * r).
+float waterF0(float ior);
+// Schlick: c = clamp(cosi, 0, 1), m = 1 - c, f0 + (1 - f0) * (m * m * m * m * m) with
+// m5 = (m * m) * (m * m) * m.
+float waterFresnel(float cosi, float f0);
+// d + 2 cosi n (d, n unit; n the face normal facing the incoming ray).
+vec3 waterReflect(vec3 d, vec3 n, float cosi);
+// Refraction of unit d through the surface with normal n (cosi = -dot(d, n) in [0, 1]), eta =
+// n1 / n2: k = 1 - eta^2 (1 - cosi^2) (clamped at 0), t = eta d + (eta cosi - sqrt(k)) n,
+// normalized.
+vec3 waterRefract(vec3 d, vec3 n, float cosi, float eta);
+// Ray origin of a water event at hit point p on the water voxel `voxel` with face normal n:
+// offsetFromFace(voxel, n, p, 1); refracted: the face-axis coordinate moves by -2 kRayOffset n
+// (into the water).
+vec3 waterOffset(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, bool refracted);
+// waterTransmittance(water, origin, dir, t); (1, 1, 1) when water is null or empty.
+vec3 waterTransmit(const voxel::WaterSurface* water, vec3 origin, vec3 dir, float t);
 
 } // namespace tv::pt

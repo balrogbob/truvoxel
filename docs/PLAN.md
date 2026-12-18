@@ -282,17 +282,25 @@ body that has slept for a second while touching the world is written back into i
 (nearest-voxel resampling of its rotated voxels) and removed. Bodies are drawn as M8
 objects (one persistent slot per body).
 
-### 6.4 Water (M10)### 6.4 Water (M10)
+### 6.4 Water (M10)
 
 Water is a heightfield layer outside the tree: a virtual-pipe shallow-water simulation
-(flux per edge, double-buffered, mass-conserving) on the GPU, at a coarser cell size than
-voxels (e.g. 2–4 cm) and quantized to voxel heights for display, so it looks voxel-built.
-The open ocean is analytic swell; a finer simulated tile follows the action. Traversal
-intersects the height columns next to the tree; the path tracer gets a water material
-(refraction, absorption). Hulls displace water (bow wave and wake emerge from the
-simulation), fast surface motion spawns voxel spray particles, and bodies get buoyancy
-from their boxes' depth. Breaking waves and water inside caves need a 3D simulation and
-are out of scope.
+(flux per edge, mass-conserving, closed walls) at a coarser cell size than voxels (1 cm cells by
+default), quantized to voxel columns for display, so it looks voxel-built (src/water/water_sim.hpp,
+src/voxel/water_surface.hpp). M10 runs the simulation on the CPU (a 256 x 256 grid is a few ms per
+frame) and uploads the quantized columns each frame; a GPU port is deferred tuning. Every scene
+trace (CPU reference and GPU) intersects the columns after the world and the objects; only
+air-to-water faces are hit and shadow rays ignore water. Water hits are world hits with the water
+material: the path tracer treats them as a delta dielectric (Fresnel choice between a mirror
+reflection and a refraction, no light sampling, never the light cache), and the part of any path
+segment below the surface is absorbed (Beer's law, per-voxel coefficients). Floating bodies press
+on the columns under them (a load added to the pressure head), so a moving hull pushes water aside
+and leaves a wake through the simulation itself; each submerged collision cell of a body gets
+Archimedes' buoyancy and drag, and bodies have their own density (crates float, stone sinks).
+
+Out of scope for M10 and listed under deferred tuning: the analytic open-ocean swell with a finer
+simulated tile following the action, voxel spray particles from fast surface motion, the GPU
+simulation, breaking waves and water inside caves (these need a 3D simulation).
 
 ---
 
@@ -324,6 +332,12 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   pixel to 32 samples while anything moves; light-cache entries for object faces (keyed by
   instance, invalidated on motion); stored normals for the demo rock; demo placement that
   avoids scene geometry.
+- Rigid bodies (M9): step cost (12-19 ms on the check scene; a parallel or cached world
+  query, fewer samples for large bodies), rotate stored normals when baking, bake snapping that
+  closes gaps to the contact surface.
+- Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
+  voxel spray particles, a max-height mip over the water cells to skip empty sky, history
+  reuse for moving water reflections.
 
 M0–M3 is the critical path that proves the 4 M-voxel target; everything after builds on
 the same structure.

@@ -59,6 +59,18 @@ struct TvFrameUniforms {
     uint64_t bvhLeafSlots; // uint[]
     uint instanceCount;
     uint bvhNodeCount;     // 0 = no active object
+    // M10 water (voxel/water_surface.hpp, water_traverse.glsl). waterWidth == 0: no water.
+    uint64_t waterCells;   // uint[waterWidth * waterDepth]: bottom (low 16) | top (high 16)
+    int waterOriginX;
+    int waterOriginZ;
+    uint waterWidth;
+    uint waterDepth;
+    uint waterCellLog2;
+    int waterBaseY;
+    int waterMinY;
+    int waterMaxY;
+    uint waterMaterial;    // 0 = none
+    uint waterPad;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;

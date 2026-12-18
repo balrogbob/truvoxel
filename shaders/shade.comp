@@ -15,6 +15,7 @@
 #include "common/camera.glsl"
 #include "common/reproject.glsl"
 #include "common/pt_common.glsl"
+#include "common/water_traverse.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -186,6 +187,19 @@ void main() {
         }
         const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w);
+        if (tvWaterVis(f, vis)) {
+            // Water (M10, pt_common.hpp "Shaded view"): Fresnel-weighted sky reflection plus the
+            // lit material below; no light cache. Face normal n, incoming direction normalized.
+            const vec3 d = normalize(dir);
+            const vec3 n = vec3(tvVisNormal(vis));
+            const float cosi = clamp(-dot(d, n), 0.0, 1.0);
+            const float F = tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR));
+            const vec3 r = tvWaterReflect(d, n, cosi);
+            const float ndlW = max(dot(n, f.sunDirection), 0.0);
+            const vec3 litW = kSunColor * ndlW + kSkyAmbient * (0.5 + 0.5 * n.y);
+            colour = F * skyColor(r, f.sunDirection) + (1.0 - F) * (S.albedo * litW);
+            break;
+        }
         const uint stored = S.storedNormal;
         // Object hits: the local normal rotated to world space (identity for world pixels).
         const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,

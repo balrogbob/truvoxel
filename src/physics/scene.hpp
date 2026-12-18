@@ -59,6 +59,7 @@
 // body's timer keeps advancing by dt per step.
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -122,9 +123,30 @@ public:
     // origin + centre of mass. Mass properties and collision from settings.density /
     // minCellSize. prevTransform = transform. Caches the shape's local bounds. Returns its id.
     // Invalidates every RigidBody pointer previously returned by body() (the slots may grow).
+    // density > 0 overrides settings.density for this body (M10: crates float, stone sinks).
     uint32_t addBody(std::unique_ptr<voxel::VoxelTree> shape, vec3 origin,
-                     vec3 linearVelocity = {}, vec3 angularVelocity = {});
+                     vec3 linearVelocity = {}, vec3 angularVelocity = {}, float density = 0.0f);
     void removeBody(uint32_t id);
+
+    // External impulses (M10 buoyancy and drag), applied to the velocities at once (before the
+    // next step): v += J / mass, w += I_world^-1 ((point - position) x J). Ignored for sleeping
+    // or missing bodies (they do not wake a body). applyAngularImpulse: w += I_world^-1 L.
+    void applyImpulse(uint32_t id, vec3 impulse, vec3 worldPoint);
+    void applyAngularImpulse(uint32_t id, vec3 angularImpulse);
+    // Wakes one body (timer 0); no-op for a missing or awake body.
+    void wake(uint32_t id);
+    // External forces (M10 buoyancy and drag): accumulated into the body's force and torque
+    // (addForce adds (point - position) x force to the torque) and applied in the next substep
+    // with gravity (v += force / mass * h, w += I_world^-1 torque * h), then cleared: they last
+    // one substep. Call them from the force hook to act in every substep. Ignored for sleeping
+    // or missing bodies.
+    void addForce(uint32_t id, vec3 force, vec3 worldPoint);
+    void addTorque(uint32_t id, vec3 torque);
+    // Called at the start of every substep of step() (before the velocity update) with the
+    // substep length h, so forces that depend on the pose (buoyancy) are evaluated at the
+    // current pose: a force held over a whole frame gains energy on a stiff spring. Empty: none.
+    using ForceHook = std::function<void(PhysicsScene&, float h)>;
+    void setForceHook(ForceHook hook) { m_forceHook = std::move(hook); }
     // addBody may reallocate the slots, so a RigidBody pointer from body() is invalidated by
     // addBody; a removed body's pointer dangles.
     RigidBody* body(uint32_t id);             // null if no body has this id
@@ -152,6 +174,7 @@ public:
     std::vector<std::unique_ptr<voxel::VoxelTree>> takeRetiredShapes();
 
 private:
+    ForceHook m_forceHook;
     // Previous substep's impulses of one contact. The tangential impulse is kept as a world
     // vector (lambdaT1 t1 + lambdaT2 t2) so that it can be projected onto the next basis.
     struct CachedContact {

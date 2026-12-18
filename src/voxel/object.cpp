@@ -7,6 +7,8 @@
 #include <limits>
 #include <utility>
 
+#include "voxel/water_surface.hpp"
+
 namespace tv::voxel {
 
 namespace {
@@ -327,6 +329,11 @@ InstanceBvh buildInstanceBvh(std::span<const ObjectSlot> slots) {
 
 SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const ObjectSlot> slots,
                       const Ray& ray, float tMax) {
+    return raycastScene(world, lod, slots, nullptr, ray, tMax);
+}
+
+SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const ObjectSlot> slots,
+                      const WaterSurface* water, const Ray& ray, float tMax) {
     SceneHit result;
     result.hit = raycast(world, ray, tMax, lod);
     result.instance = 0;
@@ -358,6 +365,19 @@ SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const Object
             result.worldNormal = transformVector(o.objectToWorld, vec3(h.normal));
             result.localOrigin = objOrigin;
             result.localDir = objDir;
+        }
+    }
+    // Water (M10): tMax' = best.t if hit; replaces best iff t < best.t.
+    if (water != nullptr && !water->empty()) {
+        const float waterMax = result.hit.hit ? result.hit.t : tMax;
+        const RayHit wh = raycastWater(*water, ray, waterMax);
+        steps += wh.steps;
+        if (wh.hit && (!result.hit.hit || wh.t < result.hit.t)) {
+            result.hit = wh;
+            result.instance = 0;
+            result.worldNormal = vec3(wh.normal);
+            result.localOrigin = ray.origin;
+            result.localDir = ray.direction;
         }
     }
     result.hit.steps = steps;

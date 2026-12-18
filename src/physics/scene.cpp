@@ -53,7 +53,7 @@ float effectiveMass(const Endpoint& e, vec3 r, vec3 n) {
 }
 
 // Applies impulse P at lever arm r: sign +1 for the A side (vA += invMA P), -1 for B.
-void applyImpulse(const Endpoint& e, vec3 r, vec3 P, float sign) {
+void applyContactImpulse(const Endpoint& e, vec3 r, vec3 P, float sign) {
     if (!e.body || e.invMass == 0.0f)
         return;
     e.body->linearVelocity = e.body->linearVelocity + P * (sign * e.invMass);
@@ -209,7 +209,7 @@ void snapForBake(RigidBody& body) {
 PhysicsScene::PhysicsScene(const PhysicsSettings& settings) : m_settings(settings) {}
 
 uint32_t PhysicsScene::addBody(std::unique_ptr<voxel::VoxelTree> shape, vec3 origin,
-                               vec3 linearVelocity, vec3 angularVelocity) {
+                               vec3 linearVelocity, vec3 angularVelocity, float density) {
     assert(shape && shape->rootLevel() <= voxel::kMaxObjectRootLevel);
     RigidBody body;
     body.shape = std::move(shape);
@@ -217,7 +217,7 @@ uint32_t PhysicsScene::addBody(std::unique_ptr<voxel::VoxelTree> shape, vec3 ori
     ivec3 lo{}, hi{};
     voxel::shapeBounds(view, lo, hi);
     body.localBounds = voxel::Aabb{vec3(lo), vec3(hi)};
-    body.massProps = computeMassProperties(view, m_settings.density);
+    body.massProps = computeMassProperties(view, density > 0.0f ? density : m_settings.density);
     assert(body.massProps.voxels > 0);
     body.collision = buildCollisionShape(view, m_settings.minCellSize);
     body.invMass = body.massProps.mass > 0.0 ? float(1.0 / body.massProps.mass) : 0.0f;
@@ -246,6 +246,44 @@ uint32_t PhysicsScene::addBody(std::unique_ptr<voxel::VoxelTree> shape, vec3 ori
     }
     m_slots[id] = std::move(body);
     return id;
+}
+
+void PhysicsScene::applyImpulse(uint32_t id, vec3 impulse, vec3 worldPoint) {
+    RigidBody* b = body(id);
+    if (!b || !b->awake || b->invMass == 0.0f)
+        return;
+    b->linearVelocity = b->linearVelocity + impulse * b->invMass;
+    b->angularVelocity = b->angularVelocity + b->invInertiaWorld() * cross(worldPoint - b->position, impulse);
+}
+
+void PhysicsScene::applyAngularImpulse(uint32_t id, vec3 angularImpulse) {
+    RigidBody* b = body(id);
+    if (!b || !b->awake)
+        return;
+    b->angularVelocity = b->angularVelocity + b->invInertiaWorld() * angularImpulse;
+}
+
+void PhysicsScene::addForce(uint32_t id, vec3 force, vec3 worldPoint) {
+    RigidBody* b = body(id);
+    if (!b || !b->awake)
+        return;
+    b->force = b->force + force;
+    b->torque = b->torque + cross(worldPoint - b->position, force);
+}
+
+void PhysicsScene::addTorque(uint32_t id, vec3 torque) {
+    RigidBody* b = body(id);
+    if (!b || !b->awake)
+        return;
+    b->torque = b->torque + torque;
+}
+
+void PhysicsScene::wake(uint32_t id) {
+    RigidBody* b = body(id);
+    if (!b || b->awake)
+        return;
+    b->awake = true;
+    b->sleepTimer = 0.0f;
 }
 
 void PhysicsScene::removeBody(uint32_t id) {
@@ -307,12 +345,21 @@ StepStats PhysicsScene::step(voxel::World& world) {
     std::vector<Endpoint> endpoints(n);
 
     for (uint32_t sub = 0; sub < substeps; ++sub) {
-        // 1. Velocities: gravity, damping, speed and spin caps (reach per substep).
+        if (m_forceHook)
+            m_forceHook(*this, h);
+        // 1. Velocities: gravity, external forces (then cleared), damping, speed and spin caps
+        // (reach per substep).
         for (auto& slot : m_slots) {
             if (!slot || !slot->awake)
                 continue;
             RigidBody& b = *slot;
             b.linearVelocity = b.linearVelocity + cfg.gravity * h;
+            if (b.force != vec3{} || b.torque != vec3{}) {
+                b.linearVelocity = b.linearVelocity + b.force * (b.invMass * h);
+                b.angularVelocity = b.angularVelocity + b.invInertiaWorld() * (b.torque * h);
+                b.force = vec3{};
+                b.torque = vec3{};
+            }
             b.linearVelocity = b.linearVelocity * (1.0f / (1.0f + h * cfg.linearDamping));
             b.angularVelocity = b.angularVelocity * (1.0f / (1.0f + h * cfg.angularDamping));
             const float cap = cfg.maxCellsPerSubstep * float(b.collision.cellSize) / h;
@@ -482,8 +529,8 @@ StepStats PhysicsScene::step(voxel::World& world) {
                 if (m.lambdaN[k] == 0.0f && m.lambdaT[k][0] == 0.0f && m.lambdaT[k][1] == 0.0f)
                     continue;
                 const vec3 P = c.normal * m.lambdaN[k] + t1 * m.lambdaT[k][0] + t2 * m.lambdaT[k][1];
-                applyImpulse(A, rA, P, 1.0f);
-                applyImpulse(B, rB, P, -1.0f);
+                applyContactImpulse(A, rA, P, 1.0f);
+                applyContactImpulse(B, rB, P, -1.0f);
             }
         }
 
@@ -511,8 +558,8 @@ StepStats PhysicsScene::step(voxel::World& world) {
                         const float next = std::max(lambda + (vTarget - vn) / kN, 0.0f);
                         m.lambdaN[k] = next;
                         const vec3 P = nrm * (next - lambda);
-                        applyImpulse(A, rA, P, 1.0f);
-                        applyImpulse(B, rB, P, -1.0f);
+                        applyContactImpulse(A, rA, P, 1.0f);
+                        applyContactImpulse(B, rB, P, -1.0f);
                     }
 
                     // Friction: Coulomb box of the normal impulse, along t1 then t2 (the
@@ -529,8 +576,8 @@ StepStats PhysicsScene::step(voxel::World& world) {
                         const float next = std::clamp(old - vt / kT, -limit, limit);
                         m.lambdaT[k][t] = next;
                         const vec3 P = T * (next - old);
-                        applyImpulse(A, rA, P, 1.0f);
-                        applyImpulse(B, rB, P, -1.0f);
+                        applyContactImpulse(A, rA, P, 1.0f);
+                        applyContactImpulse(B, rB, P, -1.0f);
                     }
                 }
             }
@@ -674,6 +721,11 @@ StepStats PhysicsScene::step(voxel::World& world) {
 
     for (const auto& slot : m_slots)
         stats.awakeBodies += (slot && slot->awake) ? 1u : 0u;
+    for (auto& slot : m_slots)
+        if (slot) {
+            slot->force = vec3{};
+            slot->torque = vec3{};
+        }
     return stats;
 }
 

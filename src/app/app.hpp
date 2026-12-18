@@ -231,6 +231,27 @@ struct AppOptions {
     // world validates and the --verify traversal check of the last frame passes. Mutually
     // exclusive with the other checks.
     uint32_t physicsCheck = 0;
+    // M10 water (water/water_sim.hpp, water/buoyancy.hpp, voxel/water_surface.hpp, docs/PLAN.md
+    // §6.4). --water: a shallow-water simulation over the scene's x/z footprint, flooded to
+    // groundY + 0.10 size (terrain) or 0.05 size (other scenes); --water-level Y overrides the
+    // level (absolute y). Interactive: it steps with the physics clock (60 Hz, at most 4 steps a
+    // frame; P pauses water and bodies together); --physics adds buoyancy and the body loads.
+    // Edits and bakes re-sample the ground under them. In the window B toggles a kinematic hull
+    // that moves back and forth across the water at half submersion and presses on it. Bodies get densities with --water (crates 0.5, rocks 2.5, lamps
+    // 0.8, islands 2.5). The overlay shows the volume, its drift, the wave height, the substeps and
+    // the step time.
+    bool water = false;
+    bool hasWaterLevel = false;
+    float waterLevel = 0.0f;
+    // --water-still: the simulation never steps (a static surface); required with --pt-reference.
+    bool waterStill = false;
+    // --water-check N (120..3600; needs --water, --scene terrain, --scene-size 256 or more; implies
+    // --physics; N frames, --frames is N): flood, three crates and a rock dropped from 40 voxels
+    // above the level over the deepest water of the footprint, the hull moving. Passes when the volume drift is below 1e-3, the
+    // wake (max wave height over the frames) exceeds one voxel, the crates float without touching
+    // the world, the rock rests on the ground, no body is killed, and the --verify traversal check
+    // of the last frame (with the water) passes. Mutually exclusive with the other checks.
+    uint32_t waterCheck = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };

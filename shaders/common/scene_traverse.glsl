@@ -20,6 +20,7 @@
 
 #include "common/gpu_types.glsl"
 #include "common/voxel_traverse.glsl"
+#include "common/water_traverse.glsl"
 
 #define TV_BVH_STACK 32
 
@@ -97,10 +98,10 @@ bool tvRayBox(vec3 origin, vec3 invDir, vec3 dir, vec3 bmin, vec3 bmax, float tM
     return tEntry <= tExit;
 }
 
-// The walk shared by tvTraceScene (stopAtFirst false) and tvOccludedScene (stopAtFirst true:
+// The world and object walk shared by tvTraceScene and tvOccludedScene (stopAtFirst true:
 // returns as soon as any hit with t <= tMax is found).
-TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
-                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                               TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
     TvSceneHit s;
     s.hit = tvTraceRay(nodes, attrs, lod, rootLevel, origin, dir, tMax);
     s.instance = 0u;
@@ -192,6 +193,29 @@ TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint ro
         }
     }
     s.hit.steps = steps;
+    return s;
+}
+
+// M10 (object.hpp, raycastScene with water): the water is cast after the world and the objects,
+// with tMax' = best.hit ? best.t : tMax; its hit replaces best iff t < best.t (ties keep the
+// world or an object). Water hits have instance 0 and the water material. Shadow queries skip it.
+TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+    TvSceneHit s = tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
+                                       stopAtFirst);
+    if (!stopAtFirst && f.waterWidth != 0u) {
+        const float wMax = s.hit.hit ? s.hit.t : tMax;
+        const TvHit wh = tvTraceWater(f, origin, dir, wMax);
+        const uint total = s.hit.steps + wh.steps;
+        if (wh.hit && (!s.hit.hit || wh.t < s.hit.t)) {
+            s.hit = wh;
+            s.instance = 0u;
+            s.worldNormal = vec3(wh.normal);
+            s.localOrigin = origin;
+            s.localDir = dir;
+        }
+        s.hit.steps = total;
+    }
     return s;
 }
 

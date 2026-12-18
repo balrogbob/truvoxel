@@ -281,4 +281,60 @@ TvSurface tvSurface(TvMaterialRef materials, TvLodRecordRef records, uint level,
     return s;
 }
 
+// Water (M10, the rules at the top of pt_common.hpp). Operation for operation with the C++ in
+// pt_common.cpp (waterF0 .. waterTransmit).
+
+// True if a hit (instance 0, level 0, material id) is water in this frame (isWaterSurface).
+bool tvWaterVis(TvFrameUniforms f, uvec4 v) {
+    return f.waterMaterial != 0u && tvVisHit(v) && tvVisInstance(v) == 0u &&
+           tvVisLodLevel(v) == 0u && (v.w & 0xFFFFu) == f.waterMaterial;
+}
+
+// Albedo used to demodulate and remodulate a visibility texel: vec3(1) for water (denoiser).
+vec3 tvDenoiseAlbedo(TvFrameUniforms f, uvec4 v, vec3 albedo) {
+    return tvWaterVis(f, v) ? vec3(1.0) : albedo;
+}
+
+// ((1 - ior) / (1 + ior))^2 (waterF0).
+float tvWaterF0(float ior) {
+    precise float r = (1.0 - ior) / (1.0 + ior);
+    return r * r;
+}
+
+// Schlick (waterFresnel): c = clamp(cosi, 0, 1), m = 1 - c, f0 + (1 - f0) * m5.
+float tvWaterFresnel(float cosi, float f0) {
+    const float c = clamp(cosi, 0.0, 1.0);
+    const float m = 1.0 - c;
+    const float m2 = m * m;
+    const float m5 = m2 * m2 * m;
+    return f0 + (1.0 - f0) * m5;
+}
+
+// d + 2 cosi n (waterReflect).
+vec3 tvWaterReflect(vec3 d, vec3 n, float cosi) {
+    precise vec3 r = d + n * (2.0 * cosi);
+    return r;
+}
+
+// Refraction (waterRefract): k = 1 - eta^2 (1 - cosi^2) clamped at 0, normalize(eta d + (eta cosi - sqrt(k)) n).
+vec3 tvWaterRefract(vec3 d, vec3 n, float cosi, float eta) {
+    precise float k = 1.0 - eta * eta * (1.0 - cosi * cosi);
+    precise float sq = sqrt(max(k, 0.0));
+    precise vec3 t = d * eta + n * (eta * cosi - sq);
+    return normalize(t);
+}
+
+// Water event origin (waterOffset): offsetFromFace(voxel, n, p, 1); refracted: the face axis
+// moves by -2 TV_RAY_OFFSET along n.
+vec3 tvWaterOffset(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, bool refracted) {
+    vec3 o = tvOffsetFromFace(voxel, faceNormal, hitPoint, 1);
+    if (refracted) {
+        for (int a = 0; a < 3; ++a) {
+            if (faceNormal[a] != 0)
+                o[a] -= float(faceNormal[a]) * (2.0 * float(TV_RAY_OFFSET));
+        }
+    }
+    return o;
+}
+
 #endif // TV_PT_COMMON_GLSL

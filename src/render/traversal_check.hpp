@@ -8,6 +8,7 @@
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/object.hpp"
+#include "voxel/water_surface.hpp"
 #include "voxel/tree_view.hpp"
 
 namespace tv {
@@ -72,6 +73,9 @@ struct TraversalCheckResult {
 // accepted as grazing if |tGpu - tCpu| * |dir| <= eps (coplanar object/world or object/object
 // faces). Object hits are not counted in cpuUniqueVoxels (the GPU's hash set
 // skips them). With no active slot this is the M7 check unchanged.
+// M10: the CPU side casts voxel::raycastScene with `water`; water hits are world hits (instance
+// 0, the water material) compared like world voxels and not counted in cpuUniqueVoxels
+// (primary.comp does not insert water hits into the unique-voxel hash set either).
 // These rules assume the GPU builds the same ray bit for bit (camera.glsl uses `precise` and
 // invWidth/invHeight for that), so only traversal rounding differs. They deliberately do not
 // tolerate ray-setup error: an origin error of about 2e-3 voxels shifts t at face interiors
@@ -81,6 +85,7 @@ struct TraversalCheckResult {
 TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
                                     const VisibilityTexel* texels, uint32_t stride,
                                     const voxel::LodData* lod = nullptr,
-                                    std::span<const voxel::ObjectSlot> objects = {});
+                                    std::span<const voxel::ObjectSlot> objects = {},
+                                    const voxel::WaterSurface* water = nullptr);
 
 } // namespace tv

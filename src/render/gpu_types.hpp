@@ -80,8 +80,25 @@ struct FrameUniforms {
     uint64_t bvhLeafSlots; // uint32_t[]: voxel::InstanceBvh::leafSlots
     uint32_t instanceCount;// slots (active or not); 0 = no objects
     uint32_t bvhNodeCount; // 0 = no active object (no object is traced)
+    // Water (M10, voxel/water_surface.hpp). Every scene trace (tvTraceScene) also intersects the
+    // water columns; shadow queries (tvOccludedScene) ignore them. waterWidth == 0: no water.
+    uint64_t waterCells;   // uint32_t[waterWidth * waterDepth] (WaterSurface::cells); any valid
+                           // address when waterWidth == 0
+    int32_t waterOriginX;  // world x, z of cell (0, 0)'s min corner
+    int32_t waterOriginZ;
+    uint32_t waterWidth;   // cells along x (0 = no water)
+    uint32_t waterDepth;   // cells along z
+    uint32_t waterCellLog2;// cell size = 1 << waterCellLog2 voxels
+    int32_t waterBaseY;    // cell bottom/top are relative to this y
+    int32_t waterMinY;     // slab: lowest bottom and highest top of the non-empty cells
+    int32_t waterMaxY;     // (absolute; the slab is empty when waterMinY >= waterMaxY)
+    uint32_t waterMaterial;// material id whose surfaces are water (WaterSurface::material, also
+                           // used for any voxel of that material); 0 = none
+    uint32_t waterPad;
 };
-static_assert(sizeof(FrameUniforms) == 240);
+static_assert(sizeof(FrameUniforms) == 288);
+static_assert(offsetof(FrameUniforms, waterCells) == 240);
+static_assert(offsetof(FrameUniforms, waterMaterial) == 280);
 static_assert(offsetof(FrameUniforms, instances) == 208);
 static_assert(offsetof(FrameUniforms, instanceCount) == 232);
 static_assert(offsetof(FrameUniforms, lodScale) == 188);
@@ -324,7 +341,7 @@ static_assert(sizeof(GpuCacheCounters) == 96);
 static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
 
 // Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
-// the two FrameUniforms (offset 480). 96 bytes.
+// the two FrameUniforms (offset 576). 96 bytes.
 struct GpuCacheParams {
     uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
     uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order

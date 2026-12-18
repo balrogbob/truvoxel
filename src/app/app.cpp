@@ -50,7 +50,10 @@
 #include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
+#include "voxel/water_surface.hpp"
 #include "voxel/world.hpp"
+#include "water/buoyancy.hpp"
+#include "water/water_sim.hpp"
 #include "world/generators.hpp"
 #include "world/scenes.hpp"
 
@@ -334,11 +337,24 @@ void printUsage(std::FILE* out) {
                  "  --physics-check N  N scripted physics frames (N = 60..3600, needs --physics, --scene terrain\n"
                  "                     and --scene-size 256 or more): a pillar cut in two, crates beside it;\n"
                  "                     detach, rest, bake, validate, voxel count and --verify\n"
+                 "  --water            shallow-water simulation over the scene's footprint, flooded to\n"
+                 "                     groundY + 0.10 size (terrain) or 0.05 size (other scenes); window: P\n"
+                 "                     pauses water and bodies, B toggles a hull moving across the water;\n"
+                 "                     with --physics the bodies float (crates 0.5, rocks 2.5, lamps 0.8) and\n"
+                 "                     press on it; edits and bakes re-sample the ground under them\n"
+                 "  --water-level Y    the water level, absolute y (needs --water)\n"
+                 "  --water-still      the water never steps (a static surface; needs --water; required\n"
+                 "                     with --pt-reference)\n"
+                 "  --water-check N    N frames (120..3600; --scene terrain, --scene-size 256 or more; implies\n"
+                 "                     --water and --physics): crates and a rock dropped over the deepest\n"
+                 "                     water, the hull moving; the volume drift, the wake, the floating crates,\n"
+                 "                     the resting rock, no killed body and the --verify check must pass;\n"
+                 "                     --frames is N\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
-                 "                     --object-check and --physics-check are mutually exclusive\n"
+                 "                     --object-check, --physics-check and --water-check are mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
@@ -510,7 +526,15 @@ struct OverlayInfo {
     uint32_t bodiesTotal;     // bodies in the scene
     uint32_t contacts;        // contacts of the last step's last substep
     double stepMs;            // wall time of the last physics step
-    bool physicsPaused;       // P (interactive)
+    bool physicsPaused;       // P (interactive): bodies and water
+    bool water;               // M10: --water (the water line)
+    bool waterFrozen;         // --water-still
+    double waterVolume0;      // the volume after the flood
+    double waterVolume;       // this frame's volume
+    float waterWave;          // this frame's max wave height (|level - rest|)
+    uint32_t waterSubsteps;   // substeps of the last water step
+    double waterStepMs;       // wall time of the last water step
+    bool hullOn;              // the hull (B)
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -641,6 +665,15 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
         text.print(1, row++, o.physicsPaused ? DebugText::Grey : DebugText::Green,
                    "bodies: %u awake / %u (%s)  contacts %u  step %.2f ms", o.bodiesAwake, o.bodiesTotal,
                    o.physicsPaused ? "paused" : "running", o.contacts, o.stepMs);
+    if (o.water) {
+        const double drift = o.waterVolume0 > 0.0 ? (o.waterVolume - o.waterVolume0) / o.waterVolume0 : 0.0;
+        text.print(1, row++, (o.physicsPaused || o.waterFrozen) ? DebugText::Grey : DebugText::Green,
+                   "water: volume %.0f (drift %.4f%%), max wave %.2f, substeps %u, step %.2f ms%s",
+                   o.waterVolume, 100.0 * drift, static_cast<double>(o.waterWave), o.waterSubsteps,
+                   o.waterStepMs, o.waterFrozen ? " (still)" : "");
+        text.print(1, row++, o.hullOn ? DebugText::Green : DebugText::Grey, "hull: %s (B)",
+                   o.hullOn ? "on" : "off");
+    }
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  click to capture mouse (look, edit)");
     text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  O spawn  P pause  Esc release mouse / quit");
 
@@ -826,14 +859,16 @@ bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>
 bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
                      const ImageReadback& readback, const AppOptions& options,
                      bool countedLastFrame, const voxel::LodData* lod,
-                     std::span<const voxel::ObjectSlot> objects) {
+                     std::span<const voxel::ObjectSlot> objects,
+                     const voxel::WaterSurface* water = nullptr) {
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
     // The verified frame's own uniforms (lodScale included); the LOD data only when that frame used LOD.
     const FrameUniforms& frame = renderer.frameUniforms();
     const bool lodOnFrame = frame.lodNodes != 0 && frame.lodScale > 0.0f;
     TV_LOG_INFO("verify: level of detail %s", lodOnFrame ? "on" : "off");
     const TraversalCheckResult result =
-        checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr, objects);
+        checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr, objects,
+                       water);
 
     TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing, %llu mismatches",
                 static_cast<unsigned long long>(result.checked), options.verifyStride,
@@ -898,7 +933,8 @@ void logCompare(const char* label, const PtCompareResult& result) {
 // everything passed.
 bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials, const LightList& lights,
-                    const VoxelRenderer& renderer, Uploader& uploader, bool lastFrameRendered) {
+                    const VoxelRenderer& renderer, Uploader& uploader, bool lastFrameRendered,
+                    const voxel::WaterSurface* water) {
     if (!lastFrameRendered) {
         TV_LOG_ERROR("pt-reference: the last frame was not rendered");
         return false;
@@ -929,7 +965,7 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
     frame.seed = kPtReferenceSeed;
     const auto start = std::chrono::steady_clock::now();
     const PtImage cpu = renderReference(tree, materials, lights, frame, options.ptReferenceSpp,
-                                        0, nullptr, renderer.lastObjectSlots());
+                                        0, nullptr, renderer.lastObjectSlots(), water);
     const double cpuSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     TV_LOG_INFO("pt-reference: %ux%u, GPU %u spp, CPU %u spp (seed 0x%08X) in %.3f s", gpu.width,
@@ -1690,6 +1726,153 @@ bool runObjectCheck(const AppOptions& options, const voxel::World& target,
     return passed;
 }
 
+// M10 water (water/water_sim.hpp, water/buoyancy.hpp, voxel/water_surface.hpp; docs/PLAN.md §6.4).
+// The water covers the scene's x/z footprint [32768 - size/2, 32768 + size/2) (the scenes' centre).
+// Cells are 4 voxels across, or coarser so that there are at most kWaterMaxCellsPerSide per side.
+constexpr uint32_t kWaterMaxCellsPerSide = 256;
+constexpr float kWaterTerrainLevel = 0.10f;    // flood level above groundY, of the scene size (terrain)
+constexpr float kWaterSceneLevel = 0.05f;      // the same for the other scenes
+constexpr uint32_t kWaterCheckMinFrames = 120;
+constexpr uint32_t kWaterCheckMaxFrames = 3600;
+constexpr float kCrateDensity = 0.5f;          // --water: crates float (half submerged)
+constexpr float kRockDensity = 2.5f;           // rocks sink
+constexpr float kLampDensity = 0.8f;
+constexpr float kIslandDensity = 2.5f;         // pieces detached from the world
+constexpr int32_t kHullLength = 64;            // the hull: a 64 x 16 x 24 voxel box (rootLevel 4)
+constexpr int32_t kHullHeight = 16;
+constexpr int32_t kHullWidth = 24;
+constexpr float kHullPeriod = 6.0f;            // s per back-and-forth swing (about 0.2 m/s at the peak)
+constexpr float kHullSwing = 0.3f;             // swing amplitude, of the scene size
+constexpr float kWaterCheckDrop = 40.0f;       // voxels above the water level where the setup bodies start
+constexpr float kWaterCheckDepth = 40.0f;      // --water-check: the water at the drop site is at least this deep
+constexpr float kWaterCheckRockOffset = 64.0f; // the rock lies this far from the crate row (z)
+constexpr float kTwoPi = 6.2831853f;
+
+// Water grid of a scene: origin (x, z) of the footprint and its cell size (log2).
+ivec2 waterOrigin(uint32_t sceneSize) {
+    const int32_t half = static_cast<int32_t>(sceneSize / 2);
+    return ivec2(32768 - half, 32768 - half);
+}
+uint32_t waterCellLog2(uint32_t sceneSize) {
+    uint32_t log2 = 2;
+    while ((sceneSize >> log2) > kWaterMaxCellsPerSide) ++log2;
+    return log2;
+}
+// The flood level: --water-level, else groundY + kWaterTerrainLevel (or kWaterSceneLevel) * size.
+float waterRestLevel(const AppOptions& options, world::SceneKind kind, int32_t groundY) {
+    if (options.hasWaterLevel) return options.waterLevel;
+    const float fraction = kind == world::SceneKind::Terrain ? kWaterTerrainLevel : kWaterSceneLevel;
+    return static_cast<float>(groundY) + fraction * static_cast<float>(options.sceneSize);
+}
+
+// Largest |surface - rest| over the cells with a displayed depth (depth >= minDisplayDepth): the
+// wave height of the water surface itself, loads excluded (maxDeviation counts the body loads).
+float surfaceDeviation(const water::WaterSim& sim, float rest) {
+    float worst = 0.0f;
+    for (uint32_t k = 0; k < sim.depth(); ++k)
+        for (uint32_t i = 0; i < sim.width(); ++i) {
+            const float h = sim.depthAt(i, k);
+            if (h >= sim.settings().minDisplayDepth)
+                worst = std::max(worst, std::abs(sim.ground(i, k) + h - rest));
+        }
+    return worst;
+}
+
+// The --water-check drop site: the cell whose window (the cells
+// within kWaterSiteCells of it, about the crates' and the rock's footprint) has the lowest highest
+// ground, so every body of the setup lies over deep water. x, z: the cell's centre; ground: the
+// window's highest ground (the bed the flood must cover by kWaterCheckDepth).
+constexpr int32_t kWaterSiteCells = 24;   // window half size: 96 voxels, past the crates' and rock's reach
+struct WaterSite {
+    float x = 0.0f;
+    float z = 0.0f;
+    float ground = 0.0f;
+};
+WaterSite lowestCentralGround(const water::WaterSim& sim) {
+    const int32_t w = static_cast<int32_t>(sim.width());
+    const int32_t d = static_cast<int32_t>(sim.depth());
+    int32_t bestI = w / 2;
+    int32_t bestK = d / 2;
+    float best = std::numeric_limits<float>::infinity();
+    // Sites keep the whole window inside the grid, so no setup body starts outside the water.
+    for (int32_t k = kWaterSiteCells; k < d - kWaterSiteCells; ++k) {
+        for (int32_t i = kWaterSiteCells; i < w - kWaterSiteCells; ++i) {
+            float high = -std::numeric_limits<float>::infinity();
+            for (int32_t kk = std::max(0, k - kWaterSiteCells); kk <= std::min(d - 1, k + kWaterSiteCells); ++kk)
+                for (int32_t ii = std::max(0, i - kWaterSiteCells); ii <= std::min(w - 1, i + kWaterSiteCells); ++ii)
+                    high = std::max(high, sim.ground(static_cast<uint32_t>(ii), static_cast<uint32_t>(kk)));
+            if (high < best) {
+                best = high;
+                bestI = i;
+                bestK = k;
+            }
+        }
+    }
+    const float cell = static_cast<float>(sim.cellSize());
+    WaterSite site;
+    site.x = static_cast<float>(sim.origin().x) + (static_cast<float>(bestI) + 0.5f) * cell;
+    site.z = static_cast<float>(sim.origin().y) + (static_cast<float>(bestK) + 0.5f) * cell;
+    site.ground = best;
+    return site;
+}
+
+// Density of a demo shape kind (0 crate, 1 rock, 2 lamp) for addBody: the M10 values with --water,
+// else 0 (the settings default, as M9).
+float demoDensity(uint32_t kind, bool water) {
+    if (!water) return 0.0f;
+    constexpr float kDensity[kDemoShapeCount] = {kCrateDensity, kRockDensity, kLampDensity};
+    return kDensity[kind];
+}
+float islandDensity(bool water) { return water ? kIslandDensity : 0.0f; }
+
+// The kinematic hull (M10 --water): a box drawn as an object in the slot after the bodies (or the
+// demo objects), moving along x at the water level, half submerged. Its pressure is added to the
+// water by addBoxLoad before each water step. The clock counts simulated seconds (the steps).
+struct Hull {
+    std::unique_ptr<voxel::VoxelTree> shape;
+    voxel::SceneObject object;     // transform = the current pose, prevTransform = the last frame's
+    bool on = false;
+    double clock = 0.0;            // simulated seconds
+    vec3 centre{};                 // the swing centre (world); the hull's z and the level are fixed
+    float swing = 0.0f;           // swing amplitude (voxels)
+};
+
+std::unique_ptr<voxel::VoxelTree> makeHullShape() {
+    auto tree = std::make_unique<voxel::VoxelTree>(4u);
+    tree->fillBox({0, 0, 0}, {kHullLength, kHullHeight, kHullWidth}, materialAttr(world::kRed));
+    return tree;
+}
+
+// The hull's centre at its clock, on the water level (the box's centre sits at the level).
+vec3 hullPosition(const Hull& hull, float level) {
+    const float phase = kTwoPi * static_cast<float>(hull.clock) / kHullPeriod;
+    return vec3(hull.centre.x + hull.swing * std::sin(phase), level, hull.centre.z);
+}
+
+voxel::RigidTransform hullTransform(const Hull& hull, float level) {
+    voxel::RigidTransform transform;
+    transform.rotation = voxel::quatFromAxisAngle(vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    transform.position = hullPosition(hull, level);
+    transform.pivot = vec3(kHullLength * 0.5f, kHullHeight * 0.5f, kHullWidth * 0.5f);
+    return transform;
+}
+
+// The hull's box in the world at its clock (addBoxLoad).
+void addHullLoad(water::WaterSim& sim, const Hull& hull, float level) {
+    const vec3 p = hullPosition(hull, level);
+    const vec3 half(kHullLength * 0.5f, kHullHeight * 0.5f, kHullWidth * 0.5f);
+    water::addBoxLoad(sim, p - half, p + half);
+}
+
+// Turns the hull on or off. On: its previous pose is its current one (no jump in the first frame).
+void setHullOn(Hull& hull, bool on, float level) {
+    hull.on = on;
+    if (on) {
+        hull.object.transform = hullTransform(hull, level);
+        hull.object.prevTransform = hull.object.transform;
+    }
+}
+
 // M9 rigid bodies (--physics, --physics-check; physics/scene.hpp, physics/islands.hpp, docs/PLAN.md
 // §6.3). The bodies are the frame's objects (PhysicsScene::sceneObjects); detachment and baking
 // write the world, which the frame's commit then uploads.
@@ -1756,14 +1939,17 @@ struct DetachedBody {
 
 // Detaches the world pieces disconnected by the edit in [lo, hi) and adds each as a body; then
 // wakes the bodies touching the edit. Returns the bodies added, in island order.
+// density: the islands' density (0 = the settings default; M10 islandDensity with --water).
 std::vector<DetachedBody> detachToBodies(voxel::World& target, physics::PhysicsScene& scene, ivec3 lo,
-                                         ivec3 hi, const physics::DetachSettings& detach) {
+                                         ivec3 hi, const physics::DetachSettings& detach,
+                                         float density = 0.0f) {
     std::vector<physics::Island> islands = physics::detachIslands(target, lo, hi, detach);
     std::vector<DetachedBody> bodies;
     bodies.reserve(islands.size());
     for (physics::Island& island : islands) {
         const uint64_t voxels = island.voxels;
-        const uint32_t id = scene.addBody(std::move(island.shape), vec3(island.origin));
+        const uint32_t id = scene.addBody(std::move(island.shape), vec3(island.origin), vec3(0.0f),
+                                          vec3(0.0f), density);
         bodies.push_back({id, voxels});
     }
     scene.wakeInBox(lo, hi);
@@ -1773,21 +1959,23 @@ std::vector<DetachedBody> detachToBodies(voxel::World& target, physics::PhysicsS
 // --physics --objects N: the N demo shapes as a pile above the view centre. Columns of kPileColumn
 // bodies, each kPileStep voxels above the one below, columns kPileColumnSpacing apart; x and z
 // jittered from a hash of k.
-void buildPhysicsPile(physics::PhysicsScene& scene, const SurfacePoint& centre, uint32_t count) {
+void buildPhysicsPile(physics::PhysicsScene& scene, const SurfacePoint& centre, uint32_t count, bool water) {
     for (uint32_t k = 0; k < count; ++k) {
         const float column = static_cast<float>(k / kPileColumn) * kPileColumnSpacing;
         const float jitterX = (hashUnit(k, 11) - 0.5f) * 16.0f;
         const float jitterZ = (hashUnit(k, 12) - 0.5f) * 16.0f;
         const float height = centre.top + kPileHeight + static_cast<float>((k % kPileColumn) * kPileStep);
         // The shapes are 64 voxels (rock, crate) or 12 (lamp); the origin is their min corner.
-        scene.addBody(makeDemoShape(k % kDemoShapeCount),
-                      vec3(centre.x - 32.0f + column + jitterX, height, centre.z - 32.0f + jitterZ));
+        const uint32_t kind = k % kDemoShapeCount;
+        scene.addBody(makeDemoShape(kind),
+                      vec3(centre.x - 32.0f + column + jitterX, height, centre.z - 32.0f + jitterZ),
+                      vec3(0.0f), vec3(0.0f), demoDensity(kind, water));
     }
 }
 
 // A crate dropped at `origin` (its min corner) with the given velocity (O key).
-uint32_t addCrate(physics::PhysicsScene& scene, vec3 origin, vec3 velocity) {
-    return scene.addBody(makeDemoShape(0), origin, velocity);
+uint32_t addCrate(physics::PhysicsScene& scene, vec3 origin, vec3 velocity, bool water) {
+    return scene.addBody(makeDemoShape(0), origin, velocity, vec3(0.0f), demoDensity(0, water));
 }
 
 // Lowest world y of any solid voxel of a body (the lowest corner of its voxels, rotated).
@@ -1917,7 +2105,7 @@ void setupPhysicsCheck(voxel::World& target, physics::PhysicsScene& scene,
                                               static_cast<float>(crateZ) + sz, detach.groundY, sceneSize));
         const vec3 origin(static_cast<float>(crateX), top + kPhysicsCheckDrop, static_cast<float>(crateZ));
         const uint64_t voxels = makeDemoShape(0)->stats().voxelCount;
-        record.setupBodies.push_back(addCrate(scene, origin, vec3(0.0f)));
+        record.setupBodies.push_back(addCrate(scene, origin, vec3(0.0f), false));
         record.bodyVoxels += voxels;
     }
     record.crates = kPhysicsCheckCrates;
@@ -2041,6 +2229,138 @@ bool runPhysicsCheck(const AppOptions& options, const voxel::World& target,
 }
 
 } // namespace
+
+// Totals of a --water-check run (the flood, the setup bodies and the wake).
+struct WaterCheckRecord {
+    double volume0 = 0.0;               // the volume right after the flood
+    float level = 0.0f;                 // the flood (rest) level
+    float maxWave = 0.0f;               // max over the water steps (hull on) of maxDeviation(level)
+    std::vector<uint32_t> crates;       // the setup's three crates
+    uint32_t rock = kNoBody;            // the setup's rock
+    float siteX = 0.0f;                 // the drop site: the lowest ground of the central half
+    float siteZ = 0.0f;
+};
+
+constexpr double kWaterCheckDriftLimit = 1e-3;  // |V - V0| / V0
+constexpr float kWaterCheckWaveLimit = 1.0f;     // voxels: the hull's wake must exceed this
+constexpr float kWaterCheckFloatLimit = 0.75f;   // of a crate's height: centre of mass vs the surface
+
+// --water-check setup (after the flood, before the first frame): the drop site (lowestCentralGround).
+// Three crates sit in a row along x
+// (kCrateGap apart) and a rock lies kWaterCheckRockOffset along z from the row; all start
+// kWaterCheckDrop above the flood level. Fills the water record and the physics record's bodies.
+void setupWaterCheck(physics::PhysicsScene& scene, const water::WaterSim& sim, float level,
+                     PhysicsCheckRecord& physics, WaterCheckRecord& record) {
+    const WaterSite site = lowestCentralGround(sim);
+    const float siteX = site.x;
+    const float siteZ = site.z;
+    record.siteX = siteX;
+    record.siteZ = siteZ;
+    const float dropY = level + kWaterCheckDrop;
+    constexpr float kHalf = 0.5f * static_cast<float>(kCrateSize);
+    const float stride = static_cast<float>(kCrateSize + kCrateGap);
+    for (int32_t i = -1; i <= 1; ++i) {
+        const uint32_t id = scene.addBody(makeDemoShape(0),
+                                          vec3(siteX + static_cast<float>(i) * stride - kHalf, dropY,
+                                               siteZ - kHalf),
+                                          vec3(0.0f), vec3(0.0f), demoDensity(0, true));
+        record.crates.push_back(id);
+        physics.setupBodies.push_back(id);
+    }
+    record.rock = scene.addBody(makeDemoShape(1), vec3(siteX - 32.0f, dropY, siteZ + kWaterCheckRockOffset - 32.0f),
+                                vec3(0.0f), vec3(0.0f), demoDensity(1, true));
+    physics.setupBodies.push_back(record.rock);
+    physics.crates = static_cast<uint32_t>(record.crates.size());
+    TV_LOG_INFO("water-check: flood level %.2f, drop site (%.1f, %.1f) window ground up to %.2f, 3 crates "
+                "and a rock from y %.1f",
+                static_cast<double>(level), static_cast<double>(siteX), static_cast<double>(siteZ),
+                static_cast<double>(site.ground), static_cast<double>(dropY));
+}
+
+// --water-check: the criteria of app.hpp (a)-(f), each logged with its numbers. Returns true when
+// all hold.
+bool runWaterCheck(const AppOptions& options, const voxel::World& target,
+                   const physics::PhysicsScene& scene, const water::WaterSim& sim,
+                   const voxel::WaterSurface& surface, const VoxelRenderer& renderer,
+                   const ImageReadback& visibility, bool lastFrameRecorded, bool countedLastFrame,
+                   const PhysicsCheckRecord& physics, const WaterCheckRecord& record) {
+    if (!lastFrameRecorded) {
+        TV_LOG_ERROR("water-check: the last frame was not rendered");
+        return false;
+    }
+    bool passed = true;
+
+    // (a) the volume: sum(h) * c^2 changes only by rounding.
+    const double volume = sim.totalVolume();
+    const double drift = record.volume0 > 0.0 ? std::abs(volume - record.volume0) / record.volume0 : 1.0;
+    const bool volumeOk = drift < kWaterCheckDriftLimit;
+    TV_LOG_INFO("water-check: volume %.1f, %.1f after the flood, drift %.3g (limit %.0e): %s", volume,
+                record.volume0, drift, kWaterCheckDriftLimit, volumeOk ? "ok" : "FAILED");
+    passed = passed && volumeOk;
+
+    // (b) the wake: the hull moved and the surface rose or fell by more than a voxel somewhere.
+    const bool wakeOk = record.maxWave > kWaterCheckWaveLimit;
+    TV_LOG_INFO("water-check: max wave %.2f voxels while the hull moved (limit > %.1f): %s; the surface "
+                "alone (loads excluded) is at most %.2f now",
+                static_cast<double>(record.maxWave), static_cast<double>(kWaterCheckWaveLimit),
+                wakeOk ? "ok" : "FAILED", static_cast<double>(surfaceDeviation(sim, record.level)));
+    passed = passed && wakeOk;
+
+    // (c) the crates are at rest (or asleep), not touching the world, and float: the centre of
+    // mass lies within kWaterCheckFloatLimit crate heights of the displayed surface.
+    const auto baked = [&physics](uint32_t id) {
+        return std::find(physics.bakedIds.begin(), physics.bakedIds.end(), id) != physics.bakedIds.end();
+    };
+    for (uint32_t id : record.crates) {
+        const physics::RigidBody* body = scene.body(id);
+        if (!body) {
+            TV_LOG_ERROR("water-check: crate %u is gone (removed or baked)", id);
+            passed = false;
+            continue;
+        }
+        const vec3 v = body->linearVelocity;
+        const float speed = std::sqrt(dot(v, v));
+        const bool rest = !body->awake || speed < scene.settings().sleepLinear;
+        uint32_t ci = 0;
+        uint32_t ck = 0;
+        // The displayed surface is the level b + h + s (the crate's own load included).
+        const bool over = sim.cellAt(body->position.x, body->position.z, ci, ck) &&
+                          sim.depthAt(ci, ck) + sim.load(ci, ck) > 0.0f;
+        const float surfaceY = over ? sim.level(ci, ck) : 0.0f;
+        const float gap = over ? std::abs(body->position.y - surfaceY) : std::numeric_limits<float>::infinity();
+        const bool floats = over && !body->touchingWorld && gap < kWaterCheckFloatLimit * static_cast<float>(kCrateSize);
+        TV_LOG_INFO("water-check: crate %u: %s, speed %.2f, centre y %.2f, surface %.2f (gap %.2f), %s: %s",
+                    id, body->awake ? "awake" : "asleep", static_cast<double>(speed),
+                    static_cast<double>(body->position.y), static_cast<double>(surfaceY),
+                    static_cast<double>(gap), body->touchingWorld ? "touching the world" : "free",
+                    (rest && floats) ? "ok" : "FAILED");
+        if (!rest || !floats) passed = false;
+    }
+
+    // (d) the rock rests on the ground: touching the world, or baked into it.
+    const physics::RigidBody* rock = scene.body(record.rock);
+    const bool rockRests = baked(record.rock) || (rock && rock->touchingWorld);
+    TV_LOG_INFO("water-check: rock %u %s (%s): %s", record.rock,
+                rock ? (rock->awake ? "awake" : "asleep") : "removed",
+                baked(record.rock) ? "baked" : (rock && rock->touchingWorld ? "touching the world" : "not touching"),
+                rockRests ? "ok" : "FAILED");
+    passed = passed && rockRests;
+
+    // (e) no body removed by the kill plane.
+    const bool killedOk = physics.killed == 0;
+    TV_LOG_INFO("water-check: %llu bodies killed: %s", static_cast<unsigned long long>(physics.killed),
+                killedOk ? "ok" : "FAILED");
+    passed = passed && killedOk;
+
+    // (f) the traversal of the last frame, with the water (GPU against the CPU ray cast).
+    const voxel::LodData worldLod = worldLodData(target);
+    if (!verifyLastFrame(target.view(), renderer, visibility, options, countedLastFrame, &worldLod,
+                         renderer.lastObjectSlots(), &surface))
+        passed = false;
+
+    TV_LOG_INFO("water-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
 
 AppOptions parseOptions(int argc, char** argv) {
     AppOptions opts; // validation defaults to kDefaultValidation (on in debug builds)
@@ -2218,6 +2538,16 @@ AppOptions parseOptions(int argc, char** argv) {
         } else if (std::strcmp(arg, "--physics-check") == 0) {
             opts.physicsCheck = parseUnsigned(arg, takeValue(argc, argv, i), kPhysicsCheckMinFrames,
                                               kPhysicsCheckMaxFrames);
+        } else if (std::strcmp(arg, "--water") == 0) {
+            opts.water = true;
+        } else if (std::strcmp(arg, "--water-level") == 0) {
+            opts.waterLevel = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), -1.0e6, 1.0e6));
+            opts.hasWaterLevel = true;
+        } else if (std::strcmp(arg, "--water-still") == 0) {
+            opts.waterStill = true;
+        } else if (std::strcmp(arg, "--water-check") == 0) {
+            opts.waterCheck = parseUnsigned(arg, takeValue(argc, argv, i), kWaterCheckMinFrames,
+                                            kWaterCheckMaxFrames);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -2231,11 +2561,12 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.cacheRevisitCheck ? 1 : 0) + (opts.cacheShadowCheck ? 1 : 0) +
                       (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
                       (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0) +
-                      (opts.objectCheck != 0 ? 1 : 0) + (opts.physicsCheck != 0 ? 1 : 0);
+                      (opts.objectCheck != 0 ? 1 : 0) + (opts.physicsCheck != 0 ? 1 : 0) +
+                      (opts.waterCheck != 0 ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
-                   "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check and "
-                   "--physics-check are mutually exclusive");
+                   "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check, "
+                   "--physics-check and --water-check are mutually exclusive");
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
     if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
@@ -2271,9 +2602,41 @@ AppOptions parseOptions(int argc, char** argv) {
         if (opts.objects != 0)
             TV_LOG_WARN("--objects is ignored with --physics-check (its bodies are the setup's)");
     }
-    // Physics runs in the window, under --verify and under --physics-check; every other check
-    // turns it off.
-    if (opts.physics && opts.physicsCheck == 0 && modes != 0 && !opts.verify)
+    // M10 water: --water-check implies --water and --physics and needs the terrain; --water-still and
+    // --water-level need --water; --pt-reference with --water needs --water-still (the water must not
+    // move between the GPU and the CPU reference, as the objects).
+    if (opts.waterCheck != 0) {
+        opts.water = true; // implies --water and --physics
+        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain) || opts.sceneSize < 256)
+            usageError("--water-check needs --scene terrain and --scene-size of at least 256");
+        if (framesGiven && opts.frames != opts.waterCheck)
+            usageError("--water-check " + std::to_string(opts.waterCheck) + " needs --frames " +
+                       std::to_string(opts.waterCheck) + ", got " + std::to_string(opts.frames));
+        opts.frames = opts.waterCheck;
+        opts.physics = true;
+        opts.countUnique = true; // --verify's unique count is compared on the last frame
+        if (opts.objects != 0)
+            TV_LOG_WARN("--objects is ignored with --water-check (its bodies are the setup's)");
+    }
+    if (opts.waterStill && !opts.water)
+        usageError("--water-still requires --water");
+    if (opts.waterStill && opts.waterCheck != 0)
+        usageError("--water-still and --water-check are mutually exclusive (the check steps the water)");
+    if (opts.hasWaterLevel && !opts.water)
+        usageError("--water-level requires --water");
+    if (opts.ptReference != 0 && opts.water && !opts.waterStill)
+        usageError("--pt-reference with --water requires --water-still");
+    // Water runs in the window, under --verify, under --pt-reference and under --water-check; every
+    // other check turns it off.
+    if (opts.water && opts.waterCheck == 0 && opts.ptReference == 0 && modes != 0 && !opts.verify) {
+        TV_LOG_WARN("--water is ignored with the other checks");
+        opts.water = false;
+        opts.waterStill = false;
+        opts.hasWaterLevel = false;
+    }
+    // Physics runs in the window, under --verify, under --physics-check and under --water-check; every
+    // other check turns it off.
+    if (opts.physics && opts.physicsCheck == 0 && opts.waterCheck == 0 && modes != 0 && !opts.verify)
         TV_LOG_WARN("--physics is interactive: it is ignored with the other checks");
     if (opts.physics && opts.objectsStill)
         TV_LOG_WARN("--objects-still is ignored with --physics (the bodies replace the demo objects)");
@@ -2617,12 +2980,19 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool objectChecking = options.objectCheck != 0;
     // M9: --physics-check is scripted too (one physics step per frame, its own setup).
     const bool physicsChecking = options.physicsCheck != 0;
+    // M10: --water-check is scripted (one physics and water step per frame, its own setup).
+    const bool waterChecking = options.waterCheck != 0;
+    // M10: --water is on in the window, under --verify and --pt-reference (with --water-still), and
+    // in --water-check; parseOptions turns it off for the other checks.
+    const bool waterOn = options.water;
+    const bool waterFrozen = options.waterStill;
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
                           cacheChecking || stabilityChecking || lodChecking || editChecking ||
-                          objectChecking || physicsChecking;
+                          objectChecking || physicsChecking || waterChecking;
     const bool objectsEnabled = options.objects != 0 &&
                                 !(temporalChecking || denoiseChecking || taaChecking || cacheChecking ||
-                                  stabilityChecking || lodChecking || editChecking || physicsChecking);
+                                  stabilityChecking || lodChecking || editChecking || physicsChecking ||
+                                  waterChecking);
     const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking ||
                                stabilityChecking || lodChecking;
     const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking ||
@@ -2658,7 +3028,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // the fly camera).
     // Interactive runs build the shapes even without --objects, so O can spawn crates.
     // M9: with --physics the bodies replace the demo objects (below).
-    const bool physicsOn = options.physics && (editing || physicsChecking);
+    const bool physicsOn = options.physics && (editing || physicsChecking || waterChecking);
     ObjectDemo objectDemo;
     if (!physicsOn && (objectsEnabled || editing))
         buildObjectDemo(objectDemo, sceneInfo.defaultCamera, options.sceneSize,
@@ -2701,16 +3071,64 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     physics::StepStats lastStep;
     double lastStepMs = 0.0;
     bool bakedThisFrame = false;                 // a step of the current frame baked a body
+    // M10 water (--water, --water-still, --water-check; water/water_sim.hpp, water/buoyancy.hpp,
+    // voxel/water_surface.hpp, docs/PLAN.md §6.4). The simulation covers the scene's footprint and
+    // its surface is drawn (params.water). It steps with the physics clock (the accumulator in the
+    // window, once per frame in --water-check, never with --water-still). With physics on, buoyancy
+    // runs before each physics step; the hull's load and the water step follow it. Edits and bakes
+    // re-sample the ground under them.
+    std::unique_ptr<water::WaterSim> waterSim;
+    voxel::WaterSurface waterSurface;
+    water::BuoyancyState buoyancyState;
+    Hull hull;
+    WaterCheckRecord waterRecord;
+    float waterRest = 0.0f;                      // the flood level (rest level of the surface)
+    double waterVolume0 = 0.0;                   // the volume right after the flood
+    bool waterMoved = false;                     // the surface changed this frame (step, edit or bake)
+    uint32_t waterSubsteps = 0;                  // of the last water step
+    double waterStepMs = 0.0;                    // wall time of the last water step
+    double waterVolume = 0.0;                    // this frame's volume (overlay)
+    float waterWave = 0.0f;                      // this frame's max |level - rest| (overlay)
+    std::vector<voxel::SceneObject> frameObjects; // the frame's objects with the hull last
+    if (waterOn) {
+        const uint32_t size = options.sceneSize;
+        water::WaterSettings waterSettings;
+        waterSettings.cellLog2 = waterCellLog2(size);
+        const uint32_t cells = size >> waterSettings.cellLog2;
+        waterSim = std::make_unique<water::WaterSim>(waterOrigin(size), cells, cells, waterSettings);
+        waterSim->sampleGround(voxelWorld, detachSettings.groundY,
+                               detachSettings.groundY + static_cast<int32_t>(size));
+        waterRest = waterRestLevel(options, sceneKind, detachSettings.groundY);
+        if (waterChecking) // the drop site is deep enough for the crates to float clear of the bed
+            waterRest = std::max(waterRest, lowestCentralGround(*waterSim).ground + kWaterCheckDepth);
+        waterSim->fillToLevel(waterRest);
+        waterVolume0 = waterSim->totalVolume();
+        const ivec2 origin = waterOrigin(size);
+        hull.shape = makeHullShape();
+        hull.object.shape = hull.shape.get();
+        hull.centre = vec3(static_cast<float>(origin.x) + 0.5f * static_cast<float>(size), 0.0f,
+                           static_cast<float>(origin.y) + static_cast<float>(size) / 16.0f);
+        hull.swing = kHullSwing * static_cast<float>(size);
+        TV_LOG_INFO("water: %u x %u cells of %u voxels, level %.2f, volume %.0f voxel^3 (%s)",
+                    cells, cells, 1u << waterSettings.cellLog2, static_cast<double>(waterRest), waterVolume0,
+                    options.waterStill ? "still" : "stepping");
+    }
     if (physicsOn) {
         if (physicsChecking) {
             const SurfacePoint centre = viewCentreSurface(voxelWorld, camera, detachSettings.groundY,
                                                           options.sceneSize);
             setupPhysicsCheck(voxelWorld, physicsScene, detachSettings, centre, options.sceneSize,
                               physicsRecord);
+        } else if (waterChecking) {
+            setupWaterCheck(physicsScene, *waterSim, waterRest, physicsRecord, waterRecord);
+            waterVolume0 = waterSim->totalVolume();
+            waterRecord.volume0 = waterVolume0;
+            waterRecord.level = waterRest;
+            setHullOn(hull, true, waterRest);
         } else if (options.objects != 0) {
             buildPhysicsPile(physicsScene,
                              viewCentreSurface(voxelWorld, camera, detachSettings.groundY, options.sceneSize),
-                             options.objects);
+                             options.objects, waterOn);
         }
     }
     // One physics step. The bakes write the world (the frame's commit uploads them); the shapes of
@@ -2730,9 +3148,34 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                           lastStep.baked.end());
             physicsRecord.bakedBelow += countSolidBelow(voxelWorld, lastStep.bakedLo, lastStep.bakedHi,
                                                         detachSettings.groundY - 1);
+            if (waterOn) {
+                waterSim->resampleGround(voxelWorld, lastStep.bakedLo, lastStep.bakedHi);
+                waterMoved = true;
+            }
         }
         for (const auto& shape : physicsScene.takeRetiredShapes())
             objectPool.forget(shape.get(), frameNumber);
+    };
+    // One fixed step of the world (M10 order): buoyancy (it clears the water loads and refills them
+    // from the bodies), the physics step, then the hull's load and the water step. Without physics the
+    // loads are cleared here, so the hull's load is not counted twice. --water-still: no water step.
+    auto stepWorld = [&]() {
+        const float dt = physicsScene.settings().dt;
+        if (waterOn) {
+            if (physicsOn) water::applyBuoyancy(physicsScene, *waterSim, buoyancyState, dt);
+            else waterSim->clearLoads();
+        }
+        if (physicsOn) stepPhysics();
+        if (waterOn && !waterFrozen) {
+            if (hull.on) addHullLoad(*waterSim, hull, waterRest);
+            const auto waterStart = std::chrono::steady_clock::now();
+            waterSubsteps = waterSim->step(dt);
+            waterStepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waterStart).count();
+            hull.clock += dt;
+            waterMoved = true;
+            if (hull.on)
+                waterRecord.maxWave = std::max(waterRecord.maxWave, waterSim->maxDeviation(waterRest));
+        }
     };
 
     while (!window.shouldClose() && (options.frames == 0 || frameNumber < options.frames) &&
@@ -2791,6 +3234,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         haveFrameSample = true;
         fps = frameMs > 0.0 ? 1000.0 / frameMs : 0.0;
 
+        waterMoved = false; // M10: set again by an edit, a bake or a water step of this frame
         // Input for this frame: fly camera, debug view, counting and overlay toggles. Presses
         // since the previous rendered frame are taken here, so none is lost.
         window.beginFrameInput();
@@ -2832,14 +3276,22 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             if (!captured || !window.mouseDown(MouseButton::Right)) nextPlaceAt = 0.0;
             if (captured && window.mouseDown(MouseButton::Left) && tNow >= nextEraseAt) {
                 ivec3 lo, hi;
-                if (brushAtCentre(voxelWorld, camera, options.brushRadius, false, lo, hi) && physicsOn)
-                    detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings);
+                if (brushAtCentre(voxelWorld, camera, options.brushRadius, false, lo, hi)) {
+                    if (physicsOn)
+                        detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings, islandDensity(waterOn));
+                    if (waterOn) waterSim->resampleGround(voxelWorld, lo, hi);
+                    waterMoved = waterMoved || waterOn;
+                }
                 nextEraseAt = tNow + kEditRepeatSeconds;
             }
             if (captured && window.mouseDown(MouseButton::Right) && tNow >= nextPlaceAt) {
                 ivec3 lo, hi;
-                if (brushAtCentre(voxelWorld, camera, options.brushRadius, true, lo, hi) && physicsOn)
-                    detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings);
+                if (brushAtCentre(voxelWorld, camera, options.brushRadius, true, lo, hi)) {
+                    if (physicsOn)
+                        detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings, islandDensity(waterOn));
+                    if (waterOn) waterSim->resampleGround(voxelWorld, lo, hi);
+                    waterMoved = waterMoved || waterOn;
+                }
                 nextPlaceAt = tNow + kEditRepeatSeconds;
             }
         }
@@ -2860,13 +3312,16 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (!scripted && window.keyPressed(Key::F8)) lodOn = !lodOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
         if (editing && window.keyPressed(Key::P)) {
-            if (physicsOn) physicsPaused = !physicsPaused;
-            else objectsPaused = !objectsPaused;
+            // Bodies and water pause together (physicsPaused); the demo objects have their own pause.
+            if (physicsOn || waterOn) physicsPaused = !physicsPaused;
+            if (!physicsOn) objectsPaused = !objectsPaused;
         }
+        // M10: the hull (--water) toggles with B.
+        if (waterOn && editing && window.keyPressed(Key::B)) setHullOn(hull, !hull.on, waterRest);
         if (physicsOn && editing && window.keyPressed(Key::O)) {
             // A crate 2 m ahead of the camera (its centre there), with a small forward velocity.
             addCrate(physicsScene, camera.position + camera.forward() * kSpawnDistance - vec3(kCrateSize * 0.5f),
-                     camera.forward() * kPhysicsSpawnSpeed);
+                     camera.forward() * kPhysicsSpawnSpeed, waterOn);
         }
         if (!physicsOn && editing && window.keyPressed(Key::O) && objectDemo.objects.size() < kMaxObjectSlots) {
             // A crate 2 m ahead of the camera, tumbling in place (orbit radius 0).
@@ -2898,19 +3353,30 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // Interactive: wall-clock steps (the frame times accumulated, at most
         // kPhysicsMaxStepsPerFrame a frame); physics-check: exactly one step per frame.
         bakedThisFrame = false;
-        if (physicsOn) {
-            if (physicsChecking) {
-                stepPhysics();
+        if (physicsOn || waterOn) {
+            if (physicsChecking || waterChecking) {
+                stepWorld();
             } else if (!physicsPaused) {
                 physicsAccumulator += std::min(intervalMs, 100.0) * 0.001;
                 const double stepSeconds = physicsScene.settings().dt;
                 for (uint32_t steps = 0; steps < kPhysicsMaxStepsPerFrame && physicsAccumulator >= stepSeconds;
                      ++steps) {
-                    stepPhysics();
+                    stepWorld();
                     physicsAccumulator -= stepSeconds;
                 }
                 physicsAccumulator = std::min(physicsAccumulator, stepSeconds);
             }
+        }
+        // M10: the surface of this frame's water, and the hull's pose (its previous pose is last
+        // frame's, for reprojection).
+        if (waterOn) {
+            waterSim->surface(waterSurface);
+            waterVolume = waterSim->totalVolume();
+            waterWave = waterSim->maxDeviation(waterRest);
+        }
+        if (hull.on) {
+            hull.object.prevTransform = hull.object.transform;
+            hull.object.transform = hullTransform(hull, waterRest);
         }
 
         // M8: commit the world's edits and update the GPU scene in place, recorded before any pass
@@ -2924,7 +3390,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             commitOptions.settleSeconds = options.editSettleMs * 0.001;
             // --physics-check: every commit completes, so the last frame's world is clean. A frame whose
             // step baked a body waits too: the baked voxels show in the frame the body disappears.
-            commitOptions.wait = physicsChecking || bakedThisFrame;
+            commitOptions.wait = physicsChecking || waterChecking || bakedThisFrame;
             const auto commitStart = std::chrono::steady_clock::now();
             const voxel::CommitResult commit = voxelWorld.commit(commitOptions);
             const auto updateStart = std::chrono::steady_clock::now();
@@ -3029,18 +3495,29 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             params.pathTrace.sunAngularRadius = static_cast<float>(options.sunSize * kDegToRad);
         // M8: the objects move to their time for this frame. The pool uploads any new shape before
         // the frame is recorded (the frames in flight keep the buffers they read).
+        // M10: the water and its hull. The hull is the last object (slot = the other objects' count).
+        params.water = waterOn ? &waterSurface : nullptr;
+        params.waterMoved = waterOn && waterMoved;
+        const std::vector<voxel::SceneObject>* base = nullptr;
         if (physicsOn) {
             physicsScene.sceneObjects(bodyObjects);
-            objectPool.sync(bodyObjects);
-            params.objects = std::span<const voxel::SceneObject>(bodyObjects);
-            params.objectPool = &objectPool;
+            base = &bodyObjects;
         } else if (!objectDemo.objects.empty()) {
             const double objectTime = options.objectsStill ? 0.0 : objectClock;
             if (!objectsPaused)
                 objectClock += 1.0 / kObjectFramesPerSecond;
             updateObjectDemo(objectDemo, objectTime);
-            objectPool.sync(objectDemo.objects);
-            params.objects = std::span<const voxel::SceneObject>(objectDemo.objects);
+            base = &objectDemo.objects;
+        }
+        if (hull.on) {
+            frameObjects.clear();
+            if (base) frameObjects = *base;
+            frameObjects.push_back(hull.object);
+            base = &frameObjects;
+        }
+        if (base) {
+            objectPool.sync(*base);
+            params.objects = std::span<const voxel::SceneObject>(*base);
             params.objectPool = &objectPool;
         }
         const ImageHandle visibility = renderer.addPasses(graph, gpuScene, hdr, params);
@@ -3051,7 +3528,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
-            if (verifying || cacheChecking || editChecking || objectChecking || physicsChecking)
+            if (verifying || cacheChecking || editChecking || objectChecking || physicsChecking || waterChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
             if (objectChecking)
@@ -3123,7 +3600,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    physicsScene.bodyCount(),
                                    lastStep.contacts,
                                    lastStepMs,
-                                   physicsPaused};
+                                   physicsPaused,
+                                   waterOn,
+                                   waterFrozen,
+                                   waterVolume0,
+                                   waterVolume,
+                                   waterWave,
+                                   waterSubsteps,
+                                   waterStepMs,
+                                   hull.on};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -3304,7 +3789,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 // The world's own LOD (the arrays the GPU reads) and its committed voxels.
                 const voxel::LodData worldLod = worldLodData(voxelWorld);
                 if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options,
-                                     lastFrameCounted, &worldLod, renderer.lastObjectSlots()))
+                                     lastFrameCounted, &worldLod, renderer.lastObjectSlots(),
+                                     waterOn ? &waterSurface : nullptr))
                     runFailed = true;
                 // The world's LOD against a full rebuild, so the check above is not only
                 // comparing the world with itself (--edit-check validates in runEditCheck).
@@ -3324,7 +3810,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     }
 
     if (referencing &&
-        !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded))
+        !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded,
+                        waterOn ? &waterSurface : nullptr))
         runFailed = true;
     if (temporalChecking && !temporalRecorded) {
         TV_LOG_ERROR("temporal-check: frame %u was not rendered (the window closed early?)",
@@ -3365,6 +3852,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     if (physicsChecking &&
         !runPhysicsCheck(options, voxelWorld, physicsScene, renderer, verifyReadback, lastFrameRecorded,
                          lastFrameCounted, physicsRecord))
+        runFailed = true;
+    if (waterChecking &&
+        !runWaterCheck(options, voxelWorld, physicsScene, *waterSim, waterSurface, renderer, verifyReadback,
+                       lastFrameRecorded, lastFrameCounted, physicsRecord, waterRecord))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the
