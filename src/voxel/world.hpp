@@ -159,6 +159,10 @@ public:
     bool set(ivec3 p, VoxelAttr attr);
     bool erase(ivec3 p);
     std::optional<VoxelAttr> get(ivec3 p) const;
+    // Brick at brickOrigin (a multiple of 4) as VoxelTree::readBrick: the 64-bit solid mask
+    // (bit x + 4y + 16z) and, if attrs is non-null, its attributes in bit order. Like get(),
+    // sees edits before commit. Outside the world: 0.
+    uint64_t readBrick(ivec3 brickOrigin, std::vector<VoxelAttr>* attrs = nullptr) const;
     void writeBrick(ivec3 brickOrigin, uint64_t mask, const VoxelAttr* attrs);
     void fillBox(ivec3 minCorner, ivec3 maxExclusive, VoxelAttr attr);
     void eraseBox(ivec3 minCorner, ivec3 maxExclusive);

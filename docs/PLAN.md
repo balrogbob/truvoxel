@@ -265,13 +265,24 @@ cast.
 
 ### 6.3 Rigid bodies and destruction (M9)
 
-Rigid-body solver based on qu3e (sequential impulses, box shapes): a body's collision
-shape is its voxels merged into a few boxes; contacts with the world come from queries on
-the world tree, not from world boxes. After an edit, voxel islands no longer connected to
-the ground become bodies; a body at rest is written back into the world. Placed
-structures fall when nothing supports them.
+Rigid-body solver in the style of qu3e: sequential impulses with warm starting, Coulomb
+friction, Baumgarte position correction, islands and sleeping. Collision is voxel-native
+instead of qu3e's box shapes: a body's surface is sampled as spheres (one per surface
+cell of its voxels at a power-of-two cell size chosen so a body has at most 4096 samples),
+tested against the solid cells of the world tree or of the other body (in that body's
+space). Contacts are speculative (found up to two cells ahead of the motion), so fast
+debris does not tunnel through thin walls, and the step is split into substeps (240 Hz).
+Units are voxels and seconds (gravity 9.81 m/s^2 = 3924 voxels/s^2).
 
-### 6.4 Water (M10)
+Destruction: after an edit, the solid voxels around the edited box are flood-filled
+(6-connected, brick-parallel, lowest first so supported pieces reach the ground quickly);
+a component that neither reaches the ground level nor exceeds a size limit is cut out of
+the world and becomes a body. Placed voxels with nothing under them fall the same way. A
+body that has slept for a second while touching the world is written back into it
+(nearest-voxel resampling of its rotated voxels) and removed. Bodies are drawn as M8
+objects (one persistent slot per body).
+
+### 6.4 Water (M10)### 6.4 Water (M10)
 
 Water is a heightfield layer outside the tree: a virtual-pipe shallow-water simulation
 (flux per edge, double-buffered, mass-conserving) on the GPU, at a coarser cell size than
@@ -306,6 +317,13 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M12 | Sectors and streaming | 1 B-voxel world streamed |
 | M13 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
+
+Deferred tuning (after M9, folded into M14 unless needed earlier):
+- Moving objects (M8 part 2): per-slot world bounds on the GPU (cull like the CPU; exact
+  step parity); LOD for objects far away; a localised history cap instead of capping every
+  pixel to 32 samples while anything moves; light-cache entries for object faces (keyed by
+  instance, invalidated on motion); stored normals for the demo rock; demo placement that
+  avoids scene geometry.
 
 M0–M3 is the critical path that proves the 4 M-voxel target; everything after builds on
 the same structure.

@@ -1576,6 +1576,19 @@ std::optional<VoxelAttr> World::get(ivec3 p) const {
     return c->tree.get(p - chunkOrigin(cc));
 }
 
+uint64_t World::readBrick(ivec3 brickOrigin, std::vector<VoxelAttr>* attrs) const {
+    TV_ASSERT((brickOrigin.x & 3) == 0 && (brickOrigin.y & 3) == 0 && (brickOrigin.z & 3) == 0,
+              "World::readBrick origin not a multiple of 4");
+    // The extent is a multiple of 4, so a brick origin inside the world is a whole brick inside it.
+    if (!m_impl->contains(brickOrigin))
+        return 0;
+    const ivec3 cc = chunkOf(brickOrigin);
+    const Chunk* c = m_impl->find(cc);
+    if (c == nullptr)
+        return 0;
+    return c->tree.readBrick(brickOrigin - chunkOrigin(cc), attrs);
+}
+
 void World::writeBrick(ivec3 brickOrigin, uint64_t mask, const VoxelAttr* attrs) {
     TV_ASSERT((brickOrigin.x & 3) == 0 && (brickOrigin.y & 3) == 0 && (brickOrigin.z & 3) == 0,
               "World::writeBrick origin not a multiple of 4");

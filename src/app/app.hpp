@@ -212,6 +212,22 @@ struct AppOptions {
     uint32_t objects = 0;
     bool objectsStill = false;
     uint32_t objectCheck = 0;
+    // M9 rigid bodies and destruction (physics/scene.hpp, physics/islands.hpp, docs/PLAN.md §6.3).
+    // --physics: each interactive edit (erase, place) detaches the world pieces it disconnects from
+    // the ground; they become bodies. Bodies step at the wall clock (60 Hz, at most 4 steps a frame;
+    // P pauses), are drawn as objects and bake back into the world when they rest. With --objects N
+    // the N demo shapes start as a pile above the view centre instead of orbiting. In the window O
+    // drops a crate 2 m ahead of the camera with a small forward velocity. The overlay shows the
+    // awake and total bodies, the contacts and the last step's time.
+    bool physics = false;
+    // --physics-check N (60..3600; needs --physics; N frames, --frames is set to N): a scripted
+    // run, one step per frame, path view not required. Setup after load: a stone pillar on the
+    // terrain at the view centre, a horizontal 8-voxel cut through it 40 voxels above its base
+    // (the part above detaches), and three crates in a column beside it. Passes when at least one
+    // island detached, no body or baked voxel is below groundY - 1, every body is asleep, at least
+    // one body baked, no body state is non-finite, the world validates and the --verify traversal
+    // check of the last frame passes. Mutually exclusive with the other checks.
+    uint32_t physicsCheck = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };

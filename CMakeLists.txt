@@ -90,6 +90,16 @@ target_compile_options(tv_voxel PRIVATE
 )
 tv_configure_target(tv_voxel)
 
+# Rigid bodies and destruction (M9): voxel bodies, contacts, solver, island detachment.
+add_library(tv_physics STATIC
+    src/physics/body.cpp
+    src/physics/collide.cpp
+    src/physics/scene.cpp
+    src/physics/islands.cpp
+)
+target_link_libraries(tv_physics PUBLIC tv_voxel)
+tv_configure_target(tv_physics)
+
 # CPU side of rendering: camera, shared GPU struct packing, traversal verification, scenes.
 add_library(tv_scene STATIC
     src/render/gpu_types.cpp
@@ -135,7 +145,7 @@ add_library(tv_gpu STATIC
     # Window depends on Vulkan types.
     src/platform/window.cpp
 )
-target_link_libraries(tv_gpu PUBLIC tv_core tv_scene volk glfw)
+target_link_libraries(tv_gpu PUBLIC tv_core tv_scene tv_physics volk glfw)
 target_compile_definitions(tv_gpu PRIVATE
     GLFW_INCLUDE_NONE
     # Hot reload bakes absolute source/compiler paths into the binary: keep it out of Release.
@@ -200,8 +210,12 @@ if(BUILD_TESTING)
         tests/object_test.cpp
         tests/object_render_test.cpp
         tests/stability_test.cpp
+        tests/physics_body_test.cpp
+        tests/physics_collide_test.cpp
+        tests/physics_scene_test.cpp
+        tests/physics_islands_test.cpp
     )
-    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
+    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     add_test(NAME unit COMMAND tv_tests)
@@ -338,4 +352,10 @@ if(BUILD_TESTING)
              --objects 3 --objects-still --pt-reference 32)
     set_tests_properties(gpu_object_check gpu_verify_objects gpu_pt_objects
                          PROPERTIES LABELS gpu TIMEOUT 300)
+
+    # M9 rigid bodies: a pillar on the terrain cut in two (the top detaches and falls), crates
+    # beside it; 600 scripted physics frames, then the sleep, bake, validate and traversal checks.
+    add_test(NAME gpu_physics_check COMMAND truvoxel --render-size 96x54 --validation
+             --scene terrain --scene-size 256 --physics --physics-check 180)
+    set_tests_properties(gpu_physics_check PROPERTIES LABELS gpu TIMEOUT 300)
 endif()
