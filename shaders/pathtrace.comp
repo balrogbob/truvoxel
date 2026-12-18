@@ -106,7 +106,11 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
         count = 1u;
     } else {
         vec2 q;
-        if (!tvProjectToPixel(fp, p, q) || !tvInsidePrevFrame(fp, q)) {
+        if (!tvProjectToPixel(fp, p, q)) {
+            return none;
+        }
+        q += tvJitterCorrection(f, fp); // history lives at unjittered pixel centres
+        if (!tvInsidePrevFrame(fp, q)) {
             return none;
         }
         count = tvBilinearTaps(fp, q, tapPos, tapW);

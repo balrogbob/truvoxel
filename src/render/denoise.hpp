@@ -49,7 +49,10 @@
 // taa.comp: current colour c (RGBA16F) -> hdr, history buffers per pixel (packed half4):
 //   without kTaaHavePrev: out = c
 //   otherwise: q = projectToPixel(prev, P) for a hit, projectDirectionToPixel(prev, ray dir)
-//     for sky; if that fails or q lies outside [-0.5, width - 0.5] x [-0.5, height - 0.5]:
+//     for sky, plus (prev.jitter - cur.jitter) (the history is an average over jittered
+//     frames, so it lives at unjittered pixel centres: q = pixel for a still camera; without
+//     this term the history was read up to a pixel off every frame and the image swam); if
+//     that fails or q lies outside [-0.5, width - 0.5] x [-0.5, height - 0.5]:
 //     out = c; else
 //     hist = bilinear sample of historyIn at q (taps clamped to the image; a tap with weight
 //       0 is skipped, not multiplied, so a non-finite texel can never spread)

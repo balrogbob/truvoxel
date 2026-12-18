@@ -106,6 +106,9 @@ void main() {
             ok = tvProjectDirectionToPixel(prev, dir, q);
         }
 
+        // History lives at unjittered pixel centres (tvJitterCorrection).
+        q += tvJitterCorrection(f, prev);
+
         // Outside the previous image (or no projection): no history.
         ok = ok && q.x >= -0.5 && q.x <= float(f.width) - 0.5 && q.y >= -0.5 &&
              q.y <= float(f.height) - 0.5;

@@ -14,7 +14,9 @@
 //       tol = reprojectTolerance(cur, p)
 //       coarse = pixelFootprint(cur, length(p - cur.cameraPosition)) >= 1
 //       kPtSameCamera: taps = {(px, py) weight 1}
-//       otherwise: projectToPixel(prev, p, q) (none if it fails); none unless
+//       otherwise: projectToPixel(prev, p, q) (none if it fails); q += prev.jitter -
+//         cur.jitter (the GPU's tvJitterCorrection: history lives at unjittered pixel
+//         centres; 0 whenever TAA is off, as in every CPU check); none unless
 //         insidePrevFrame(prev, q); taps = bilinearTaps(prev, q)
 //       each tap is kept if tapAccepted(prev, prevTexel(tap), tap, nf, p, tol, coarse);
 //       wAll = sum of all taps' weights, wKept = sum of kept taps' weights;

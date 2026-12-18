@@ -51,6 +51,16 @@ bool tvProjectDirectionToPixel(TvFrameUniforms f, vec3 dir, out vec2 pixel) {
     return tvProjectVector(f, dir, pixel);
 }
 
+// History reprojection with jitter (TAA and the M5 path history). Both histories are
+// averages over many jittered frames, so they live at unjittered pixel centres. A point p
+// seen by this frame's jittered ray of a pixel moved from unjittered position u_prev(p) to
+// u_cur(p) = pixel + jitter_cur; the pixel's history is at pixel + u_prev(p) - u_cur(p)
+// = projectToPixel(prev, p) + jitter_prev - jitter_cur (= pixel for a still camera; equal
+// to projectToPixel when neither frame is jittered).
+vec2 tvJitterCorrection(TvFrameUniforms cur, TvFrameUniforms prev) {
+    return vec2(prev.jitterX - cur.jitterX, prev.jitterY - cur.jitterY);
+}
+
 float tvPixelFootprint(TvFrameUniforms f, float distance) {
     precise float r = 2.0 * f.tanHalfFovY * distance * f.invHeight;
     return r;
