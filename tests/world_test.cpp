@@ -157,29 +157,29 @@ void randomEdit(std::mt19937& rng, World& w, VoxelTree& ref, int32_t extent) {
         w.erase(p);
         ref.erase(p);
     } else if (op < 5) {
-        ivec3 lo{coord(), coord(), near()};
-        ivec3 hi{std::min(extent, lo.x + 1 + int32_t(rng() % 300)), std::min(extent, lo.y + 1 + int32_t(rng() % 300)),
-                 std::min(extent, lo.z + 1 + int32_t(rng() % 300))};
+        ivec3 lo{near(), coord(), near()};
+        ivec3 hi{std::min(extent, lo.x + 1 + int32_t(rng() % 96)), std::min(extent, lo.y + 1 + int32_t(rng() % 96)),
+                 std::min(extent, lo.z + 1 + int32_t(rng() % 96))};
         const VoxelAttr a = randomAttr(rng);
         w.fillBox(lo, hi, a);
         ref.fillBox(lo, hi, a);
     } else if (op < 6) {
-        ivec3 lo{coord(), coord(), coord()};
-        ivec3 hi{std::min(extent, lo.x + int32_t(rng() % 400)), std::min(extent, lo.y + int32_t(rng() % 400)),
-                 std::min(extent, lo.z + int32_t(rng() % 400))};
+        ivec3 lo{near(), coord(), coord()};
+        ivec3 hi{std::min(extent, lo.x + int32_t(rng() % 128)), std::min(extent, lo.y + int32_t(rng() % 128)),
+                 std::min(extent, lo.z + int32_t(rng() % 128))};
         w.eraseBox(lo, hi);
         ref.eraseBox(lo, hi);
     } else if (op < 8) {
         const vec3 c{float(coord()) + randomFraction(rng), float(coord()) + randomFraction(rng),
                      float(near()) + randomFraction(rng)};
-        const float r = randomRadius(rng, 60.0f);
+        const float r = randomRadius(rng, 30.0f);
         const VoxelAttr a = randomAttr(rng);
         w.fillSphere(c, r, a);
         ref.fillSphere(c, r, a);
     } else {
         const vec3 c{float(coord()) + randomFraction(rng), float(near()) + randomFraction(rng),
                      float(coord()) + randomFraction(rng)};
-        const float r = randomRadius(rng, 80.0f);
+        const float r = randomRadius(rng, 40.0f);
         w.eraseSphere(c, r);
         ref.eraseSphere(c, r);
     }
@@ -207,8 +207,8 @@ TV_TEST(WorldFromTreeMatchesTree) {
         VoxelTree tree(level);
         const int32_t e = tv::voxel::levelSize(level);
         // A few chunks of noise blobs and random voxels (generation is per voxel: keep it small).
-        tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{300, 40, 300}, 40.0f, 0.2f, 11 + level);
-        tv::world::generateRandom(tree, ivec3{300, 0, 0}, ivec3{420, 128, 128}, 0.3f, 5 + level);
+        tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{264, 24, 264}, 40.0f, 0.2f, 11 + level);
+        tv::world::generateRandom(tree, ivec3{264, 0, 0}, ivec3{330, 48, 48}, 0.3f, 5 + level);
         const auto mats = testMaterials();
         World w = World::fromTree(tree, mats, 2);
         TV_CHECK(w.validate());
@@ -353,9 +353,10 @@ TV_TEST(WorldBudgetAndBackgroundDrain) {
     std::mt19937 rng(21);
     World w(6, testMaterials(), 3);
     VoxelTree ref(6);
-    // A box covering 2 x 2 x 2 chunks: eight dirty chunks.
-    w.fillBox(ivec3{0, 0, 0}, ivec3{512, 512, 512}, VoxelAttr{3, 0});
-    ref.fillBox(ivec3{0, 0, 0}, ivec3{512, 512, 512}, VoxelAttr{3, 0});
+    // A small box straddling the corner of 2 x 2 x 2 chunks: eight dirty chunks (kept small:
+    // a box filling all eight would be 134M voxels, minutes in a Debug build).
+    w.fillBox(ivec3{240, 240, 240}, ivec3{272, 272, 272}, VoxelAttr{3, 0});
+    ref.fillBox(ivec3{240, 240, 240}, ivec3{272, 272, 272}, VoxelAttr{3, 0});
     CommitOptions o;
     o.maxChunks = 2;
     o.now = 0.0;
@@ -495,8 +496,8 @@ TV_TEST(WorldSetMaterialsWhileJobsInFlight) {
 
 TV_TEST(WorldSetMaterialsAfterLoad) {
     VoxelTree t(5);
-    t.fillBox(ivec3{5, 5, 5}, ivec3{200, 200, 200}, VoxelAttr{1, 0});
-    t.fillBox(ivec3{300, 5, 5}, ivec3{420, 200, 200}, VoxelAttr{1, 0});
+    t.fillBox(ivec3{200, 20, 20}, ivec3{300, 60, 60}, VoxelAttr{1, 0});
+    t.fillBox(ivec3{520, 20, 20}, ivec3{600, 60, 60}, VoxelAttr{1, 0});
     World w = World::fromTree(t, testMaterials(), 2);
     TV_CHECK(w.validate());
 
@@ -560,9 +561,10 @@ TV_TEST(WorldDeterministicAcrossWorkerCounts) {
 
 TV_TEST(WorldCompactIsTight) {
     World w(5, testMaterials(), 2);
-    w.fillBox(ivec3{0, 0, 0}, ivec3{300, 300, 300}, VoxelAttr{1, 0});
+    w.fillBox(ivec3{0, 0, 0}, ivec3{300, 40, 40}, VoxelAttr{1, 0});
+    w.fillBox(ivec3{600, 0, 0}, ivec3{640, 40, 40}, VoxelAttr{1, 0});
     w.commit(CommitOptions{.wait = true});
-    w.eraseBox(ivec3{0, 0, 0}, ivec3{200, 200, 200});
+    w.eraseBox(ivec3{0, 0, 0}, ivec3{200, 20, 20});
     w.commit(CommitOptions{.wait = true});
     w.compact();
     TV_CHECK(w.validate());
@@ -675,32 +677,34 @@ TV_TEST(WorldEditAfterLoadDoesNotGrow) {
 // Destroying (or move-assigning over) a World with background jobs in flight must join the
 // workers cleanly; a moved World keeps its jobs and commits them.
 TV_TEST(WorldDestroyAndMoveWithJobsInFlight) {
+    // A slab across the x = 256 chunk face (264 x 40 x 40 voxels); the sphere overlaps it.
+    constexpr uint64_t kSlabVoxels = uint64_t(264) * 40 * 40;
     const auto mats = testMaterials();
     for (int round = 0; round < 3; ++round) {
         World w(6, mats, 2);
-        w.fillBox(ivec3{0, 0, 0}, ivec3{300, 300, 300}, VoxelAttr{1, 0});
+        w.fillBox(ivec3{0, 0, 0}, ivec3{264, 40, 40}, VoxelAttr{1, 0});
         CommitOptions o;
         o.now = 0.0;
         w.commit(o); // non-wait: chunks are submitted to the workers
-        w.fillSphere(vec3{128.3f, 128.7f, 128.1f}, 90.0f, VoxelAttr{3, 0});
+        w.fillSphere(vec3{128.3f, 30.7f, 20.1f}, 40.0f, VoxelAttr{3, 0});
         w.commit(o);
         // w is destroyed here with jobs in flight.
     }
     World a(6, mats, 2);
-    a.fillBox(ivec3{0, 0, 0}, ivec3{300, 300, 300}, VoxelAttr{1, 0});
+    a.fillBox(ivec3{0, 0, 0}, ivec3{264, 40, 40}, VoxelAttr{1, 0});
     a.commit(CommitOptions{});
     World b(6, mats, 2);
-    b.fillBox(ivec3{500, 500, 500}, ivec3{600, 600, 600}, VoxelAttr{2, 0});
+    b.fillBox(ivec3{400, 0, 0}, ivec3{450, 40, 40}, VoxelAttr{2, 0});
     b.commit(CommitOptions{});
     b = std::move(a); // b's own jobs are destroyed with its old state; a is now empty
     b.commit(CommitOptions{.wait = true});
     TV_CHECK(!b.dirty());
     TV_CHECK(b.validate());
-    TV_CHECK_EQ(b.voxelCount(), uint64_t(300) * 300 * 300);
+    TV_CHECK_EQ(b.voxelCount(), kSlabVoxels);
     World c(std::move(b)); // move construction with nothing in flight
     c.commit(CommitOptions{.wait = true});
     TV_CHECK(c.validate());
-    TV_CHECK_EQ(c.voxelCount(), uint64_t(300) * 300 * 300);
+    TV_CHECK_EQ(c.voxelCount(), kSlabVoxels);
 }
 
 // Benchmark (not a check): TV_WORLD_BENCH=1 runs it, for Release builds. Terrain 2048 scene
