@@ -17,8 +17,11 @@ enum class SceneKind : uint32_t {
     Terrain, // heightfield terrain patch, size x size columns, shell 3
     Blobs,   // 3D noise blobs in a size x size/2 x size box
     Spheres, // 64 spheres in a size^3 box
+    Box,     // closed room (M4 reference scene): see buildScene
+    Furnace, // closed box, every wall albedo 0.5 and emission 1 (analytic path-tracer check)
+    Lights,  // open court under sun and sky with emitters of very different power (M4 check)
 };
-bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres"
+bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres", "box", "furnace", "lights"
 const char* sceneKindName(SceneKind kind);
 
 struct SceneInfo {
@@ -27,6 +30,9 @@ struct SceneInfo {
     // minCorner.z + 0.117 * size), yaw 0, pitch -60 degrees (~98% of pixels hit; at size 4096
     // and 3840x2160 this view shows ~4.7 M unique voxels, the M3 acceptance view). Blobs and
     // spheres: from above and in front of the box looking at its centre (~30-35 degrees down).
+    // Box and furnace: inside, at the interior centre in x and y, a quarter of the interior
+    // depth from the front (-z) wall, yaw 0, pitch 0. Lights: (centre x, floor top + 0.45 *
+    // size, minCorner.z - 0.15 * size), yaw 0, pitch -35 degrees.
     Camera defaultCamera;
     double buildSeconds = 0.0;
 };
@@ -36,7 +42,24 @@ struct SceneInfo {
 // the tree in x/z (so the camera can move around it), y from 30000; baseHeight size/8,
 // amplitude size/6, wavelength size/2, octaves 6, shell 3, region height size/2; material
 // bands relative to the surface range: sand below baseHeight - amplitude/4, snow above
-// baseHeight + amplitude/4. Calls
+// baseHeight + amplitude/4.
+// Box and furnace: a size^3 interior (voxels [c, c + size) per axis, with c = (32768 -
+// size/2, 30000, 32768 - size/2)) enclosed by walls 2 voxels thick on all six sides, no
+// stored normals. Box: -x wall red, +x wall green, the others white; a lamp panel
+// (size/4 x size/4, centred) replaces the inner layer of the ceiling; two white blocks stand
+// on the floor: a cube of side 0.3*size at interior (0.15, 0, 0.55)*size and a box 0.3 x 0.6 x
+// 0.3 *size at interior (0.55, 0, 0.4)*size (lower corners; all products rounded down), both
+// hollow shells 2 voxels thick (the inside is never visible). Furnace:
+// every wall voxel is world::kFurnace. The walls are written as six slabs (work and memory
+// proportional to the wall area, not the volume).
+// Lights: x/z [32768 - size/2, 32768 + size/2), floor slab y [30000, 30002) of kWhite whose
+// voxels store the normal normalize(0.35 sin(2 pi x / 64), 1, 0.35 cos(2 pi z / 64)) (x, z
+// in voxels relative to the corner; tilted shading normals next to lamps); on it: a pillar of
+// kStone, size/16 square and 0.4 size tall, at (0.5, 0.5) of the floor (casts a sun penumbra
+// and blocks lamps); floating emissive cubes, each 4 voxels on a side, lower corner at
+// height 0.12 size above the floor top: kLamp at floor fractions (0.25, 0.3), kLampBlue at
+// (0.7, 0.35), kLampDim at (0.3, 0.7) and (0.75, 0.75) (seen from above and from the sides,
+// so 2-3 faces face most points; powers differ by ~20x). Calls
 // tree.compact() at the end.
 SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size);
 

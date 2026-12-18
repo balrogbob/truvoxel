@@ -14,7 +14,9 @@ class VoxelTree;
 
 namespace tv::world {
 
-enum Material : uint16_t { kGrass = 1, kDirt = 2, kStone = 3, kSand = 4, kSnow = 5, kWater = 6, kLamp = 7 };
+enum Material : uint16_t { kGrass = 1, kDirt = 2, kStone = 3, kSand = 4, kSnow = 5, kWater = 6, kLamp = 7,
+                          kRed = 8, kGreen = 9, kWhite = 10, kFurnace = 11,
+                          kLampBlue = 12, kLampDim = 13 };
 
 struct TerrainDesc {
     ivec3 minCorner{0, 0, 0};     // region in voxels (y is up)

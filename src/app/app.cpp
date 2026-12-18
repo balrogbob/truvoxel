@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,9 @@
 #include "render/debug_text.hpp"
 #include "render/graph.hpp"
 #include "render/gpu_types.hpp"
+#include "render/light_list.hpp"
+#include "render/path_reference.hpp"
+#include "render/pt_compare.hpp"
 #include "render/readback.hpp"
 #include "render/traversal_check.hpp"
 #include "render/voxel_renderer.hpp"
@@ -51,8 +56,16 @@ constexpr uint64_t kMaxRenderPixels = 67108864ull; // --render-size WxH, total p
 constexpr double kMinExposure = 0.01;
 constexpr double kMaxExposure = 100.0;
 constexpr double kMaxFrameSampleMs = 250.0; // longer frame intervals are clamped in the average
+constexpr uint32_t kMaxBounces = 8;
+constexpr uint32_t kMaxPtSamples = 65536;   // --spp, --pt-reference and --pt-reference-spp
+constexpr uint32_t kPtReferenceSeed = 0x5EED0001u; // CPU reference stream (GPU uses 0)
+constexpr uint32_t kPtWarmupFrames = 3;     // --pt-reference: frames with the sun turned by 90 deg
+constexpr uint32_t kPtMinRenderSide = 8;    // --pt-reference: smallest render width and height
+constexpr uint32_t kPtMinReferenceSpp = 16; // --pt-reference N and --pt-reference-spp M minimum
+constexpr double kMinSunSizeDeg = 0.115;    // --sun-size: 0.002 rad
+constexpr double kMaxSunSizeDeg = 11.4;     // --sun-size: 0.2 rad (about)
 
-static_assert(kDebugViewCount <= 7, "the debug views are bound to the keys 1..7");
+static_assert(kDebugViewCount <= 8, "the debug views are bound to the keys 1..8");
 
 // Must match the push-constant block in shaders/present.frag (std430; textCells at offset 8).
 struct PresentPush {
@@ -83,7 +96,9 @@ struct FrameSync {
                  "                [--no-validation] [--no-vsync] [--render-size WxH]\n"
                  "                [--scene NAME] [--scene-size N] [--view NAME] [--camera SPEC]\n"
                  "                [--count | --no-count] [--exposure X] [--verify]\n"
-                 "                [--verify-stride N] [--screenshot PATH] [--help]\n");
+                 "                [--verify-stride N] [--screenshot PATH] [--bounces N] [--spp N]\n"
+                 "                [--sun AZ,EL] [--sun-size DEG] [--pt-reference N]\n"
+                 "                [--pt-reference-spp M] [--help]\n");
     std::exit(2);
 }
 
@@ -98,9 +113,10 @@ void printUsage(std::FILE* out) {
                  "  --no-vsync         do not wait for vblank when presenting\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
-                 "  --scene NAME       terrain, blobs or spheres (default terrain)\n"
+                 "  --scene NAME       terrain, blobs, spheres, box or furnace (default terrain)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048)\n"
-                 "  --view NAME        shaded, normal, depth, steps, material, voxel or face (default shaded)\n"
+                 "  --view NAME        shaded, normal, depth, steps, material, voxel, face or path\n"
+                 "                     (default path)\n"
                  "  --camera SPEC      x,y,z,yawDegrees,pitchDegrees, overriding the scene's view\n"
                  "  --count            count unique visible voxels on the GPU (default off; Tab toggles)\n"
                  "  --no-count         do not count unique visible voxels\n"
@@ -111,10 +127,25 @@ void printUsage(std::FILE* out) {
                  "  --verify-stride N  check every Nth pixel in x and y, 1..%u (default 1)\n"
                  "  --screenshot PATH  write the last frame's shaded image as a PPM (implies --frames %u\n"
                  "                     unless --frames is given; --frames 0 is a usage error)\n"
+                 "  --bounces N        path tracer bounces, 0..%u (default 2)\n"
+                 "  --spp N            stop accumulating at N samples per pixel, 1..%u (default: no limit)\n"
+                 "  --sun AZ,EL        sun direction in degrees: azimuth (0 = +z, 90 = +x) in -360..360,\n"
+                 "                     elevation -90..90 (default: the built-in direction)\n"
+                 "  --sun-size DEG     sun disk angular radius, 0.115..11.4 degrees; 0 = default\n"
+                 "                     (about 0.573, i.e. 0.01 rad)\n"
+                 "  --pt-reference N   path-trace N spp (implies --view path and --spp N), then compare the\n"
+                 "                     accumulation with the CPU reference and exit 1 on failure; 16..%u.\n"
+                 "                     The first 3 frames use the sun azimuth turned by 90 degrees, so the\n"
+                 "                     switch to the real sun must reset the accumulation. --frames defaults\n"
+                 "                     to N + 3 + 2 and must be at least N + 3 + 1; needs a render size of\n"
+                 "                     at least 8x8; camera input is ignored; not combinable with --verify\n"
+                 "  --pt-reference-spp M  CPU reference samples per pixel, 16..%u (default N; needs\n"
+                 "                     --pt-reference)\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
-                 kMaxExposure, kVerifyFrames, kMaxDimension, kVerifyFrames);
+                 kMaxExposure, kVerifyFrames, kMaxDimension, kVerifyFrames, kMaxBounces,
+                 kMaxPtSamples, kMaxPtSamples, kMaxPtSamples);
 }
 
 // The next argument is the value of `flag`. A value may not start with "--": a missing value is
@@ -127,13 +158,20 @@ const char* takeValue(int argc, char** argv, int& i) {
     return argv[i];
 }
 
+// Formats a number for messages (%g keeps -90 as "-90" and 0.115 as "0.115").
+std::string formatG(double value) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%g", value);
+    return buf;
+}
+
 double parseExposure(const char* flag, const char* value) {
     char* end = nullptr;
     errno = 0;
     const double parsed = std::strtod(value, &end);
     if (end == value || *end != '\0' || errno == ERANGE || !(parsed >= kMinExposure && parsed <= kMaxExposure))
-        usageError(std::string(flag) + " must be between " + std::to_string(kMinExposure) + " and " +
-                   std::to_string(kMaxExposure) + ", got '" + value + "'");
+        usageError(std::string(flag) + " must be between " + formatG(kMinExposure) + " and " +
+                   formatG(kMaxExposure) + ", got '" + value + "'");
     return parsed;
 }
 
@@ -147,6 +185,30 @@ uint32_t parseUnsigned(const char* flag, const char* value, uint32_t minValue, u
         usageError(std::string(flag) + " must be between " + std::to_string(minValue) + " and " +
                    std::to_string(maxValue) + ", got '" + value + "'");
     return static_cast<uint32_t>(parsed);
+}
+
+// `name` names the option or its part in the message, e.g. "--sun elevation".
+double parseReal(const std::string& name, const char* value, double minValue, double maxValue) {
+    char* end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(value, &end);
+    if (end == value || *end != '\0' || errno == ERANGE || !std::isfinite(parsed))
+        usageError(name + " must be a number, got '" + value + "'");
+    if (parsed < minValue || parsed > maxValue)
+        usageError(name + " must be between " + formatG(minValue) + " and " + formatG(maxValue) +
+                   ", got '" + value + "'");
+    return parsed;
+}
+
+// Rotates a direction by 90 degrees about the y axis (the sun azimuth turned by 90 degrees).
+vec3 turnSunQuarter(vec3 d) { return vec3(d.z, d.y, -d.x); }
+
+// Unit direction towards the sun: azimuth 0 = +z, 90 = +x; elevation above the horizon.
+vec3 sunDirection(double azimuthDeg, double elevationDeg) {
+    const double az = azimuthDeg * kDegToRad;
+    const double el = elevationDeg * kDegToRad;
+    return vec3(static_cast<float>(std::cos(el) * std::sin(az)), static_cast<float>(std::sin(el)),
+                static_cast<float>(std::cos(el) * std::cos(az)));
 }
 
 FrameSync createFrameSync(VkDevice device, uint32_t queueFamily) {
@@ -196,6 +258,8 @@ struct OverlayInfo {
     bool counting;
     DebugView view;
     const Camera& camera;
+    uint32_t pathSamples;    // renderer.accumulatedSamples()
+    uint32_t pathMaxSamples; // --spp (0 = no limit)
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -204,7 +268,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
     text.clear();
     text.setBackground(true); // dark box behind every overlay cell, for readability over HDR
     uint32_t row = 0;
-    text.print(1, row++, DebugText::Yellow, "TruVoxel M3 - compute traversal");
+    text.print(1, row++, DebugText::Yellow, "TruVoxel M4 - path tracing");
     text.print(1, row++, DebugText::White, "device: %s", o.context.properties().deviceName);
     text.print(1, row++, DebugText::White, "window: %ux%u  render: %ux%u", o.window.width,
                o.window.height, o.render.width, o.render.height);
@@ -251,6 +315,15 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                o.camera.position.y * kMetresPerVoxel, o.camera.position.z * kMetresPerVoxel);
     text.print(1, row++, DebugText::White, "yaw %.1f deg  pitch %.1f deg",
                o.camera.yaw * kRadToDeg, o.camera.pitch * kRadToDeg);
+    if (o.view == DebugView::PathTraced) {
+        if (o.pathMaxSamples > 0)
+            text.print(1, row++, DebugText::Green, "path traced: %u spp  (max %u)", o.pathSamples,
+                       o.pathMaxSamples);
+        else
+            text.print(1, row++, DebugText::Green, "path traced: %u spp", o.pathSamples);
+    } else {
+        text.print(1, row++, DebugText::Grey, "path traced: not in this view (key 8)");
+    }
 
     text.print(1, row++, DebugText::White, "memory: %.1f MiB used / %.1f MiB reserved",
                static_cast<double>(o.memory.usedBytes) / kMiB,
@@ -267,7 +340,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                    o.pipelines.hotReloadStatus().c_str());
 
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  right-drag look");
-    text.print(1, row++, DebugText::Grey, "1-7 view  Tab count  F1 overlay  Esc quit");
+    text.print(1, row++, DebugText::Grey, "1-8 view  Tab count  F1 overlay  Esc quit");
 
     text.setBackground(false);
 }
@@ -329,6 +402,73 @@ bool verifyLastFrame(const voxel::VoxelTree& tree, const VoxelRenderer& renderer
     return passed;
 }
 
+void logCompare(const char* label, const PtCompareResult& result) {
+    TV_LOG_INFO("pt-reference: %s: %u tiles, %u failed, maxAbsZ %.3f, nonFinitePixels %u, "
+                "imageRelDiff r %.4f g %.4f b %.4f (limit %.4f)",
+                label, result.tiles, result.failedTiles, result.maxAbsZ, result.nonFinitePixels,
+                result.imageRelDiff[0], result.imageRelDiff[1], result.imageRelDiff[2],
+                result.imageRelLimit);
+    if (!result.firstFailure.empty())
+        TV_LOG_ERROR("pt-reference: %s first failure: %s", label, result.firstFailure.c_str());
+}
+
+// --pt-reference: compares the GPU accumulation (after the last frame, device idle) with the CPU
+// reference renderer, and for the furnace scene with the analytic constant. Returns true when
+// everything passed.
+bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
+                    std::span<const GpuMaterial, kMaxMaterials> materials, const LightList& lights,
+                    const VoxelRenderer& renderer, Uploader& uploader, bool lastFrameRendered) {
+    if (!lastFrameRendered) {
+        TV_LOG_ERROR("pt-reference: the last frame was not rendered");
+        return false;
+    }
+    const uint32_t samples = renderer.accumulatedSamples();
+    if (samples != options.ptReference) {
+        TV_LOG_ERROR("pt-reference: GPU accumulated %u spp, expected %u (the window closed early?)",
+                     samples, options.ptReference);
+        return false;
+    }
+
+    PtImage gpu;
+    renderer.readAccumulationNow(uploader, gpu);
+
+    // Same camera and settings as the GPU's last frame, with the CPU's own random stream.
+    FrameUniforms frame = renderer.frameUniforms();
+    frame.seed = kPtReferenceSeed;
+    const auto start = std::chrono::steady_clock::now();
+    const PtImage cpu = renderReference(tree, materials, lights, frame, options.ptReferenceSpp);
+    const double cpuSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    TV_LOG_INFO("pt-reference: %ux%u, GPU %u spp, CPU %u spp (seed 0x%08X) in %.3f s", gpu.width,
+                gpu.height, gpu.samples, cpu.samples, static_cast<unsigned>(kPtReferenceSeed),
+                cpuSeconds);
+
+    const PtCompareResult result = comparePtImages(gpu, cpu);
+    logCompare("GPU vs CPU", result);
+    bool passed = result.passed();
+
+    if (static_cast<world::SceneKind>(options.scene) == world::SceneKind::Furnace) {
+        // Every surface has albedo 0.5 and emission 1: each pixel converges to sum_{d<=bounces} 0.5^d.
+        double expected = 0.0;
+        double term = 1.0;
+        for (uint32_t d = 0; d <= options.bounces; ++d) {
+            expected += term;
+            term *= 0.5;
+        }
+        // Zero variance, so the GPU's own sample count gives the same answer at any count.
+        const PtImage analytic = constantPtImage(gpu.width, gpu.height,
+                                                 vec3(static_cast<float>(expected)), gpu.samples);
+        TV_LOG_INFO("pt-reference: furnace analytic value %.6f (sum 0.5^d, d <= %u)", expected,
+                    options.bounces);
+        const PtCompareResult furnace = comparePtImages(gpu, analytic);
+        logCompare("GPU vs furnace", furnace);
+        passed = passed && furnace.passed();
+    }
+
+    TV_LOG_INFO("pt-reference: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
@@ -369,7 +509,7 @@ AppOptions parseOptions(int argc, char** argv) {
             const char* value = takeValue(argc, argv, i);
             world::SceneKind kind{};
             if (!world::parseSceneKind(value, kind))
-                usageError(std::string(arg) + " expects terrain, blobs or spheres, got '" + value + "'");
+                usageError(std::string(arg) + " expects terrain, blobs, spheres, box or furnace, got '" + value + "'");
             opts.scene = static_cast<uint32_t>(kind);
         } else if (std::strcmp(arg, "--scene-size") == 0) {
             const uint32_t size = parseUnsigned(arg, takeValue(argc, argv, i), kMinSceneSize, kMaxSceneSize);
@@ -380,7 +520,7 @@ AppOptions parseOptions(int argc, char** argv) {
             const char* value = takeValue(argc, argv, i);
             DebugView view{};
             if (!parseDebugView(value, view))
-                usageError(std::string(arg) + " expects shaded, normal, depth, steps, material, voxel or face, got '" + value + "'");
+                usageError(std::string(arg) + " expects shaded, normal, depth, steps, material, voxel, face or path, got '" + value + "'");
             opts.view = static_cast<uint32_t>(view);
         } else if (std::strcmp(arg, "--camera") == 0) {
             const char* value = takeValue(argc, argv, i);
@@ -405,16 +545,64 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.verifyStride = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxDimension);
         } else if (std::strcmp(arg, "--screenshot") == 0) {
             opts.screenshot = takeValue(argc, argv, i);
+        } else if (std::strcmp(arg, "--bounces") == 0) {
+            opts.bounces = parseUnsigned(arg, takeValue(argc, argv, i), 0, kMaxBounces);
+        } else if (std::strcmp(arg, "--spp") == 0) {
+            opts.maxSamples = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxPtSamples);
+        } else if (std::strcmp(arg, "--sun") == 0) {
+            const char* value = takeValue(argc, argv, i);
+            const char* comma = std::strchr(value, ',');
+            if (!comma) usageError(std::string(arg) + " expects AZ,EL in degrees, got '" + value + "'");
+            if (std::strchr(comma + 1, ','))
+                usageError(std::string(arg) + " expects exactly two values AZ,EL, got '" + value + "'");
+            const std::string azimuth(value, static_cast<size_t>(comma - value));
+            opts.sun[0] = static_cast<float>(parseReal("--sun azimuth", azimuth.c_str(), -360.0, 360.0));
+            opts.sun[1] = static_cast<float>(parseReal("--sun elevation", comma + 1, -90.0, 90.0));
+            opts.hasSun = true;
+        } else if (std::strcmp(arg, "--sun-size") == 0) {
+            // 0 keeps the renderer's default radius; anything else must be a visible disk.
+            const double degrees = parseReal(arg, takeValue(argc, argv, i), 0.0, kMaxSunSizeDeg);
+            if (degrees != 0.0 && degrees < kMinSunSizeDeg)
+                usageError(std::string(arg) + " must be 0 or between " + formatG(kMinSunSizeDeg) +
+                           " and " + formatG(kMaxSunSizeDeg) + ", got '" + formatG(degrees) + "'");
+            opts.sunSize = static_cast<float>(degrees);
+        } else if (std::strcmp(arg, "--pt-reference") == 0) {
+            opts.ptReference = parseUnsigned(arg, takeValue(argc, argv, i), kPtMinReferenceSpp, kMaxPtSamples);
+        } else if (std::strcmp(arg, "--pt-reference-spp") == 0) {
+            opts.ptReferenceSpp = parseUnsigned(arg, takeValue(argc, argv, i), kPtMinReferenceSpp, kMaxPtSamples);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
+    }
+
+    if (opts.ptReferenceSpp != 0 && opts.ptReference == 0)
+        usageError("--pt-reference-spp requires --pt-reference");
+    if (opts.ptReference != 0) {
+        if (opts.verify) usageError("--pt-reference cannot be combined with --verify");
+        // The render size is the --render-size, or the window size when it is not given (the
+        // framebuffer is at least the window size, so this is a safe lower bound).
+        const uint32_t sideW = opts.renderWidth != 0 ? opts.renderWidth : opts.width;
+        const uint32_t sideH = opts.renderHeight != 0 ? opts.renderHeight : opts.height;
+        if (sideW < kPtMinRenderSide || sideH < kPtMinRenderSide)
+            usageError("--pt-reference needs a render size of at least " + std::to_string(kPtMinRenderSide) +
+                       "x" + std::to_string(kPtMinRenderSide) + ", got " + std::to_string(sideW) + "x" +
+                       std::to_string(sideH));
+        // Warm-up frames, then N traced frames, then one idle frame: the last frame traces nothing.
+        const uint32_t minFrames = opts.ptReference + kPtWarmupFrames + 1;
+        if (framesGiven && opts.frames < minFrames)
+            usageError("--pt-reference " + std::to_string(opts.ptReference) + " needs --frames of at least " +
+                       std::to_string(minFrames) + ", got " + std::to_string(opts.frames));
+        if (!framesGiven) opts.frames = minFrames + 1;
+        if (opts.ptReferenceSpp == 0) opts.ptReferenceSpp = opts.ptReference;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.maxSamples = opts.ptReference;
     }
 
     const bool needsLastFrame = opts.verify || !opts.screenshot.empty();
     if (needsLastFrame && framesGiven && opts.frames == 0)
         usageError("--verify and --screenshot need at least one frame; --frames 0 is not allowed with them");
     // A verify or screenshot run needs a last frame to read back, so it defaults to a few frames.
-    if (needsLastFrame && !framesGiven) opts.frames = kVerifyFrames;
+    if (needsLastFrame && !framesGiven && opts.ptReference == 0) opts.frames = kVerifyFrames;
     // --verify always counts unique voxels so the GPU count can be compared (--no-count does not
     // turn that off).
     if (opts.verify) opts.countUnique = true;
@@ -442,7 +630,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     windowDesc.width = static_cast<int>(options.width);
     windowDesc.height = static_cast<int>(options.height);
     Window window(windowDesc);
-    window.setTitle("TruVoxel M3 - compute traversal");
+    window.setTitle("TruVoxel M4 - path tracing");
 
     ContextDesc contextDesc;
     contextDesc.enableValidation = options.validation;
@@ -451,7 +639,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
     window.waitWhileMinimized();
     if (window.shouldClose()) {
-        if (options.verify || !options.screenshot.empty()) runFailed = true; // no frame was rendered
+        if (options.verify || !options.screenshot.empty() || options.ptReference != 0)
+            runFailed = true; // no frame was rendered
         return;
     }
 
@@ -500,7 +689,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
     std::array<GpuMaterial, kMaxMaterials> materials{};
     defaultMaterials(materials);
-    gpuScene.upload(tree, materials, uploader, deletions, 0);
+    const LightList lights = buildLightList(tree, materials);
+    gpuScene.upload(tree, materials, lights, uploader, deletions, 0);
     TV_LOG_INFO("GPU scene: %.2f MiB (%llu voxels, %llu live nodes)",
                 static_cast<double>(gpuScene.bytes()) / kMiB,
                 static_cast<unsigned long long>(gpuScene.voxelCount()),
@@ -548,6 +738,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     bool counting = options.countUnique;
     bool showOverlay = true;
 
+    // --pt-reference: the camera and view are fixed for the run, so the accumulation is not reset.
+    const bool referencing = options.ptReference != 0;
     const bool verifying = options.verify;
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
@@ -622,11 +814,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         fly.fast = window.keyDown(Key::Shift);
         fly.slow = window.keyDown(Key::Ctrl);
         window.mouseDelta(fly.lookDeltaX, fly.lookDeltaY);
-        updateFlyCamera(camera, fly, dt, flySpeed);
+        if (!referencing) updateFlyCamera(camera, fly, dt, flySpeed);
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
-            if (window.keyPressed(static_cast<Key>(static_cast<uint32_t>(Key::Num1) + i))) view = i;
+            if (!referencing && window.keyPressed(static_cast<Key>(static_cast<uint32_t>(Key::Num1) + i)))
+                view = i;
         }
-        if (window.keyPressed(Key::Tab)) counting = !counting;
+        if (!referencing && window.keyPressed(Key::Tab)) counting = !counting;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
 
         // Only reset the fence once we know work will be submitted for it.
@@ -649,7 +842,48 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                             : extent;
         const float elapsed = std::chrono::duration<float>(now - startTime).count();
 
-        // Overlay text is built before graph.execute, since the present pass reads its address.
+        const ImageHandle swap = graph.importImage(
+            "swapchain", swapchain.image(imageIndex), swapchain.view(imageIndex), swapchain.format(),
+            extent, Access::None, Access::Present, kAcquireWaitStage);
+
+        GraphImageDesc hdrDesc;
+        hdrDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        hdrDesc.width = renderExtent.width;
+        hdrDesc.height = renderExtent.height;
+        const ImageHandle hdr = graph.createImage("hdr", hdrDesc);
+
+        VoxelFrameParams params;
+        params.camera = camera;
+        params.renderExtent = renderExtent;
+        params.view = static_cast<DebugView>(view);
+        params.countUnique = counting;
+        params.exposure = exposure;
+        params.time = elapsed;
+        params.pathTrace.maxBounces = options.bounces;
+        params.pathTrace.maxSamples = options.maxSamples;
+        if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
+        // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
+        // must reset the accumulation.
+        if (referencing && frameNumber < kPtWarmupFrames)
+            params.sunDirection = turnSunQuarter(params.sunDirection);
+        if (options.sunSize != 0.0f)
+            params.pathTrace.sunAngularRadius = static_cast<float>(options.sunSize * kDegToRad);
+        const ImageHandle visibility = renderer.addPasses(graph, gpuScene, hdr, params);
+
+        // Readbacks for --verify and --screenshot happen on the last frame, before present.
+        const bool lastFrame = options.frames != 0 && frameNumber + 1 == options.frames;
+        if (lastFrame) {
+            lastFrameRecorded = true;
+            lastFrameCounted = counting;
+            if (verifying)
+                verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
+                                       static_cast<uint32_t>(sizeof(VisibilityTexel)));
+            if (screenshotting)
+                screenshotReadback.addPass(graph, "screenshot_readback", hdr, renderExtent, 8);
+        }
+
+        // Overlay text is built after addPasses so the sample count shows this frame, and before
+        // graph.execute, since the present pass reads its address.
         if (showOverlay) {
             const MemoryStats memoryStats = allocator.stats();
             const OverlayInfo info{context,
@@ -668,44 +902,14 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    renderer.lastStats(),
                                    counting,
                                    static_cast<DebugView>(view),
-                                   camera};
+                                   camera,
+                                   renderer.accumulatedSamples(),
+                                   options.maxSamples};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
         }
         const VkDeviceAddress textCells = debugText.upload(slot);
-
-        const ImageHandle swap = graph.importImage(
-            "swapchain", swapchain.image(imageIndex), swapchain.view(imageIndex), swapchain.format(),
-            extent, Access::None, Access::Present, kAcquireWaitStage);
-
-        GraphImageDesc hdrDesc;
-        hdrDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        hdrDesc.width = renderExtent.width;
-        hdrDesc.height = renderExtent.height;
-        const ImageHandle hdr = graph.createImage("hdr", hdrDesc);
-
-        VoxelFrameParams params;
-        params.camera = camera;
-        params.renderExtent = renderExtent;
-        params.view = static_cast<DebugView>(view);
-        params.countUnique = counting;
-        params.exposure = exposure;
-        params.time = elapsed;
-        const ImageHandle visibility = renderer.addPasses(graph, gpuScene, hdr, params);
-
-        // Readbacks for --verify and --screenshot happen on the last frame, before present.
-        const bool lastFrame = options.frames != 0 && frameNumber + 1 == options.frames;
-        if (lastFrame) {
-            lastFrameRecorded = true;
-            lastFrameCounted = counting;
-            if (verifying)
-                verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
-                                       static_cast<uint32_t>(sizeof(VisibilityTexel)));
-            if (screenshotting)
-                screenshotReadback.addPass(graph, "screenshot_readback", hdr, renderExtent, 8);
-        }
-
         graph.addPass(
             "present",
             [&](PassBuilder& pass) {
@@ -831,6 +1035,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             }
         }
     }
+
+    if (referencing &&
+        !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded))
+        runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the
     // allocator, so they run now, while both still exist. The remaining objects are destroyed

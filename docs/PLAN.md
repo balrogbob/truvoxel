@@ -109,8 +109,11 @@ runtime capability check.
 4. **Path tracing**: from the visibility buffer, 1 spp, N bounces (default 2),
    next-event estimation against an emissive-voxel light list + sun/sky,
    all shadow and bounce rays through the same traversal.
-5. **Radiance cache** (§4.2): query on bounce ≥ 2 to terminate paths early.
-6. **Denoise**: temporal reprojection + variance-guided à-trous (SVGF-style), written by us.
+5. **Light cache** (§4.2): primary hits read their voxel face's cached light; bounce rays
+   stop at faces whose cache entry has converged; a per-frame budget of samples refreshes
+   visible entries and detects lighting changes.
+6. **Denoise**: temporal reprojection keyed by voxel id (a pixel that still sees the same
+   voxel face keeps its history) + variance-guided à-trous (SVGF-style), written by us.
 7. **TAA / upscale, tonemap, UI, present.**
 
 A small render-graph layer handles barriers (synchronization2), transient image aliasing,
@@ -134,11 +137,35 @@ No separate triangle BVH is built. Bounce and shadow rays use the hierarchical D
 empty space is skipped at whatever level is empty (up to 41 m per step at L7). Shadow rays
 use an **any-hit early-out**: they stop on the first set bit, without computing attributes.
 
-### 4.2 World-space radiance cache keyed by the tree
-Each non-empty L2 node (4 cm) owns a small radiance record (e.g. 6 face-directional
-irradiance values, or L1 SH), allocated sparsely alongside the node. Paths that reach
-bounce 2+ read the cache instead of continuing; each frame a budget of cache records is
-refreshed by tracing a few rays from them. This gives multi-bounce GI at a 1–2-bounce cost.
+### 4.2 World-space light cache on voxel faces
+Lighting is stored where it happens, on the surfaces, not in screen space. Materials are
+diffuse (Lambertian), so the light leaving a voxel face is the same from every viewing
+direction: once a face has converged, it stays valid however the camera moves, and an area
+that is revisited shows converged lighting immediately instead of restarting accumulation.
+
+- **Storage.** A GPU hash table keyed by (voxel, face), the same open-addressing scheme as
+  the M3 unique-voxel set (§8), holding an irradiance estimate per entry: running mean,
+  luminance second moment and an effective sample count. Entries are created on demand
+  by primary hits (only visible faces get one) and evicted least-recently-seen under a
+  memory budget. Resolution is a setting: per 2.5 mm voxel face (exact, ~4.7 M visible
+  faces at 2160p, ~200 MB) or per 1 cm cell face (L1, 64× fewer entries, slightly blurred
+  lighting, interpolated with the stored normal).
+- **Use.** The primary hit reads its face's entry directly (shown when converged enough,
+  blended with the pixel's own samples otherwise). Bounce rays that hit a face with a
+  converged entry read it and stop, giving multi-bounce light at a 1-bounce cost.
+- **Updating.** Every visible entry receives a small budget of fresh path samples per
+  frame. History is capped (e.g. 400–1000 effective samples) so the estimate never stops
+  responding entirely.
+- **Change detection.** A moving object, an edit or a light change can alter lighting far
+  from where it happens (a shadow), so invalidation cannot be done by region alone. Each
+  entry compares its fresh samples with its stored mean and variance; when they disagree
+  beyond noise (shadow arrives or leaves, light switched), the entry's history is cut back
+  so it re-converges within a few frames. Edits (M8) additionally reset entries on and
+  next to edited voxels, and a sun or sky change resets everything.
+- **Trade-off.** After a lighting change, faces can show the old light for a few frames
+  (ghosting) until detection catches it; the thresholds trade that lag against noise.
+- **Ground truth.** M4's plain per-pixel accumulation stays available, and the cached
+  result must converge to it (same estimator, checked like M4's CPU reference).
 
 ### 4.3 Conservative mip occupancy for cone and soft queries
 Each node mask is a perfect "is anything here" mip. Used for:
@@ -199,8 +226,8 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M2 | CPU 64-tree: build from dense array/generator, edit API, unit tests (insert/remove/query/ray) | Tests pass; CPU ray cast matches brute force on random scenes |
 | M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural terrain renders in a 163.84 m (root level 8) tree — full-resolution content is a patch (5–10 m) until streaming/LOD (M8), since a populated 160 m × 160 m surface alone is ~10¹⁰ voxels; GPU traversal matches the CPU ray cast (`--verify`); ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
 | M4 | Path tracer v1: sun/sky, diffuse + emissive materials, NEE, 2 bounces, accumulation when camera is still | Converged image matches a CPU reference render within tolerance |
-| M5 | Denoiser + TAA: temporal reprojection, SVGF à-trous, TAA | Moving camera at 1 spp stable; target 60 fps at 1440p |
-| M6 | Radiance cache (§4.2) | Equal-time comparison shows lower noise vs. plain 2-bounce |
+| M5 | Denoiser + TAA: temporal reprojection keyed by voxel id (history kept wherever a pixel still sees the same voxel face, rejected on disocclusion), SVGF à-trous, TAA | Small camera moves keep accumulated samples on surfaces still in view; moving camera at 1 spp stable; target 60 fps at 1440p |
+| M6 | World-space light cache on voxel faces (§4.2): hashed per-face irradiance, read at primary hits and to end bounce paths, per-frame refresh budget, change detection | Revisited areas show converged light immediately; cached image converges to the M4 reference; a moving occluder's shadow updates within a few frames; equal-time noise lower than plain 2-bounce |
 | M7 | Hardware RT backend: sector BLAS of L2 AABBs, TLAS, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
 | M8 | Sectors, streaming, LOD, edit pipeline | 1 B-voxel world streamed; 10 k-voxel edits visible next frame |
 | M9 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
@@ -225,7 +252,7 @@ the same structure.
 
 | Risk | Mitigation |
 |---|---|
-| Incoherent bounce rays are slow in compute DDA | Radiance cache limits depth; HW RT backend for coarse levels; ray sorting by direction octant |
+| Incoherent bounce rays are slow in compute DDA | Light cache (§4.2) ends paths at converged faces; HW RT backend for coarse levels; ray sorting by direction octant |
 | Pixel-scale voxels alias and shimmer | Prefiltered coarse-level materials + TAA; LOD stop level chosen from ray cone footprint |
 | BLAS rebuild cost on heavy edits | Per-sector BLAS, per-frame rebuild budget, compute backend as fallback for not-yet-rebuilt sectors |
 | VRAM limits at high voxel counts | Surface-only storage, coarse-only distant sectors, streaming |

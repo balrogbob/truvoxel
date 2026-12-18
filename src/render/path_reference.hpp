@@ -1,0 +1,46 @@
+#pragma once
+// CPU reference path tracer: the estimator documented in render/pt_common.hpp, evaluated
+// with voxel::raycast, for checking the GPU path tracer (M4 acceptance: the converged image
+// matches a CPU reference within tolerance). Part of tv_scene. Pure C++, no Vulkan.
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "core/math.hpp"
+#include "render/gpu_types.hpp"
+
+namespace tv::voxel {
+class VoxelTree;
+}
+
+namespace tv {
+
+struct LightList;
+
+// Per-pixel estimate of an accumulated image (GPU accumulation or CPU reference).
+struct PtImage {
+    uint32_t width = 0, height = 0;
+    uint32_t samples = 0;            // samples per pixel (same for every pixel)
+    std::vector<vec3> mean;          // width * height, row-major: sum / samples
+    std::vector<float> lumSecondMoment; // sum of luminance(sample)^2 / samples
+};
+
+// One sample of pixel (px, py) with sample index `sampleIndex`, using frame.seed. Follows
+// pt_common.hpp exactly; the first hit is voxel::raycast(tree, cameraRay(frame, px, py), +inf).
+// Non-finite or negative samples are returned as 0.
+vec3 tracePathSample(const voxel::VoxelTree& tree,
+                     std::span<const GpuMaterial, kMaxMaterials> materials,
+                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
+                     uint32_t py, uint32_t sampleIndex);
+
+// Renders frame.width x frame.height with `samples` samples per pixel (sample indices
+// 0..samples-1, frame.seed as given; pass a seed different from the GPU's 0 to get an
+// independent estimate). Rows are split over `threads` std::threads (0 =
+// std::thread::hardware_concurrency(), at least 1); the result does not depend on the thread
+// count. Sums are accumulated in double per pixel.
+PtImage renderReference(const voxel::VoxelTree& tree,
+                        std::span<const GpuMaterial, kMaxMaterials> materials,
+                        const LightList& lights, const FrameUniforms& frame, uint32_t samples,
+                        uint32_t threads = 0);
+
+} // namespace tv

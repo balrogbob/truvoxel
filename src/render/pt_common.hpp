@@ -1,0 +1,154 @@
+#pragma once
+// Path-tracing building blocks shared by the GPU path tracer (shaders/pathtrace.comp, through
+// the line-for-line GLSL mirror shaders/common/pt_common.glsl, names prefixed `tv`) and the
+// CPU reference renderer (render/path_reference.hpp). Part of tv_scene (built with
+// -ffp-contract=off). Pure C++, no Vulkan.
+//
+// The estimator (one sample of pixel (px, py); both implementations follow it step for step,
+// so a converged GPU image must match the CPU reference within Monte Carlo noise):
+//
+//   rng = rngForSample(px, py, sampleIndex, frame.seed); L = 0; beta = 1
+//   dir0 = cameraRay(frame, px, py).direction (as primary.comp traces it)
+//   first hit = the visibility texel (GPU) / voxel::raycast(tree, cameraRay, +inf) (CPU)
+//   miss            -> L = primaryMissRadiance(frame, normalize(dir0)); done
+//   hit, face == 0  -> L = 0 (camera inside a solid voxel); done
+//   x = hit voxel, ng = face normal, mat = material, sn = stored normal,
+//   p = cameraPosition + dir0 * t
+//   L += emission[mat]                                     (light seen directly)
+//   for depth = 1 .. maxBounces:
+//     draw exactly 9 numbers in this order (always all 9, used or not):
+//       s0 s1 (sun cone)  l0 l1 (light select, alias)  l2 (face)  l3 l4 (point)  b0 b1 (bounce)
+//     albedo = materials[mat].albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p)
+//     Sun NEE (no MIS; the sun disk is never added to escaped bounce rays):
+//       if any(sunRadiance > 0):
+//         l = sampleCone(sunDirection, sunCosAngle, s0, s1)
+//         if dot(l, ng) > 0 and dot(l, ns) > 0 and the ray (o, l) hits nothing (tMax TV_FAR):
+//           L += beta * albedo / pi * sunRadiance * dot(l, ns) / conePdf(sunCosAngle)
+//     Emissive NEE (MIS, power heuristic):
+//       if lightCount > 0:
+//         j = aliasSelect(l0, l1); v = light j's voxel, Le = emission[light j's material]
+//         if v != x and sampleVoxelLight(v, o, l2, l3, l4, q, nl, pdfArea):
+//           d = q - o; dist2 = dot(d, d); l = d / sqrt(dist2)
+//           cosL = -dot(l, nl); cosS = dot(l, ns)
+//           if cosL > 0 and dot(l, ng) > 0 and cosS > 0:
+//             pdfLight = luminance(Le) / lightTotalPower * pdfArea * dist2 / cosL
+//             trace (o, d) with tMax = 1 + 1e-3 (t in units of d); visible iff it hits voxel v
+//             if visible: L += beta * albedo / pi * Le * cosS / pdfLight
+//                                * misPower(pdfLight, cosS / pi)
+//     Bounce:
+//       wi = sampleCosineHemisphere(ns, b0, b1)
+//       if dot(wi, ng) <= 0: stop
+//       beta *= albedo
+//       trace (o, wi) with tMax TV_FAR (wi is unit, so t is a distance in voxels)
+//       miss            -> L += beta * skyRadiance(frame, wi); stop
+//       hit, face == 0  -> stop
+//       hit voxel y, face ny, material m2, Le2 = emission[m2]:
+//         nF = facingFaceCount(y, o); cosL = -dot(wi, ny); dist2 = t * t
+//         if luminance(Le2) > 0 and lightCount > 0 and nF > 0 and cosL > 0:
+//           pdfLight = luminance(Le2) / lightTotalPower * (1 / nF) * dist2 / cosL
+//           L += beta * Le2 * misPower(dot(wi, ns) / pi, pdfLight)
+//         x = y, ng = ny, mat = m2, sn = its stored normal, p = o + wi * t
+//   A sample with any non-finite or negative component is replaced by 0 (every return path,
+//   including the primary miss and the camera-inside case).
+//   maxBounces == 0 therefore shows only emission and the primary sky: no direct light.
+//
+// Consequences (tested): in a closed box whose walls all have albedo a and emission Le, every
+// pixel converges to Le * (1 + a + ... + a^maxBounces); a flat floor of albedo a under a
+// uniform sky S (no sun) gives exactly a * S for maxBounces >= 1.
+#include <cstdint>
+
+#include "core/math.hpp"
+#include "render/gpu_types.hpp"
+
+namespace tv::pt {
+
+inline constexpr float kPi = 3.14159265358979323846f;
+inline constexpr float kRayOffset = 1.0f / 64.0f; // voxels; > float ulp at coordinate 65536
+// Lateral inset of ray origins from voxel edges (offsetFromFace). Below 65536 a float step is
+// at most 1/128 voxel, so voxel + 1/128 and voxel + 1 - 1/128 are exactly representable.
+inline constexpr float kEdgeInset = 1.0f / 128.0f;
+inline constexpr uint32_t kRandomsPerBounce = 9;
+
+// PCG-RXS-M-XS 32-bit hash:
+//   state = v * 747796405u + 2891336453u
+//   word  = ((state >> ((state >> 28) + 4)) ^ state) * 277803737u
+//   return (word >> 22) ^ word
+uint32_t pcgHash(uint32_t v);
+
+struct Rng {
+    uint32_t state = 0;
+};
+// state = pcgHash(px ^ pcgHash(py ^ pcgHash(sampleIndex ^ pcgHash(seed))))
+Rng rngForSample(uint32_t px, uint32_t py, uint32_t sampleIndex, uint32_t seed);
+// state = state * 747796405u + 2891336453u; return float(pcgHash(state) >> 8) * 2^-24
+// (in [0, 1), exactly representable, identical on CPU and GPU).
+float rngNext(Rng& rng);
+
+// dot(c, (0.2126, 0.7152, 0.0722)), evaluated as ((r * 0.2126 + g * 0.7152) + b * 0.0722).
+float luminance(vec3 c);
+
+// Orthonormal basis around unit n (Duff et al. 2017, "Building an Orthonormal Basis,
+// Revisited"): sign = n.z >= 0 ? 1 : -1; a = -1 / (sign + n.z); b = n.x * n.y * a;
+// t = (1 + sign * n.x * n.x * a, sign * b, -sign * n.x); bt = (b, sign + n.y * n.y * a, -n.y).
+void orthonormalBasis(vec3 n, vec3& t, vec3& bt);
+
+// Cosine-weighted direction around unit n: r = sqrt(u0), phi = 2 pi u1,
+// local = (r cos phi, r sin phi, sqrt(max(0, 1 - u0))); returns normalize(t*x + bt*y + n*z).
+// pdf = dot(dir, n) / pi.
+vec3 sampleCosineHemisphere(vec3 n, float u0, float u1);
+
+// Uniform direction in the cone of half-angle acos(cosMax) around unit axis:
+// cosT = 1 - u0 * (1 - cosMax), sinT = sqrt(max(0, (1 - cosT) * (1 + cosT))), phi = 2 pi u1
+// (the factored form keeps sin^2 accurate for small cones);
+// returns normalize(t * (sinT cos phi) + bt * (sinT sin phi) + axis * cosT).
+vec3 sampleCone(vec3 axis, float cosMax, float u0, float u1);
+// 1 / (2 pi (1 - cosMax)).
+float conePdf(float cosMax);
+
+// Sky radiance (sun excluded) for unit d: d.y >= 0 -> mix(skyHorizon, skyZenith, sqrt(d.y));
+// d.y < 0 -> skyGround.
+vec3 skyRadiance(const FrameUniforms& frame, vec3 d);
+// Seen by a primary ray that misses: skyRadiance + (dot(d, sunDirection) >= sunCosAngle ?
+// sunRadiance : 0).
+vec3 primaryMissRadiance(const FrameUniforms& frame, vec3 d);
+
+// Power heuristic a^2 / (a^2 + b^2) (0 if both are 0).
+float misPower(float a, float b);
+
+// Shading normal: the decoded stored normal (voxel::decodeNormal, normalized) if stored != 0
+// and dot(it, faceNormal) > 0; otherwise the face normal.
+vec3 shadingNormal(uint16_t storedNormal, ivec3 faceNormal);
+
+// Ray origin leaving voxel `voxel` through face `faceNormal` near `hitPoint`: the face's axis
+// coordinate is the face plane (voxel[a] + (n[a] > 0 ? 1 : 0)) + n[a] * kRayOffset; the other
+// two coordinates are hitPoint's clamped to [voxel + kEdgeInset, voxel + 1 - kEdgeInset], so
+// float error in hitPoint can never place the origin in the neighbouring column (which may be
+// solid at a corner).
+vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint);
+
+// Faces of the unit cube at `voxel` that face point p (p strictly outside the cube's slab on
+// that axis): for each axis a (x, y, z order), p[a] < voxel[a] -> face -a, p[a] > voxel[a] + 1
+// -> face +a. Returns the count (0..3) and writes the normals to faces[0..count).
+uint32_t facingFaces(ivec3 voxel, vec3 p, ivec3 faces[3]);
+inline uint32_t facingFaceCount(ivec3 voxel, vec3 p) {
+    ivec3 f[3];
+    return facingFaces(voxel, p, f);
+}
+
+// Samples a point on the facing faces of `voxel` seen from p: face k = min(uint(u0 * count),
+// count - 1) of facingFaces; on that face the two other axes are voxel + (u1, u2) (first the
+// lower-numbered axis); the face axis is the face plane. pdfArea = 1 / count (faces have unit
+// area). Returns false (outputs untouched) when count == 0.
+bool sampleVoxelLight(ivec3 voxel, vec3 p, float u0, float u1, float u2, vec3& point,
+                      ivec3& normal, float& pdfArea);
+
+// i = min(uint(u0 * count), count - 1); return u1 < lights[i].aliasProb ? i : lights[i].aliasIndex.
+// (u0 has 24 bits, so with more than 2^24 lights not every column is reachable; the light list
+// is per scene until M8 sectors split it.)
+uint32_t aliasSelect(const GpuLight* lights, uint32_t count, float u0, float u1);
+
+// Light voxel and material of a list entry.
+ivec3 lightVoxel(const GpuLight& light);
+uint16_t lightMaterial(const GpuLight& light);
+
+} // namespace tv::pt

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -19,7 +20,42 @@ constexpr int32_t kCentre = 32768;           // half of the rootLevel 8 extent (
 constexpr int32_t kTerrainBaseY = 30000;     // bottom of the terrain region
 constexpr float kVoxelMeters = 0.0025f;
 constexpr uint32_t kSphereCount = 64;
+constexpr int32_t kRoomBaseY = 30000;        // bottom of the box and furnace interior
+constexpr int32_t kWallThickness = 2;        // box and furnace walls
 constexpr float kTerrainCameraPitch = -1.04719755f; // -60 degrees
+constexpr int32_t kFloorBaseY = 30000;       // lights scene: floor slab bottom
+constexpr int32_t kFloorThickness = 2;
+constexpr float kLightsCameraPitch = -0.61086524f; // -35 degrees
+
+// Writes `material` (no stored normal) over [minCorner, maxExclusive).
+void fillRegion(voxel::VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, uint16_t material) {
+    voxel::VoxelAttr attr;
+    attr.material = material;
+    tree.fillBox(minCorner, maxExclusive, attr);
+}
+
+// Writes a closed shell `thickness` voxels thick around [minCorner, maxExclusive) (the box's
+// outer boundary) as six disjoint slabs; the inside stays empty. It renders exactly like a
+// solid box (the inside can never be seen) at a cost proportional to the surface.
+void fillShell(voxel::VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, int32_t thickness,
+               uint16_t material) {
+    const ivec3 innerMin = minCorner + ivec3(thickness);
+    const ivec3 innerMax = maxExclusive - ivec3(thickness);
+    if (innerMin.x >= innerMax.x || innerMin.y >= innerMax.y || innerMin.z >= innerMax.z) {
+        fillRegion(tree, minCorner, maxExclusive, material); // too thin to hollow
+        return;
+    }
+    fillRegion(tree, minCorner, ivec3(innerMin.x, maxExclusive.y, maxExclusive.z), material);
+    fillRegion(tree, ivec3(innerMax.x, minCorner.y, minCorner.z), maxExclusive, material);
+    fillRegion(tree, ivec3(innerMin.x, minCorner.y, minCorner.z),
+               ivec3(innerMax.x, innerMin.y, maxExclusive.z), material);
+    fillRegion(tree, ivec3(innerMin.x, innerMax.y, minCorner.z),
+               ivec3(innerMax.x, maxExclusive.y, maxExclusive.z), material);
+    fillRegion(tree, ivec3(innerMin.x, innerMin.y, minCorner.z),
+               ivec3(innerMax.x, innerMax.y, innerMin.z), material);
+    fillRegion(tree, ivec3(innerMin.x, innerMin.y, innerMax.z),
+               ivec3(innerMax.x, innerMax.y, maxExclusive.z), material);
+}
 
 // Camera looking at `target` from `position`: yaw/pitch are taken from the vector between them
 // (forward = (cos p sin y, sin p, cos p cos y), see render/camera.hpp).
@@ -44,6 +80,19 @@ Camera terrainCamera(ivec3 minCorner, uint32_t size) {
     return camera;
 }
 
+// Box and furnace default view (see scenes.hpp): interior centre in x and y, a quarter of the
+// interior depth in front of the -z wall, looking along +z.
+Camera roomCamera(ivec3 interiorMin, uint32_t size) {
+    const float s = static_cast<float>(size);
+    Camera camera;
+    camera.position = vec3(static_cast<float>(interiorMin.x) + 0.5f * s,
+                           static_cast<float>(interiorMin.y) + 0.5f * s,
+                           static_cast<float>(interiorMin.z) + 0.25f * s);
+    camera.yaw = 0.0f;
+    camera.pitch = 0.0f;
+    return camera;
+}
+
 // Blob and sphere default view: above and in front of the box (-z side), looking at its centre
 // about 33 degrees down.
 Camera boxCamera(ivec3 minCorner, ivec3 maxExclusive) {
@@ -51,6 +100,28 @@ Camera boxCamera(ivec3 minCorner, ivec3 maxExclusive) {
     const float s = static_cast<float>(maxExclusive.z - minCorner.z);
     const vec3 position = centre + vec3(0.0f, 0.78f * s, -1.2f * s);
     return lookAt(position, centre);
+}
+
+// Lights default view (see scenes.hpp): centre x, 0.45 * size above the floor top, 0.15 * size
+// in front of its -z edge, yaw 0, pitch -35 degrees.
+Camera lightsCamera(ivec3 floorMin, uint32_t size) {
+    const float s = static_cast<float>(size);
+    Camera camera;
+    camera.position = vec3(static_cast<float>(kCentre),
+                           static_cast<float>(floorMin.y + kFloorThickness) + 0.45f * s,
+                           static_cast<float>(floorMin.z) - 0.15f * s);
+    camera.yaw = 0.0f;
+    camera.pitch = kLightsCameraPitch;
+    return camera;
+}
+
+// Stored normal of the lights floor at (x, z) voxels from its corner:
+// normalize(0.35 sin(2 pi x / 64), 1, 0.35 cos(2 pi z / 64)).
+uint16_t lightsFloorNormal(int32_t x, int32_t z) {
+    const double tau = 6.28318530717958647692;
+    const vec3 n(static_cast<float>(0.35 * std::sin(tau * x / 64.0)), 1.0f,
+                 static_cast<float>(0.35 * std::cos(tau * z / 64.0)));
+    return voxel::encodeNormal(normalize(n));
 }
 
 } // namespace
@@ -70,6 +141,18 @@ bool parseSceneKind(const char* name, SceneKind& out) {
         out = SceneKind::Spheres;
         return true;
     }
+    if (std::strcmp(name, "box") == 0) {
+        out = SceneKind::Box;
+        return true;
+    }
+    if (std::strcmp(name, "furnace") == 0) {
+        out = SceneKind::Furnace;
+        return true;
+    }
+    if (std::strcmp(name, "lights") == 0) {
+        out = SceneKind::Lights;
+        return true;
+    }
     return false;
 }
 
@@ -78,6 +161,9 @@ const char* sceneKindName(SceneKind kind) {
     case SceneKind::Terrain: return "terrain";
     case SceneKind::Blobs: return "blobs";
     case SceneKind::Spheres: return "spheres";
+    case SceneKind::Box: return "box";
+    case SceneKind::Furnace: return "furnace";
+    case SceneKind::Lights: return "lights";
     }
     return "unknown";
 }
@@ -128,6 +214,113 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size) {
         std::snprintf(text, sizeof text, "blobs %ux%ux%u (%.2f m)", size, size / 2, size,
                       static_cast<double>(meters));
         info.defaultCamera = boxCamera(minCorner, maxExclusive);
+        break;
+    }
+    case SceneKind::Box:
+    case SceneKind::Furnace: {
+        // Interior size^3 with walls 2 voxels thick on all six sides (see scenes.hpp). All
+        // products are integer (floor of the fractions in the header).
+        const ivec3 interiorMin(kCentre - half, kRoomBaseY, kCentre - half);
+        const ivec3 interiorMax = interiorMin + ivec3(s);
+        const ivec3 outerMin = interiorMin - ivec3(kWallThickness);
+        const ivec3 outerMax = interiorMax + ivec3(kWallThickness);
+        const bool furnace = kind == SceneKind::Furnace;
+
+        // Walls as six disjoint slabs covering the shell (work and memory proportional to the
+        // wall area). The -x and +x walls are red and green in the box, furnace everywhere in
+        // the furnace.
+        const uint16_t wall = furnace ? kFurnace : kWhite;
+        fillRegion(tree, ivec3(outerMin.x, outerMin.y, outerMin.z),
+                   ivec3(interiorMin.x, outerMax.y, outerMax.z), furnace ? kFurnace : kRed);
+        fillRegion(tree, ivec3(interiorMax.x, outerMin.y, outerMin.z), outerMax,
+                   furnace ? kFurnace : kGreen);
+        fillRegion(tree, ivec3(interiorMin.x, outerMin.y, outerMin.z),
+                   ivec3(interiorMax.x, interiorMin.y, outerMax.z), wall); // floor
+        fillRegion(tree, ivec3(interiorMin.x, interiorMax.y, outerMin.z),
+                   ivec3(interiorMax.x, outerMax.y, outerMax.z), wall);    // ceiling
+        fillRegion(tree, ivec3(interiorMin.x, interiorMin.y, outerMin.z),
+                   ivec3(interiorMax.x, interiorMax.y, interiorMin.z), wall); // -z wall
+        fillRegion(tree, ivec3(interiorMin.x, interiorMin.y, interiorMax.z),
+                   ivec3(interiorMax.x, interiorMax.y, outerMax.z), wall);    // +z wall
+
+        if (!furnace) {
+            // Lamp panel: size/4 square, centred in x and z, in the inner layer of the ceiling.
+            const int32_t panel = s / 4;
+            const int32_t offset = (s - panel) / 2;
+            const int32_t lampY = interiorMax.y;
+            fillRegion(tree, ivec3(interiorMin.x + offset, lampY, interiorMin.z + offset),
+                       ivec3(interiorMin.x + offset + panel, lampY + 1,
+                             interiorMin.z + offset + panel),
+                       kLamp);
+
+            // Two white blocks on the floor, as hollow shells (2 thick, like the walls).
+            const int32_t cube = (s * 3) / 10;   // 0.3 * size
+            const int32_t cubeX = (s * 3) / 20;  // 0.15 * size
+            const int32_t cubeZ = (s * 11) / 20; // 0.55 * size
+            fillShell(tree, ivec3(interiorMin.x + cubeX, interiorMin.y, interiorMin.z + cubeZ),
+                      ivec3(interiorMin.x + cubeX + cube, interiorMin.y + cube,
+                            interiorMin.z + cubeZ + cube),
+                      kWallThickness, kWhite);
+            const int32_t boxX = (s * 11) / 20; // 0.55 * size
+            const int32_t boxZ = (s * 2) / 5;   // 0.4 * size
+            fillShell(tree, ivec3(interiorMin.x + boxX, interiorMin.y, interiorMin.z + boxZ),
+                      ivec3(interiorMin.x + boxX + cube, interiorMin.y + (s * 3) / 5,
+                            interiorMin.z + boxZ + cube),
+                      kWallThickness, kWhite);
+        }
+        if (furnace) {
+            std::snprintf(text, sizeof text, "furnace %u^3 interior, albedo 0.5 (%.2f m)", size,
+                          static_cast<double>(meters));
+        } else {
+            std::snprintf(text, sizeof text, "box %u^3 room, lamp ceiling (%.2f m)", size,
+                          static_cast<double>(meters));
+        }
+        info.defaultCamera = roomCamera(interiorMin, size);
+        break;
+    }
+    case SceneKind::Lights: {
+        // Floor slab of kWhite with stored tilted normals, written brick by brick.
+        const ivec3 floorMin(kCentre - half, kFloorBaseY, kCentre - half);
+        const ivec3 floorMax(floorMin.x + s, kFloorBaseY + kFloorThickness, floorMin.z + s);
+        tree.buildRegion(floorMin, floorMax, [&](ivec3 origin, uint64_t& mask,
+                                                 voxel::VoxelAttr* attrs) {
+            mask = 0;
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < 64; ++i) {
+                const ivec3 p = origin + voxel::childCoord(i);
+                if (p.x < floorMin.x || p.x >= floorMax.x || p.y < floorMin.y ||
+                    p.y >= floorMax.y || p.z < floorMin.z || p.z >= floorMax.z)
+                    continue;
+                mask |= uint64_t{1} << i;
+                attrs[n++] = voxel::VoxelAttr{kWhite, lightsFloorNormal(p.x - floorMin.x,
+                                                                        p.z - floorMin.z)};
+            }
+        });
+
+        // Pillar on the floor centre: size/16 square, 0.4 * size tall (stone).
+        const int32_t floorTop = floorMax.y;
+        const int32_t pillar = s / 16;
+        const int32_t pillarX = floorMin.x + (s - pillar) / 2;
+        const int32_t pillarZ = floorMin.z + (s - pillar) / 2;
+        fillRegion(tree, ivec3(pillarX, floorTop, pillarZ),
+                   ivec3(pillarX + pillar, floorTop + (s * 2) / 5, pillarZ + pillar), kStone);
+
+        // Floating 4-voxel emitters, lower corner 0.12 * size above the floor top. Fractions
+        // of the floor are floor(size * num / den) from the corner.
+        const int32_t emitterY = floorTop + (s * 3) / 25;
+        const auto emitter = [&](int32_t numX, int32_t numZ, uint16_t material) {
+            const int32_t x = floorMin.x + (s * numX) / 100;
+            const int32_t z = floorMin.z + (s * numZ) / 100;
+            fillRegion(tree, ivec3(x, emitterY, z), ivec3(x + 4, emitterY + 4, z + 4), material);
+        };
+        emitter(25, 30, kLamp);
+        emitter(70, 35, kLampBlue);
+        emitter(30, 70, kLampDim);
+        emitter(75, 75, kLampDim);
+
+        std::snprintf(text, sizeof text, "lights %ux%u floor, pillar, 4 emitters (%.2f m)", size,
+                      size, static_cast<double>(meters));
+        info.defaultCamera = lightsCamera(floorMin, size);
         break;
     }
     case SceneKind::Spheres: {

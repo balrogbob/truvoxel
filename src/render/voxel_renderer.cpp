@@ -1,7 +1,9 @@
 #include "render/voxel_renderer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "core/log.hpp"
 #include "gpu/bindless.hpp"
@@ -9,6 +11,9 @@
 #include "gpu/memory.hpp"
 #include "gpu/pipelines.hpp"
 #include "gpu/resources.hpp"
+#include "gpu/upload.hpp"
+#include "render/path_reference.hpp"
+#include "render/pt_common.hpp"
 #include "render/voxel_scene.hpp"
 
 namespace tv {
@@ -17,6 +22,11 @@ namespace {
 constexpr uint32_t kGroupSize = 8;           // must match local_size in primary.comp / shade.comp
 constexpr uint64_t kMinHashCapacity = 1024;  // slots (uint64 each)
 constexpr uint32_t kMaxHashEpoch = 65535;    // epochs are 16 bits in a hash slot (see hashSlotValue)
+constexpr uint64_t kAccumTexelBytes = 16;    // vec4 per pixel (rgb sum, w luminance^2 sum)
+constexpr uint32_t kMaxPathBounces = 8;      // FrameUniforms::maxBounces limit
+constexpr double kSunRadiusMin = 0.002;      // radians; sun disk limits of PathTraceSettings
+constexpr double kSunRadiusMax = 0.2;
+constexpr double kPiDouble = 3.14159265358979323846;
 
 uint32_t dispatchCount(uint32_t size) {
     return (size + kGroupSize - 1) / kGroupSize;
@@ -40,6 +50,18 @@ void requireStorageFormat(VkPhysicalDevice physical, VkFormat format, const char
                  "STORAGE_WRITE_WITHOUT_FORMAT on this device (optimal tiling features 0x%llx); "
                  "the voxel passes cannot run",
                  name, static_cast<unsigned long long>(properties3.optimalTilingFeatures));
+}
+
+// True when the image the path tracer produces is the same for both frames' uniforms (camera,
+// sun, sky, bounces and seed; the per-frame fields such as frameIndex and time are excluded).
+bool sameAccumulationKey(const FrameUniforms& a, const FrameUniforms& b) {
+    return a.cameraPosition == b.cameraPosition && a.cameraRight == b.cameraRight &&
+           a.cameraUp == b.cameraUp && a.cameraForward == b.cameraForward &&
+           a.tanHalfFovY == b.tanHalfFovY && a.aspect == b.aspect && a.width == b.width &&
+           a.height == b.height && a.sunDirection == b.sunDirection &&
+           a.sunRadiance == b.sunRadiance && a.sunCosAngle == b.sunCosAngle &&
+           a.skyZenith == b.skyZenith && a.skyHorizon == b.skyHorizon &&
+           a.skyGround == b.skyGround && a.maxBounces == b.maxBounces && a.seed == b.seed;
 }
 
 FrameStats readMapped(const void* mapped) {
@@ -84,6 +106,10 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     shadeDesc.shader = "shade.comp";
     m_shade = pipelines.createCompute(shadeDesc);
 
+    ComputePipelineDesc pathTraceDesc;
+    pathTraceDesc.shader = "pathtrace.comp";
+    m_pathTrace = pipelines.createCompute(pathTraceDesc);
+
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
         BufferDesc uniformsDesc;
@@ -117,6 +143,7 @@ VoxelRenderer::~VoxelRenderer() {
     }
     destroyBuffer(m_context, m_allocator, m_hashSet);
     destroyBuffer(m_context, m_allocator, m_stats);
+    destroyBuffer(m_context, m_allocator, m_accum);
 }
 
 void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
@@ -205,6 +232,67 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.extent = scene.extent();
     uniforms.hashEpoch = hashEpoch;
     uniforms.exposure = params.exposure;
+
+    // Path tracer inputs. sunCosAngle is stored as float and the cone solid angle is taken
+    // from that same float (see pt inputs in voxel_renderer.hpp), so the GPU and CPU agree.
+    const PathTraceSettings& pt = params.pathTrace;
+    const double sunRadius = std::clamp(static_cast<double>(pt.sunAngularRadius), kSunRadiusMin,
+                                        kSunRadiusMax);
+    uniforms.sunCosAngle = static_cast<float>(std::cos(sunRadius));
+    const double oneMinusCos = 1.0 - static_cast<double>(uniforms.sunCosAngle);
+    uniforms.sunRadiance =
+        pt.sunIrradiance / static_cast<float>(2.0 * kPiDouble * oneMinusCos);
+    uniforms.skyZenith = pt.skyZenith;
+    uniforms.skyHorizon = pt.skyHorizon;
+    uniforms.skyGround = pt.skyGround;
+    uniforms.maxBounces = std::min(pt.maxBounces, kMaxPathBounces);
+    uniforms.seed = pt.seed;
+    uniforms.lightCount = scene.lightCount();
+    uniforms.lightTotalPower = scene.lightTotalPower();
+
+    // Accumulation (path traced view only). The buffer is recreated at a new render size (old
+    // one deferred); any change to the image restarts it, so n = 0 and this frame overwrites.
+    const bool pathTraced = params.view == DebugView::PathTraced;
+    bool reset = false;   // this frame overwrites the accumulation (kPtResetAccum)
+    uint32_t sampleIndex = 0;
+    uint32_t samplesAfter = 0;
+    float invSampleCount = 1.0f;
+    bool trace = false;   // this frame adds one sample per pixel (kPtTraceSample)
+    if (pathTraced) {
+        bool recreated = false;
+        if (!m_accum || width != m_accumWidth || height != m_accumHeight) {
+            if (m_accum) {
+                Buffer old = m_accum;
+                m_deletions.push(m_frameNumber,
+                                 [context = &m_context, allocator = &m_allocator, old]() mutable {
+                                     destroyBuffer(*context, *allocator, old);
+                                 });
+                m_accum = Buffer{};
+            }
+            BufferDesc desc;
+            desc.size = static_cast<VkDeviceSize>(static_cast<uint64_t>(width) * height *
+                                                  kAccumTexelBytes);
+            desc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            desc.memory = MemoryUsage::GpuOnly;
+            desc.name = "voxel path accumulation";
+            m_accum = createBuffer(m_context, m_allocator, desc);
+            m_accumWidth = width;
+            m_accumHeight = height;
+            recreated = true;
+        }
+        reset = recreated || !m_lastPathTraced || !sameAccumulationKey(uniforms, m_accumKey) ||
+                scene.generation() != m_accumGeneration;
+        if (reset) m_accumSamples = 0;
+
+        trace = pt.maxSamples == 0 || m_accumSamples < pt.maxSamples;
+        sampleIndex = m_accumSamples;
+        samplesAfter = trace ? m_accumSamples + 1 : m_accumSamples;
+        invSampleCount = 1.0f / static_cast<float>(std::max<uint32_t>(samplesAfter, 1));
+        m_accumSamples = samplesAfter;
+        m_accumKey = uniforms;
+        m_accumGeneration = scene.generation();
+    }
+
     std::memcpy(slot.uniforms.mapped(), &uniforms, sizeof uniforms);
     m_lastUniforms = uniforms;
 
@@ -227,10 +315,19 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     visDesc.height = height;
     const ImageHandle visibility = graph.createImage("visibility", visDesc);
 
+    BufferHandle accumH{};
+    if (pathTraced) {
+        accumH = graph.importBuffer("voxel_accum", m_accum.handle, m_accum.size, m_accum.address,
+                                    Access::ComputeWrite, Access::ComputeWrite);
+    }
+
     BindlessHeap& heap = m_heap;
     PipelineManager& pipelines = m_pipelines;
     const PipelineHandle primary = m_primary;
     const PipelineHandle shade = m_shade;
+    const PipelineHandle pathTrace = m_pathTrace;
+    const VkDeviceAddress lightsAddr = scene.lights();
+    const uint32_t flags = (trace ? kPtTraceSample : 0u) | (reset ? kPtResetAccum : 0u);
 
     if (counting) {
         graph.addPass(
@@ -275,27 +372,61 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
         });
 
-    graph.addPass(
-        "shade",
-        [&](PassBuilder& pass) {
-            pass.use(visibility, Access::ComputeRead);
-            pass.use(hdr, Access::ComputeWrite);
-        },
-        [&heap, &pipelines, shade, visibility, hdr, frameAddr, materialsAddr, width,
-         height](PassContext& ctx) {
-            VkCommandBuffer cmd = ctx.cmd();
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(shade));
-            heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (!pathTraced) {
+        graph.addPass(
+            "shade",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(hdr, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, shade, visibility, hdr, frameAddr, materialsAddr, width,
+             height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(shade));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
-            ShadePush push{};
-            push.frame = frameAddr;
-            push.materials = materialsAddr;
-            push.visibility = ctx.storageIndex(visibility);
-            push.output = ctx.storageIndex(hdr);
-            heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+                ShadePush push{};
+                push.frame = frameAddr;
+                push.materials = materialsAddr;
+                push.visibility = ctx.storageIndex(visibility);
+                push.output = ctx.storageIndex(hdr);
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
-            vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
-        });
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    } else {
+        graph.addPass(
+            "pathtrace",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(accumH, Access::ComputeWrite);
+                pass.use(hdr, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, pathTrace, visibility, hdr, accumH, frameAddr, nodesAddr,
+             attrsAddr, materialsAddr, lightsAddr, rootLevel, flags, sampleIndex, invSampleCount,
+             width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pathTrace));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+
+                PathTracePush push{};
+                push.frame = frameAddr;
+                push.nodes = nodesAddr;
+                push.attrs = attrsAddr;
+                push.materials = materialsAddr;
+                push.lights = lightsAddr;
+                push.accum = ctx.address(accumH);
+                push.visibility = ctx.storageIndex(visibility);
+                push.output = ctx.storageIndex(hdr);
+                push.rootLevel = rootLevel;
+                push.flags = flags;
+                push.sampleIndex = sampleIndex;
+                push.invSampleCount = invSampleCount;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
 
     if (counting) {
         const VkBuffer readback = slot.statsReadback.handle;
@@ -334,7 +465,29 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             });
     }
 
+    m_lastPathTraced = pathTraced;
     return visibility;
+}
+
+void VoxelRenderer::readAccumulationNow(Uploader& uploader, PtImage& out) const {
+    TV_ASSERT(m_accum, "readAccumulationNow: no accumulation buffer (no path traced frame yet)");
+    const uint32_t n = std::max<uint32_t>(m_accumSamples, 1);
+    const uint64_t count = static_cast<uint64_t>(m_accumWidth) * m_accumHeight;
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(count * kAccumTexelBytes);
+    std::vector<float> texels(static_cast<size_t>(count) * 4);
+    uploader.download(m_accum, 0, texels.data(), bytes);
+
+    const float inv = 1.0f / static_cast<float>(n);
+    out.width = m_accumWidth;
+    out.height = m_accumHeight;
+    out.samples = n;
+    out.mean.resize(static_cast<size_t>(count));
+    out.lumSecondMoment.resize(static_cast<size_t>(count));
+    for (size_t i = 0; i < out.mean.size(); ++i) {
+        const float* t = &texels[i * 4];
+        out.mean[i] = vec3(t[0], t[1], t[2]) * inv;
+        out.lumSecondMoment[i] = t[3] * inv;
+    }
 }
 
 VoxelFrameStats VoxelRenderer::readStatsNow() const {

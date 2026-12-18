@@ -1,0 +1,188 @@
+#version 460
+
+// GPU path tracer (M4): one sample per pixel per frame, following the estimator written step by
+// step in src/render/pt_common.hpp. The first hit comes from the visibility buffer written by
+// primary.comp; the bounces trace through the same voxel DDA (voxel_traverse.glsl). The
+// accumulation (rgb = sum of samples, w = sum of luminance^2) is updated only on sample frames.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/gpu_types.glsl"
+#include "common/camera.glsl"
+#include "common/voxel_traverse.glsl"
+#include "common/pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::PathTracePush in src/render/gpu_types.hpp (80 bytes, scalar layout).
+// The field is named outImage because `output` is a reserved word in GLSL.
+layout(push_constant, scalar) uniform PathTracePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t lights;     // TvLight[lightCount]
+    uint64_t accum;      // vec4[width * height]
+    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
+    uint outImage;       // storage image index (R16G16B16A16_SFLOAT, written)
+    uint rootLevel;
+    uint flags;          // TV_PT_TRACE_SAMPLE | TV_PT_RESET_ACCUM
+    uint sampleIndex;
+    float invSampleCount;
+    uint reserved[2];
+} pc;
+
+const float kPi = 3.14159265358979323846;
+
+// Traces one ray through the scene (tMax in units of dir; TV_FAR means unbounded).
+TvHit traceScene(vec3 origin, vec3 dir, float tMax) {
+    return tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), pc.rootLevel, origin, dir, tMax);
+}
+
+// One path sample for the pixel whose first hit is `vis` (hit flag set or a miss), with the
+// primary ray direction dir0. Returns the unclamped radiance estimate.
+vec3 estimate(uvec2 pixel, TvFrameUniforms f, vec3 dir0, uvec4 vis) {
+    if (!tvVisHit(vis)) {
+        return tvPrimaryMissRadiance(f, normalize(dir0));
+    }
+    // face == 0: the camera starts inside a solid voxel.
+    ivec3 ngi = tvVisNormal(vis);
+    if (ngi == ivec3(0)) {
+        return vec3(0.0);
+    }
+
+    TvRng rng = tvRngForSample(pixel.x, pixel.y, pc.sampleIndex, f.seed);
+    ivec3 x = tvVisVoxel(vis);
+    uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
+    uint sn = tvVisStoredNormal(vis);
+    precise float t = tvVisT(vis);
+    precise vec3 p = f.cameraPosition + dir0 * t;
+
+    vec3 L = TvMaterialRef(pc.materials).m[mat].emission;   // light seen directly
+    vec3 beta = vec3(1.0);
+
+    for (uint depth = 1u; depth <= f.maxBounces; ++depth) {
+        // Exactly 9 numbers per bounce, in this order, used or not.
+        float u[9];
+        for (int k = 0; k < 9; ++k) {
+            u[k] = tvRngNext(rng);
+        }
+
+        const vec3 albedo = TvMaterialRef(pc.materials).m[mat].albedo;
+        const vec3 ns = tvShadingNormal(sn, ngi);
+        precise vec3 o = tvOffsetFromFace(x, ngi, p);
+        const vec3 ng = vec3(ngi);
+
+        // Sun next-event estimation (no MIS).
+        if (any(greaterThan(f.sunRadiance, vec3(0.0)))) {
+            precise vec3 l = tvSampleCone(f.sunDirection, f.sunCosAngle, u[0], u[1]);
+            if (dot(l, ng) > 0.0 && dot(l, ns) > 0.0 && !traceScene(o, l, TV_FAR).hit) {
+                L += beta * albedo / kPi * f.sunRadiance * dot(l, ns) / tvConePdf(f.sunCosAngle);
+            }
+        }
+
+        // Emissive-voxel next-event estimation (MIS, power heuristic).
+        if (f.lightCount > 0u) {
+            const uint j = tvAliasSelect(TvLightRef(pc.lights), f.lightCount, u[2], u[3]);
+            const TvLight light = TvLightRef(pc.lights).l[j];
+            const ivec3 v = tvLightVoxel(light);
+            const vec3 Le = TvMaterialRef(pc.materials).m[tvLightMaterial(light)].emission;
+            precise vec3 q;
+            ivec3 nl;
+            float pdfArea;
+            if (v != x && tvSampleVoxelLight(v, o, u[4], u[5], u[6], q, nl, pdfArea)) {
+                precise vec3 d = q - o;
+                const float dist2 = dot(d, d);
+                precise vec3 ld = d / sqrt(dist2);
+                const float cosL = -dot(ld, vec3(nl));
+                const float cosS = dot(ld, ns);
+                if (cosL > 0.0 && dot(ld, ng) > 0.0 && cosS > 0.0) {
+                    const float pdfLight = tvLuminance(Le) / f.lightTotalPower * pdfArea * dist2 / cosL;
+                    const TvHit sh = traceScene(o, d, 1.0 + 1e-3);
+                    if (sh.hit && sh.voxel == v) {
+                        L += beta * albedo / kPi * Le * cosS / pdfLight
+                             * tvMisPower(pdfLight, cosS / kPi);
+                    }
+                }
+            }
+        }
+
+        // Bounce.
+        precise vec3 wi = tvSampleCosineHemisphere(ns, u[7], u[8]);
+        if (dot(wi, ng) <= 0.0) {
+            break;
+        }
+        beta *= albedo;
+        const TvHit hit = traceScene(o, wi, TV_FAR);
+        if (!hit.hit) {
+            L += beta * tvSkyRadiance(f, wi);
+            break;
+        }
+        if (hit.normal == ivec3(0)) {   // start inside a solid voxel
+            break;
+        }
+
+        // Light reached by the bounce ray, with MIS against the light-selection pdf.
+        const uint m2 = min(hit.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+        const vec3 Le2 = TvMaterialRef(pc.materials).m[m2].emission;
+        const float nF = float(tvFacingFaceCount(hit.voxel, o));
+        const float cosLb = -dot(wi, vec3(hit.normal));
+        const float dist2 = hit.t * hit.t;
+        if (tvLuminance(Le2) > 0.0 && f.lightCount > 0u && nF > 0.0 && cosLb > 0.0) {
+            const float pdfLight = tvLuminance(Le2) / f.lightTotalPower * (1.0 / nF) * dist2 / cosLb;
+            L += beta * Le2 * tvMisPower(dot(wi, ns) / kPi, pdfLight);
+        }
+
+        x = hit.voxel;
+        ngi = hit.normal;
+        mat = m2;
+        sn = hit.attr >> 16;
+        p = o + wi * hit.t;
+    }
+
+    return L;
+}
+
+// A sample with any non-finite or negative component is replaced by 0 (pt_common.hpp). Applied
+// here, in main, so it covers every return path of estimate().
+vec3 sanitize(vec3 L) {
+    if (!(tvIsFinite(L.x) && tvIsFinite(L.y) && tvIsFinite(L.z)) ||
+        L.x < 0.0 || L.y < 0.0 || L.z < 0.0) {
+        return vec3(0.0);
+    }
+    return L;
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= f.width || pixel.y >= f.height) {
+        return;
+    }
+    const uint i = pixel.y * f.width + pixel.x;
+
+    const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
+
+    vec4 acc;
+    if ((pc.flags & TV_PT_TRACE_SAMPLE) != 0u) {
+        vec3 origin;
+        vec3 dir0;
+        tvCameraRay(f, pixel, origin, dir0);
+        const vec3 L = sanitize(estimate(pixel, f, dir0, vis));
+        const float lum = tvLuminance(L);
+        const vec4 prior = (pc.flags & TV_PT_RESET_ACCUM) != 0u
+                               ? vec4(0.0)
+                               : TvAccumRef(pc.accum).v[i];
+        acc = prior + vec4(L, lum * lum);
+        TvAccumRef(pc.accum).v[i] = acc;
+    } else {
+        acc = TvAccumRef(pc.accum).v[i];
+    }
+
+    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(acc.rgb * pc.invSampleCount, 1.0));
+}

@@ -1,0 +1,213 @@
+#include "render/path_reference.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <thread>
+#include <vector>
+
+#include "core/log.hpp"
+#include "render/camera.hpp"
+#include "render/light_list.hpp"
+#include "render/pt_common.hpp"
+#include "voxel/raycast.hpp"
+#include "voxel/tree.hpp"
+
+namespace tv {
+
+namespace {
+
+// Length of bounce and sun rays (TV_FAR in shaders/common/gpu_types.glsl).
+constexpr float kTFar = 3.0e38f;
+constexpr float kInf = std::numeric_limits<float>::infinity();
+// Emissive NEE shadow ray: t is in units of d, so this stops just short of the light face.
+constexpr float kLightRayTMax = 1.0f + 1e-3f;
+
+bool finiteNonNegative(vec3 c) {
+    const auto ok = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+    return ok(c.x) && ok(c.y) && ok(c.z);
+}
+
+bool anyPositive(vec3 c) { return c.x > 0.0f || c.y > 0.0f || c.z > 0.0f; }
+
+// One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
+vec3 traceUnchecked(const voxel::VoxelTree& tree,
+                    std::span<const GpuMaterial, kMaxMaterials> materials,
+                    const LightList& lights, const FrameUniforms& frame, uint32_t px,
+                    uint32_t py, uint32_t sampleIndex) {
+    pt::Rng rng = pt::rngForSample(px, py, sampleIndex, frame.seed);
+    const voxel::Ray primary = cameraRay(frame, px, py);
+    const voxel::RayHit first = voxel::raycast(tree, primary, kInf);
+    if (!first.hit)
+        return pt::primaryMissRadiance(frame, normalize(primary.direction));
+    if (first.normal == ivec3{}) // camera inside a solid voxel
+        return vec3{};
+
+    const vec3 dir0 = primary.direction;
+    ivec3 x = first.voxel;
+    ivec3 ng = first.normal;
+    uint16_t mat = first.attr.material;
+    uint16_t sn = first.attr.normal;
+    vec3 p = primary.origin + dir0 * first.t;
+
+    vec3 L = materials[mat].emission; // light seen directly
+    vec3 beta{1.0f};
+    const uint32_t lightCount = uint32_t(lights.lights.size());
+
+    for (uint32_t depth = 1; depth <= frame.maxBounces; ++depth) {
+        // Always draw all nine numbers, used or not, so the stream does not depend on the path.
+        const float s0 = pt::rngNext(rng);
+        const float s1 = pt::rngNext(rng);
+        const float l0 = pt::rngNext(rng);
+        const float l1 = pt::rngNext(rng);
+        const float l2 = pt::rngNext(rng);
+        const float l3 = pt::rngNext(rng);
+        const float l4 = pt::rngNext(rng);
+        const float b0 = pt::rngNext(rng);
+        const float b1 = pt::rngNext(rng);
+
+        const vec3 albedo = materials[mat].albedo;
+        const vec3 ns = pt::shadingNormal(sn, ng);
+        const vec3 ngf(ng);
+        const vec3 o = pt::offsetFromFace(x, ng, p);
+
+        // Sun NEE (no MIS).
+        if (anyPositive(frame.sunRadiance)) {
+            const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
+            if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
+                const voxel::RayHit shadow = voxel::raycast(tree, {o, l}, kTFar);
+                if (!shadow.hit)
+                    L = L + beta * albedo / pt::kPi * frame.sunRadiance *
+                         (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+            }
+        }
+
+        // Emissive NEE with power-heuristic MIS against the bounce strategy.
+        if (lightCount > 0) {
+            const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
+            const GpuLight& light = lights.lights[j];
+            const ivec3 v = pt::lightVoxel(light);
+            const vec3 Le = materials[pt::lightMaterial(light)].emission;
+            vec3 q{};
+            ivec3 nlI{};
+            float pdfArea = 0.0f;
+            if (v != x && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
+                const vec3 d = q - o;
+                const float dist2 = dot(d, d);
+                const vec3 l = d / std::sqrt(dist2);
+                const vec3 nl(nlI);
+                const float cosL = -dot(l, nl);
+                const float cosS = dot(l, ns);
+                if (cosL > 0.0f && dot(l, ngf) > 0.0f && cosS > 0.0f) {
+                    const float pdfLight =
+                        pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
+                    const voxel::RayHit toLight = voxel::raycast(tree, {o, d}, kLightRayTMax);
+                    if (toLight.hit && toLight.voxel == v)
+                        L = L + beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
+                             pt::misPower(pdfLight, cosS / pt::kPi);
+                }
+            }
+        }
+
+        // Bounce.
+        const vec3 wi = pt::sampleCosineHemisphere(ns, b0, b1);
+        if (dot(wi, ngf) <= 0.0f)
+            break;
+        beta = beta * albedo;
+        const voxel::RayHit hit = voxel::raycast(tree, {o, wi}, kTFar);
+        if (!hit.hit) {
+            L = L + beta * pt::skyRadiance(frame, wi);
+            break;
+        }
+        if (hit.normal == ivec3{}) // started inside a solid voxel
+            break;
+
+        const uint16_t m2 = hit.attr.material;
+        const vec3 Le2 = materials[m2].emission;
+        // The bounce hit an emissive voxel: add it with MIS against light sampling.
+        const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
+        const vec3 ny(hit.normal);
+        const float cosL = -dot(wi, ny);
+        const float dist2 = hit.t * hit.t;
+        const float lumLe = pt::luminance(Le2);
+        if (lumLe > 0.0f && lightCount > 0 && nF > 0 && cosL > 0.0f) {
+            const float pdfLight =
+                lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
+            L = L + beta * Le2 * pt::misPower(dot(wi, ns) / pt::kPi, pdfLight);
+        }
+
+        x = hit.voxel;
+        ng = hit.normal;
+        mat = m2;
+        sn = hit.attr.normal;
+        p = o + wi * hit.t;
+    }
+    return L;
+}
+
+} // namespace
+
+vec3 tracePathSample(const voxel::VoxelTree& tree,
+                     std::span<const GpuMaterial, kMaxMaterials> materials,
+                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
+                     uint32_t py, uint32_t sampleIndex) {
+    const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex);
+    return finiteNonNegative(L) ? L : vec3{};
+}
+
+PtImage renderReference(const voxel::VoxelTree& tree,
+                        std::span<const GpuMaterial, kMaxMaterials> materials,
+                        const LightList& lights, const FrameUniforms& frame, uint32_t samples,
+                        uint32_t threads) {
+    TV_ASSERT(samples >= 1, "samples=%u", samples);
+
+    PtImage image;
+    image.width = frame.width;
+    image.height = frame.height;
+    image.samples = samples;
+    const size_t count = size_t(frame.width) * size_t(frame.height);
+    image.mean.assign(count, vec3{});
+    image.lumSecondMoment.assign(count, 0.0f);
+    if (count == 0)
+        return image;
+
+    if (threads == 0)
+        threads = std::max(1u, std::thread::hardware_concurrency());
+    threads = std::min(threads, frame.height);
+
+    // Rows are dealt round-robin to the workers. Each pixel's samples are summed in a fixed
+    // order by one thread, so the result does not depend on the thread count.
+    const auto renderRows = [&](uint32_t firstRow, uint32_t rowStep) {
+        const double inv = 1.0 / double(samples);
+        for (uint32_t py = firstRow; py < frame.height; py += rowStep) {
+            for (uint32_t px = 0; px < frame.width; ++px) {
+                double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumLum2 = 0.0;
+                for (uint32_t s = 0; s < samples; ++s) {
+                    const vec3 c = tracePathSample(tree, materials, lights, frame, px, py, s);
+                    sumR += double(c.x);
+                    sumG += double(c.y);
+                    sumB += double(c.z);
+                    const double lum = double(pt::luminance(c));
+                    sumLum2 += lum * lum;
+                }
+                const size_t index = size_t(py) * frame.width + px;
+                image.mean[index] = vec3(float(sumR * inv), float(sumG * inv), float(sumB * inv));
+                image.lumSecondMoment[index] = float(sumLum2 * inv);
+            }
+        }
+    };
+
+    if (threads <= 1) {
+        renderRows(0, 1);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (uint32_t t = 0; t < threads; ++t)
+            workers.emplace_back(renderRows, t, threads);
+        for (std::thread& worker : workers)
+            worker.join();
+    }
+    return image;
+}
+
+} // namespace tv

@@ -653,7 +653,7 @@ TV_TEST(VisibilityBitLayout) {
 }
 
 TV_TEST(DebugViewNames) {
-    TV_CHECK_EQ(tv::kDebugViewCount, 7u);
+    TV_CHECK_EQ(tv::kDebugViewCount, 8u);
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Shaded)) == "shaded");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Normal)) == "normal");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Depth)) == "depth");
@@ -661,6 +661,7 @@ TV_TEST(DebugViewNames) {
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Material)) == "material");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::VoxelId)) == "voxel");
     TV_CHECK(std::string(tv::debugViewName(tv::DebugView::Face)) == "face");
+    TV_CHECK(std::string(tv::debugViewName(tv::DebugView::PathTraced)) == "path");
     for (uint32_t i = 0; i < tv::kDebugViewCount; ++i) {
         const tv::DebugView view = static_cast<tv::DebugView>(i);
         tv::DebugView parsed = tv::DebugView::Face;

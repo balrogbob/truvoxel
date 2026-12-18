@@ -14,6 +14,7 @@
 #define TV_VIEW_MATERIAL 4u
 #define TV_VIEW_VOXEL_ID 5u
 #define TV_VIEW_FACE 6u
+#define TV_VIEW_PATH 7u
 
 #define TV_MAX_MATERIALS 256u
 
@@ -36,6 +37,18 @@ struct TvFrameUniforms {
     float invHeight;
     uint hashEpoch;
     float exposure;
+    vec3 sunRadiance;
+    float sunCosAngle;
+    vec3 skyZenith;
+    uint maxBounces;
+    vec3 skyHorizon;
+    uint lightCount;
+    vec3 skyGround;
+    float lightTotalPower;
+    uint seed;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
@@ -74,6 +87,23 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvStatsRef 
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvHashRef {
     uint64_t slots[];
 };
+
+// GpuLight (see gpu_types.hpp).
+struct TvLight {
+    uint voxelXY;
+    uint voxelZMat;
+    float aliasProb;
+    uint aliasIndex;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvLightRef {
+    TvLight l[];
+};
+// Accumulation: rgb = sum of samples, w = sum of luminance^2.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvAccumRef {
+    vec4 v[];
+};
+#define TV_PT_TRACE_SAMPLE 1u
+#define TV_PT_RESET_ACCUM 2u
 
 // Visibility texel packing (see gpu_types.hpp).
 uint tvEncodeFace(ivec3 n) {

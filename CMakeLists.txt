@@ -91,9 +91,14 @@ add_library(tv_scene STATIC
     src/render/gpu_types.cpp
     src/render/camera.cpp
     src/render/traversal_check.cpp
+    src/render/pt_common.cpp
+    src/render/light_list.cpp
+    src/render/path_reference.cpp
+    src/render/pt_compare.cpp
     src/world/scenes.cpp
 )
-target_link_libraries(tv_scene PUBLIC tv_voxel)
+find_package(Threads REQUIRED)
+target_link_libraries(tv_scene PUBLIC tv_voxel Threads::Threads)
 # cameraRay must match shaders/common/camera.glsl (which uses `precise`): no FMA contraction.
 target_compile_options(tv_scene PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>
@@ -147,6 +152,7 @@ tv_add_shaders(TARGET truvoxel
         shaders/present.frag
         shaders/primary.comp
         shaders/shade.comp
+        shaders/pathtrace.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -164,12 +170,15 @@ if(BUILD_TESTING)
         tests/raycast_test.cpp
         tests/noise_test.cpp
         tests/camera_test.cpp
+        tests/pt_common_test.cpp
+        tests/path_reference_test.cpp
+        tests/light_list_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     add_test(NAME unit COMMAND tv_tests)
-    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 60)
+    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 180)
 
     # Tree build / ray throughput (not a test; run by hand, Release only).
     add_executable(voxel_bench tools/voxel_bench.cpp)
@@ -196,4 +205,24 @@ if(BUILD_TESTING)
              --scene-size 256 --camera 32768,70000,-4000,0,-40)
     set_tests_properties(gpu_verify_terrain gpu_verify_spheres gpu_verify_camera_inside
                          gpu_verify_outside_tree PROPERTIES LABELS gpu TIMEOUT 120)
+
+    # GPU path tracer vs the CPU reference (statistical, per 8x8 tile) after N samples per
+    # pixel; every run first renders 3 frames with another sun, so the accumulation reset is
+    # exercised. furnace: also the analytic value sum 0.5^d (2 and 4 bounces); box: emissive
+    # NEE + MIS, colour bleeding; terrain: sun and sky, stored normals, coordinates near 32768;
+    # lights: emitters of ~20x different power (alias table, light pdf), cubes seen from 2-3
+    # faces, tilted stored normals next to lamps, a wide sun (penumbra), 3 bounces.
+    set(_pt_common --render-size 96x54 --validation)
+    add_test(NAME gpu_pt_furnace COMMAND truvoxel ${_pt_common} --scene furnace --scene-size 64
+             --pt-reference 32)
+    add_test(NAME gpu_pt_furnace_b4 COMMAND truvoxel ${_pt_common} --scene furnace --scene-size 64
+             --pt-reference 32 --bounces 4)
+    add_test(NAME gpu_pt_lights COMMAND truvoxel ${_pt_common} --scene lights --scene-size 128
+             --pt-reference 128 --bounces 3 --sun-size 3)
+    add_test(NAME gpu_pt_box COMMAND truvoxel ${_pt_common} --scene box --scene-size 128
+             --pt-reference 128)
+    add_test(NAME gpu_pt_terrain COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
+             --pt-reference 64)
+    set_tests_properties(gpu_pt_furnace gpu_pt_furnace_b4 gpu_pt_box gpu_pt_terrain gpu_pt_lights
+                         PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

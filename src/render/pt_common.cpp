@@ -1,0 +1,177 @@
+#include "render/pt_common.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include "core/log.hpp"
+#include "voxel/format.hpp"
+
+namespace tv::pt {
+
+namespace {
+
+// mix(x, y, a) as GLSL defines it: x * (1 - a) + y * a (same expression on both sides).
+vec3 mix3(vec3 x, vec3 y, float a) {
+    return x * (1.0f - a) + y * a;
+}
+
+} // namespace
+
+uint32_t pcgHash(uint32_t v) {
+    const uint32_t state = v * 747796405u + 2891336453u;
+    const uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+Rng rngForSample(uint32_t px, uint32_t py, uint32_t sampleIndex, uint32_t seed) {
+    Rng rng;
+    rng.state = pcgHash(px ^ pcgHash(py ^ pcgHash(sampleIndex ^ pcgHash(seed))));
+    return rng;
+}
+
+float rngNext(Rng& rng) {
+    rng.state = rng.state * 747796405u + 2891336453u;
+    // 24 random bits scaled by 2^-24: exact in float, and in [0, 1).
+    return static_cast<float>(pcgHash(rng.state) >> 8u) * (1.0f / 16777216.0f);
+}
+
+float luminance(vec3 c) {
+    return c.x * 0.2126f + c.y * 0.7152f + c.z * 0.0722f;
+}
+
+void orthonormalBasis(vec3 n, vec3& t, vec3& bt) {
+    const float sign = n.z >= 0.0f ? 1.0f : -1.0f;
+    const float a = -1.0f / (sign + n.z);
+    const float b = n.x * n.y * a;
+    t = vec3(1.0f + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    bt = vec3(b, sign + n.y * n.y * a, -n.y);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, float u0, float u1) {
+    vec3 t, bt;
+    orthonormalBasis(n, t, bt);
+    const float r = std::sqrt(u0);
+    const float phi = 2.0f * kPi * u1;
+    const float x = r * std::cos(phi);
+    const float y = r * std::sin(phi);
+    const float z = std::sqrt(std::max(0.0f, 1.0f - u0));
+    return normalize(t * x + bt * y + n * z);
+}
+
+vec3 sampleCone(vec3 axis, float cosMax, float u0, float u1) {
+    vec3 t, bt;
+    orthonormalBasis(axis, t, bt);
+    const float cosT = 1.0f - u0 * (1.0f - cosMax);
+    // Factored form: 1 - cosT^2 cancels badly for small cones, (1 - cosT)(1 + cosT) does not.
+    const float sinT = std::sqrt(std::max(0.0f, (1.0f - cosT) * (1.0f + cosT)));
+    const float phi = 2.0f * kPi * u1;
+    return normalize(t * (sinT * std::cos(phi)) + bt * (sinT * std::sin(phi)) + axis * cosT);
+}
+
+float conePdf(float cosMax) {
+    return 1.0f / (2.0f * kPi * (1.0f - cosMax));
+}
+
+vec3 skyRadiance(const FrameUniforms& frame, vec3 d) {
+    if (d.y >= 0.0f)
+        return mix3(frame.skyHorizon, frame.skyZenith, std::sqrt(d.y));
+    return frame.skyGround;
+}
+
+vec3 primaryMissRadiance(const FrameUniforms& frame, vec3 d) {
+    const vec3 sky = skyRadiance(frame, d);
+    const bool inSun = dot(d, frame.sunDirection) >= frame.sunCosAngle;
+    return inSun ? sky + frame.sunRadiance : sky;
+}
+
+float misPower(float a, float b) {
+    const float a2 = a * a;
+    const float b2 = b * b;
+    const float sum = a2 + b2;
+    return sum > 0.0f ? a2 / sum : 0.0f;
+}
+
+vec3 shadingNormal(uint16_t storedNormal, ivec3 faceNormal) {
+    const vec3 face(faceNormal);
+    if (storedNormal != 0) {
+        const vec3 n = voxel::decodeNormal(storedNormal);
+        if (dot(n, face) > 0.0f)
+            return n;
+    }
+    return face;
+}
+
+vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint) {
+    vec3 origin;
+    for (int a = 0; a < 3; ++a) {
+        const float lo = static_cast<float>(voxel[a]);
+        if (faceNormal[a] != 0) {
+            const float plane = static_cast<float>(voxel[a] + (faceNormal[a] > 0 ? 1 : 0));
+            origin[a] = plane + static_cast<float>(faceNormal[a]) * kRayOffset;
+        } else {
+            origin[a] = std::min(std::max(hitPoint[a], lo + kEdgeInset), lo + 1.0f - kEdgeInset);
+        }
+    }
+    return origin;
+}
+
+uint32_t facingFaces(ivec3 voxel, vec3 p, ivec3 faces[3]) {
+    uint32_t count = 0;
+    for (int a = 0; a < 3; ++a) {
+        ivec3 n{};
+        if (p[a] < static_cast<float>(voxel[a])) {
+            n[a] = -1;
+        } else if (p[a] > static_cast<float>(voxel[a] + 1)) {
+            n[a] = 1;
+        } else {
+            continue;
+        }
+        faces[count++] = n;
+    }
+    return count;
+}
+
+bool sampleVoxelLight(ivec3 voxel, vec3 p, float u0, float u1, float u2, vec3& point,
+                      ivec3& normal, float& pdfArea) {
+    ivec3 faces[3];
+    const uint32_t count = facingFaces(voxel, p, faces);
+    if (count == 0)
+        return false;
+    const uint32_t k = std::min(static_cast<uint32_t>(u0 * static_cast<float>(count)), count - 1);
+    const ivec3 n = faces[k];
+
+    // Face axis on the plane; the other two axes take (u1, u2) in increasing axis order.
+    vec3 q;
+    const float us[2] = {u1, u2};
+    int next = 0;
+    for (int a = 0; a < 3; ++a) {
+        if (n[a] != 0) {
+            q[a] = static_cast<float>(voxel[a] + (n[a] > 0 ? 1 : 0));
+        } else {
+            q[a] = static_cast<float>(voxel[a]) + us[next++];
+        }
+    }
+    point = q;
+    normal = n;
+    pdfArea = 1.0f / static_cast<float>(count);
+    return true;
+}
+
+uint32_t aliasSelect(const GpuLight* lights, uint32_t count, float u0, float u1) {
+    TV_ASSERT(count > 0, "aliasSelect on an empty light list");
+    const uint32_t i =
+        std::min(static_cast<uint32_t>(u0 * static_cast<float>(count)), count - 1);
+    return u1 < lights[i].aliasProb ? i : lights[i].aliasIndex;
+}
+
+ivec3 lightVoxel(const GpuLight& light) {
+    return ivec3(static_cast<int32_t>(light.voxelXY & 0xFFFFu),
+                 static_cast<int32_t>(light.voxelXY >> 16),
+                 static_cast<int32_t>(light.voxelZMat & 0xFFFFu));
+}
+
+uint16_t lightMaterial(const GpuLight& light) {
+    return static_cast<uint16_t>(light.voxelZMat >> 16);
+}
+
+} // namespace tv::pt

@@ -21,13 +21,14 @@ enum class DebugView : uint32_t {
     Material = 4,// flat albedo, no lighting
     VoxelId = 5, // hashed colour per voxel (shows the 2.5 mm grid)
     Face = 6,    // face normal (axis colour) * 0.5 + 0.5
+    PathTraced = 7, // M4 path tracer (pathtrace.comp), accumulated while the view is still
 };
-inline constexpr uint32_t kDebugViewCount = 7;
-const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face"
+inline constexpr uint32_t kDebugViewCount = 8;
+const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "steps", "material", "voxel", "face", "path"
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
-// read by every voxel pass through its device address. 112 bytes.
+// read by every voxel pass through its device address. 192 bytes.
 struct FrameUniforms {
     vec3 cameraPosition;   // ray origin, tree space
     float tanHalfFovY;     // tan(vertical fov / 2)
@@ -48,8 +49,23 @@ struct FrameUniforms {
     float invHeight;       // 1 / height
     uint32_t hashEpoch;    // 1..65535: tag of this counted frame's hash-set entries
     float exposure;        // applied by present (kept here for the shade pass's reference)
+    // Path tracing (M4; see render/pt_common.hpp for how each field is used).
+    vec3 sunRadiance;      // radiance of the sun disk (= irradiance / solid angle, set by the CPU)
+    float sunCosAngle;     // cos(angular radius of the sun disk), < 1
+    vec3 skyZenith;        // sky radiance straight up
+    uint32_t maxBounces;   // bounce rays per path (0..8); 2 = M4 default
+    vec3 skyHorizon;       // sky radiance at the horizon
+    uint32_t lightCount;   // entries in the emissive-voxel light list (0 = none)
+    vec3 skyGround;        // radiance of directions below the horizon
+    float lightTotalPower; // sum of luminance(emission) over the light list (> 0 if lightCount)
+    uint32_t seed;         // RNG stream: 0 for the GPU renderer, other values for references
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint32_t reserved2;
 };
-static_assert(sizeof(FrameUniforms) == 112);
+static_assert(sizeof(FrameUniforms) == 192);
+static_assert(offsetof(FrameUniforms, sunRadiance) == 112);
+static_assert(offsetof(FrameUniforms, seed) == 176);
 static_assert(offsetof(FrameUniforms, cameraRight) == 16);
 static_assert(offsetof(FrameUniforms, sunDirection) == 64);
 static_assert(offsetof(FrameUniforms, debugView) == 80);
@@ -66,8 +82,8 @@ static_assert(offsetof(FrameUniforms, debugView) == 80);
 // Material table entry, indexed by VoxelAttr::material (0..255; entry 0 unused). 32 bytes.
 struct GpuMaterial {
     vec3 albedo;       // linear
-    float roughness;   // unused until M4
-    vec3 emission;     // linear radiance; unused until M4
+    float roughness;   // unused (M4 materials are Lambertian)
+    vec3 emission;     // linear radiance emitted by every face; > 0 puts the voxel in the light list
     float reserved;
 };
 static_assert(sizeof(GpuMaterial) == 32);
@@ -109,6 +125,37 @@ struct ShadePush {
     uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written)
 };
 static_assert(sizeof(ShadePush) == 24);
+
+// Emissive-voxel light list entry with its alias-table column (render/light_list.hpp). 16 bytes.
+// Selecting a light: i = min(uint(u0 * count), count - 1); i = (u1 < aliasProb) ? i : aliasIndex.
+// The selection probability of light j is then luminance(emission of j) / lightTotalPower.
+struct GpuLight {
+    uint32_t voxelXY;    // x | y << 16
+    uint32_t voxelZMat;  // z | material << 16
+    float aliasProb;     // probability of keeping column i (in [0, 1])
+    uint32_t aliasIndex; // light taken otherwise
+};
+static_assert(sizeof(GpuLight) == 16);
+
+// Push constants of shaders/pathtrace.comp. 80 bytes.
+struct PathTracePush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t nodes;        // voxel::Node[]
+    uint64_t attrs;        // voxel::VoxelAttr[]
+    uint64_t materials;    // GpuMaterial[kMaxMaterials]
+    uint64_t lights;       // GpuLight[lightCount] (any valid address when lightCount == 0)
+    uint64_t accum;        // vec4[width * height]: rgb = sum of samples, w = sum of luminance^2
+    uint32_t visibility;   // storage image index (read)
+    uint32_t output;       // storage image index (R16G16B16A16_SFLOAT, written: accum.rgb / n)
+    uint32_t rootLevel;
+    uint32_t flags;        // kPtTraceSample | kPtResetAccum
+    uint32_t sampleIndex;  // index of the sample traced this frame (0 after a reset)
+    float invSampleCount;  // 1 / samples in the accumulation after this frame
+    uint32_t reserved[2];
+};
+static_assert(sizeof(PathTracePush) == 80);
+inline constexpr uint32_t kPtTraceSample = 1u; // trace one sample per pixel and add it
+inline constexpr uint32_t kPtResetAccum = 2u;  // overwrite the accumulation instead of adding
 
 // Visibility buffer texel (R32G32B32A32_UINT), one per pixel:
 //   x = voxel.x | voxel.y << 16
