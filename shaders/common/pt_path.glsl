@@ -2,7 +2,8 @@
 // pathtrace.comp and cache_refresh.comp. With cacheMode TV_PATH_CACHE_NONE the operations and
 // their order are those of the M4 shader, so its results are bit-identical. The M6 rule
 // (light_cache.hpp, "Bounce hits ending at the cache") is added after each bounce hit's MIS
-// emission.
+// emission. M7 (voxel/lod.hpp): every trace uses the frame's LOD state (sc.lod), so hits are
+// cells of exponent lvl (size s = 1 << lvl, min corner x); with LOD off lvl is 0 throughout.
 #ifndef TV_PT_PATH_GLSL
 #define TV_PT_PATH_GLSL
 
@@ -26,6 +27,7 @@ struct TvPathScene {
     TvLightRef lights;
     TvCacheParamsRef cache;
     uint rootLevel;
+    TvLod lod;        // LOD state of this frame (tvLodFromFrame)
 };
 
 // A sample with any non-finite or negative component is replaced by 0 (pt_common.hpp).
@@ -37,16 +39,23 @@ vec3 tvSanitize(vec3 L) {
     return L;
 }
 
+// "Cell (x, s) contains v": x <= v < x + s on every axis (pt_common.hpp). With s = 1 this is
+// v == x.
+bool tvCellContains(ivec3 x, int s, ivec3 v) {
+    return v.x >= x.x && v.x < x.x + s && v.y >= x.y && v.y < x.y + s && v.z >= x.z && v.z < x.z + s;
+}
+
 // Radiance added by the bounces from a surface point: `L0` is the radiance already accumulated
 // (pathtrace: the emission of the first surface; refresh: 0), beta starts at 1. The surface is
-// voxel x with face normal ngi0 (non-zero), material mat0, stored normal sn0, point p0. Draws
-// exactly 9 numbers per bounce from rng. Returns L.
-vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 ngi0,
+// cell (x0, lvl0) with face normal ngi0 (non-zero), material mat0, stored normal sn0, point p0.
+// Draws exactly 9 numbers per bounce from rng. Returns L.
+vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, uint lvl0, ivec3 ngi0,
                        uint mat0, uint sn0, vec3 p0, inout TvRng rng) {
     const TvFrameUniforms f = sc.f;
     vec3 L = L0;
     vec3 beta = vec3(1.0);
     ivec3 x = x0;
+    uint lvl = lvl0;
     ivec3 ngi = ngi0;
     uint mat = mat0;
     uint sn = sn0;
@@ -59,16 +68,17 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
             u[k] = tvRngNext(rng);
         }
 
+        const int s = 1 << int(lvl);
         const vec3 albedo = sc.materials.m[mat].albedo;
         const vec3 ns = tvShadingNormal(sn, ngi);
-        precise vec3 o = tvOffsetFromFace(x, ngi, p);
+        precise vec3 o = tvOffsetFromFace(x, ngi, p, s);
         const vec3 ng = vec3(ngi);
 
         // Sun next-event estimation (no MIS).
         if (any(greaterThan(f.sunRadiance, vec3(0.0)))) {
             precise vec3 l = tvSampleCone(f.sunDirection, f.sunCosAngle, u[0], u[1]);
             if (dot(l, ng) > 0.0 && dot(l, ns) > 0.0 &&
-                !tvTraceRay(sc.nodes, sc.attrs, sc.rootLevel, o, l, TV_FAR).hit) {
+                !tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, l, TV_FAR).hit) {
                 L += beta * albedo / kPi * f.sunRadiance * dot(l, ns) / tvConePdf(f.sunCosAngle);
             }
         }
@@ -82,7 +92,7 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
             precise vec3 q;
             ivec3 nl;
             float pdfArea;
-            if (v != x && tvSampleVoxelLight(v, o, u[4], u[5], u[6], q, nl, pdfArea)) {
+            if (!tvCellContains(x, s, v) && tvSampleVoxelLight(v, o, u[4], u[5], u[6], q, nl, pdfArea)) {
                 precise vec3 d = q - o;
                 const float dist2 = dot(d, d);
                 precise vec3 ld = d / sqrt(dist2);
@@ -90,8 +100,9 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
                 const float cosS = dot(ld, ns);
                 if (cosL > 0.0 && dot(ld, ng) > 0.0 && cosS > 0.0) {
                     const float pdfLight = tvLuminance(Le) / f.lightTotalPower * pdfArea * dist2 / cosL;
-                    const TvHit sh = tvTraceRay(sc.nodes, sc.attrs, sc.rootLevel, o, d, 1.0 + 1e-3);
-                    if (sh.hit && sh.voxel == v) {
+                    // Visible only if the ray reaches light voxel v itself (not a collapsed cell).
+                    const TvHit sh = tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, d, 1.0 + 1e-3);
+                    if (sh.hit && sh.level == 0u && sh.voxel == v) {
                         L += beta * albedo / kPi * Le * cosS / pdfLight
                              * tvMisPower(pdfLight, cosS / kPi);
                     }
@@ -105,7 +116,7 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
             break;
         }
         beta *= albedo;
-        const TvHit hit = tvTraceRay(sc.nodes, sc.attrs, sc.rootLevel, o, wi, TV_FAR);
+        const TvHit hit = tvTraceRay(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, o, wi, TV_FAR);
         if (!hit.hit) {
             L += beta * tvSkyRadiance(f, wi);
             break;
@@ -114,20 +125,26 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
             break;
         }
 
-        // Light reached by the bounce ray, with MIS against the light-selection pdf.
+        // Emission of the bounce hit.
         const uint m2 = min(hit.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
         const vec3 Le2 = sc.materials.m[m2].emission;
-        const float nF = float(tvFacingFaceCount(hit.voxel, o));
-        const float cosLb = -dot(wi, vec3(hit.normal));
-        const float dist2 = hit.t * hit.t;
-        if (tvLuminance(Le2) > 0.0 && f.lightCount > 0u && nF > 0.0 && cosLb > 0.0) {
-            const float pdfLight = tvLuminance(Le2) / f.lightTotalPower * (1.0 / nF) * dist2 / cosLb;
-            L += beta * Le2 * tvMisPower(dot(wi, ns) / kPi, pdfLight);
+        if (hit.level == 0u) {
+            // A voxel: light reached by the bounce ray, with MIS against the light-selection pdf.
+            const float nF = float(tvFacingFaceCount(hit.voxel, o));
+            const float cosLb = -dot(wi, vec3(hit.normal));
+            const float dist2 = hit.t * hit.t;
+            if (tvLuminance(Le2) > 0.0 && f.lightCount > 0u && nF > 0.0 && cosLb > 0.0) {
+                const float pdfLight = tvLuminance(Le2) / f.lightTotalPower * (1.0 / nF) * dist2 / cosLb;
+                L += beta * Le2 * tvMisPower(dot(wi, ns) / kPi, pdfLight);
+            }
+        } else if (tvLuminance(Le2) > 0.0 && -dot(wi, vec3(hit.normal)) > 0.0) {
+            // A collapsed emissive cell: NEE never counts it, so the bounce takes it with weight 1.
+            L += beta * Le2;
         }
 
         // Light cache: the bounce hit's face ends the path when it has a usable entry (M6).
         if (cacheMode != TV_PATH_CACHE_NONE) {
-            const uint64_t key = tvCacheKey(hit.voxel, tvEncodeFace(hit.normal));
+            const uint64_t key = tvCacheKey(hit.voxel, tvEncodeFace(hit.normal), hit.level);
             const uint wh = f.width * f.height;
             int slot;
             if (cacheMode == TV_PATH_CACHE_INSERT) {
@@ -154,6 +171,7 @@ vec3 tvPathFromSurface(TvPathScene sc, uint cacheMode, vec3 L0, ivec3 x0, ivec3 
         }
 
         x = hit.voxel;
+        lvl = hit.level;
         ngi = hit.normal;
         mat = m2;
         sn = hit.attr >> 16;

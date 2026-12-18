@@ -1,6 +1,7 @@
 // Tests for the M6 light cache (render/light_cache): keys and hashing, facePoint, the CPU table,
 // the commit rule with change detection, the display history, and the CPU checks (analytic and
 // image reference, revisit, shadow, relative RMSE) on synthetic images.
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -116,6 +117,76 @@ TV_TEST(light_cache_face_point_all_faces) {
     checkPoint(tv::facePoint(v, 4, 0.25f, 0.75f), 2.25f, 3.0f, 4.75f); // -y plane y = 3
     checkPoint(tv::facePoint(v, 5, 0.25f, 0.75f), 2.25f, 3.75f, 5.0f); // +z plane z = 5
     checkPoint(tv::facePoint(v, 6, 0.25f, 0.75f), 2.25f, 3.75f, 4.0f); // -z plane z = 4
+}
+
+TV_TEST(light_cache_face_point_size_one_is_m6_bitwise) {
+    // The M6 formula, written out: size 1 must reproduce it bit for bit.
+    const auto oldFacePoint = [](ivec3 voxel, uint32_t face, float u, float v) {
+        const ivec3 normal = tv::decodeFace(face);
+        int a = normal.x != 0 ? 0 : (normal.y != 0 ? 1 : 2);
+        const int b = a == 0 ? 1 : 0;
+        const int c = a == 2 ? 1 : 2;
+        vec3 p{};
+        p[a] = static_cast<float>(voxel[a]) + (normal[a] > 0 ? 1.0f : 0.0f);
+        p[b] = static_cast<float>(voxel[b]) + u;
+        p[c] = static_cast<float>(voxel[c]) + v;
+        return p;
+    };
+    uint32_t state = 77u;
+    const auto unit = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+    };
+    int mismatches = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const ivec3 v{static_cast<int32_t>(unit() * 500.0f), static_cast<int32_t>(unit() * 500.0f),
+                      static_cast<int32_t>(unit() * 500.0f)};
+        const float u = unit();
+        const float w = unit();
+        for (uint32_t face = 1; face <= 6; ++face) {
+            const vec3 want = oldFacePoint(v, face, u, w);
+            const vec3 got = tv::facePoint(v, face, u, w, 1);
+            for (int a = 0; a < 3; ++a)
+                if (std::bit_cast<uint32_t>(want[a]) != std::bit_cast<uint32_t>(got[a]))
+                    ++mismatches;
+        }
+    }
+    TV_CHECK_EQ(mismatches, 0);
+}
+
+TV_TEST(light_cache_face_point_size_eight_spans_face) {
+    const ivec3 v{2, 3, 4};
+    // Planes move to the far side of the cell (+) or stay on the near side (-); the free axes
+    // span [lo, lo + 8).
+    checkPoint(tv::facePoint(v, 1, 0.25f, 0.75f, 8), 10.0f, 5.0f, 10.0f); // +x plane x = 10
+    checkPoint(tv::facePoint(v, 2, 0.25f, 0.75f, 8), 2.0f, 5.0f, 10.0f);  // -x plane x = 2
+    checkPoint(tv::facePoint(v, 3, 0.25f, 0.75f, 8), 4.0f, 11.0f, 10.0f); // +y plane y = 11
+    checkPoint(tv::facePoint(v, 4, 0.25f, 0.75f, 8), 4.0f, 3.0f, 10.0f);  // -y plane y = 3
+    checkPoint(tv::facePoint(v, 5, 0.25f, 0.75f, 8), 4.0f, 9.0f, 12.0f); // +z plane z = 12
+    checkPoint(tv::facePoint(v, 6, 0.25f, 0.75f, 8), 4.0f, 9.0f, 4.0f);  // -z plane z = 4
+    // The corners (u, v) = (0, 0) and (1, 1) of the face land on the cell's edges.
+    checkPoint(tv::facePoint(v, 1, 0.0f, 0.0f, 8), 10.0f, 3.0f, 4.0f);
+    checkPoint(tv::facePoint(v, 1, 1.0f, 1.0f, 8), 10.0f, 11.0f, 12.0f);
+}
+
+TV_TEST(light_cache_key_level_roundtrip) {
+    const ivec3 voxels[] = {ivec3{0, 0, 0}, ivec3{5, 64, 128}, ivec3{65535, 1, 4096}};
+    for (const ivec3& v : voxels) {
+        for (uint32_t face = 1; face <= 6; ++face) {
+            for (uint32_t e = 0; e < 16; ++e) {
+                const uint64_t k = tv::cacheKey(v, face, e);
+                TV_CHECK_EQ(tv::cacheKeyLevel(k), e);
+                TV_CHECK(tv::cacheKeyVoxel(k) == v);
+                TV_CHECK_EQ(tv::cacheKeyFace(k), face);
+                TV_CHECK(k != 0);
+            }
+        }
+    }
+    // The default level is 0, and the level never disturbs the voxel or face fields.
+    TV_CHECK_EQ(tv::cacheKey(ivec3{3, 4, 5}, 2), tv::cacheKey(ivec3{3, 4, 5}, 2, 0));
+    TV_CHECK(tv::cacheKey(ivec3{3, 4, 5}, 2, 1) != tv::cacheKey(ivec3{3, 4, 5}, 2, 0));
+    TV_CHECK(tv::cacheKey(ivec3{3, 4, 5}, 2, 2) != tv::cacheKey(ivec3{3, 4, 5}, 2, 1));
+    TV_CHECK(tv::cacheKey(ivec3{3, 4, 5}, 2, 4) != tv::cacheKey(ivec3{3, 4, 5}, 3, 4));
 }
 
 // --- CpuLightCache ------------------------------------------------------------------------------

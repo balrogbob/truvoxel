@@ -15,7 +15,15 @@
 // bounces end at cached faces), so faces many pixels wide keep per-pixel detail (direct
 // light, contact shadows) instead of one flat, slightly noisy value per face.
 //
-// Keys and table. key = cacheKey(voxel, face) (gpu_types.hpp, never 0). Open addressing in a
+// Cells (M7 level of detail, voxel/lod.hpp). With LOD a traversal hits a cell of exponent e
+// (size s = 2^e voxels, min corner x) instead of a voxel. An entry is the face of such a cell:
+// everything below that says "voxel x" means the cell (x, e), its faces are s x s squares,
+// and point(u, v) spans the whole face (facePoint with size s). Without LOD every cell is a
+// voxel (e = 0, s = 1) and all of this is the M6 behaviour bit for bit. A cell that stops
+// being a leaf (the camera moved closer) stops being hit, so its entry ages out; the refresh
+// validity trace (below) also stops refreshing it.
+//
+// Keys and table. key = cacheKey(x, face, e) (gpu_types.hpp, never 0). Open addressing in a
 // power-of-two table of GpuCacheEntry, slot sequence (cacheHash(key) + i) & mask for
 // i < kCacheMaxProbe, cacheHash = splitmix64 finalizer (tvHash64 in primary.comp). Entries
 // are never removed one by one, only by a rebuild into a fresh table (eviction, below), so a
@@ -62,14 +70,17 @@
 // Every cache pass uses 64-thread workgroups (1D) except pathtrace (8x8).
 //
 // Pixels (pathtrace.comp with kPtLightCache). For a pixel whose texel hit with face f != 0,
-// voxel x, material m: (slot, created) = lookupOrInsert(cacheKey(x, f)); if it has an entry:
+// cell (x, e = texel lodLevel), material m: (slot, created) = lookupOrInsert(cacheKey(x, f, e));
+// if it has an entry:
 //   if (old = atomicExchange(entry.lastSeen, frameLo)) != frameLo: i = atomicAdd(
 //     visibleCount, 1); if i < w*h: visibleList[i] = slot; else (list full) the tag is
 //     restored: atomicCompSwap(lastSeen, frameLo, old), atomicAdd(visibleDropped, 1)   (each entry listed once per frame: only the thread
 //     that changed lastSeen appends; a new entry's lastSeen is 0)
-//   span = height / (2 * tanHalfFovY * z), z = dot(hitPoint - cameraPosition, cameraForward)
+//   span = (float(s) * float(height)) / (2 * tanHalfFovY * z), s = 1 << e,
+//     z = dot(hitPoint - cameraPosition, cameraForward)
 //     (hitPoint = camera ray origin + dir * texel t, as tvHitPoint; voxel units, so span is
-//     about the face's width on screen in pixels; obliquity ignored).
+//     about the face's width on screen in pixels; obliquity ignored). With s = 1 this is the
+//     M6 expression's value (float(1) * height is exact).
 //   if floor(entry.n) >= kCacheShowSamples and span <= params.showFootprint: the pixel shows
 //   the cache and traces nothing:
 //     c = Le(m) + entry.mean; write GpuHistory {mean = c,
@@ -95,8 +106,8 @@
 // Sky pixels, face 0 and insert failures: the M5 path unchanged.
 //
 // Bounce hits ending at the cache (pixel samples and refresh samples alike). In the M4 bounce
-// loop, after a bounce hit at voxel y, face ny has added its MIS-weighted emission:
-//   if lookup(cacheKey(y, ny)) finds an entry with n >= kCacheReadSamples:
+// loop, after a bounce hit at cell (y, ey), face ny has added its MIS-weighted emission:
+//   if lookup(cacheKey(y, ny, ey)) finds an entry with n >= kCacheReadSamples:
 //     L += beta * entry.mean; stop the path.
 //   Refresh samples use lookupOrInsert there instead (so faces reached only by bounces get
 //   entries and converge too); pixel samples only look up. A bounce hit on a face without a
@@ -124,9 +135,12 @@
 //   mode 1: i < backgroundCount: slot = liveList[(backgroundStart + i) % liveCount]; result
 //     index 5*w*h + i; skipped (count 0) if entry.lastSeen is frameLo or frameLo + 1
 //     (refreshed in mode 0 or 2 this frame, or queued for the next).
-//   key -> voxel x, face f (normal nf). Material and stored normal: trace from
-//     facePoint(x, f, 0.5, 0.5) + nf * 0.5 along -nf with tMax 1; if it misses or hits
-//     another voxel than x (the voxel is gone, e.g. the scene changed): count 0.
+//   key -> cell x, face f (normal nf), level e (cacheKeyLevel), s = 1 << e. Material and
+//     stored normal: trace (with this frame's LOD view) from
+//     facePoint(x, f, 0.5, 0.5, s) + nf * (0.5 * float(s)) along -nf with tMax float(s); if
+//     it misses or hits another cell than (x, e) (hit.voxel != x or hit.lodLevel != e: the
+//     voxel is gone, e.g. the scene changed, or the cell is no longer a leaf at this camera
+//     distance): count 0. (s = 1: the M6 trace exactly.)
 //   base = counters.samplesPerEntry in modes 0 and 2, params.samples in mode 1;
 //   count = floor(entry.n) < kCacheShowSamples ? max(base, params.samples * kCacheYoungBoost)
 //     : base (young entries, new or just cut, warm up in a few frames: with 2 bounces per
@@ -135,8 +149,9 @@
 //     large batch the growth weight is 1 until n = g * S, so a young entry holds only its
 //     last batch (n then overstates its sample count until n > g * S).
 //   For s in 0 .. count-1: rng = pt::rngForSample(slot, s, frameLo, seed ^ kCacheSeedSalt);
-//     u = rngNext, v = rngNext; p = facePoint(x, f, u, v); then exactly the M4 bounce loop
-//     from depth 1 (9 numbers per bounce, same order) with x, ng = nf, mat, sn, p and L = 0,
+//     u = rngNext, v = rngNext; p = facePoint(x, f, u, v, s); then exactly the M4 bounce loop
+//     from depth 1 (9 numbers per bounce, same order) with cell (x, e), ng = nf, mat, sn, p
+//     and L = 0,
 //     beta = 1, with the cache-ending rule above (refresh variant); sanitize like M4 (a
 //     non-finite or negative component makes the sample 0).
 //   result = {sum of samples, sum of lum(sample)^2, slot, count}.
@@ -247,11 +262,13 @@ inline constexpr uint32_t kCacheMaxEntries = 1u << 26;
 uint64_t cacheHash(uint64_t key);
 ivec3 cacheKeyVoxel(uint64_t key);    // bits 0..47
 uint32_t cacheKeyFace(uint64_t key);  // bits 48..50
+uint32_t cacheKeyLevel(uint64_t key); // bits 51..54 (the cell's e)
 
-// Point on face `face` (code 1..6) of `voxel` at (u, v) in [0, 1)^2: the face axis a is the
-// face plane voxel[a] + (normal[a] > 0 ? 1 : 0); the other two axes, lower-numbered first,
-// are voxel + u and voxel + v.
-vec3 facePoint(ivec3 voxel, uint32_t face, float u, float v);
+// Point on face `face` (code 1..6) of the cell of size `size` at `voxel` at (u, v) in [0, 1)^2:
+// the face axis a is the face plane float(voxel[a] + (normal[a] > 0 ? size : 0)); the other two
+// axes, lower-numbered first, are float(voxel[b]) + u * float(size) and
+// float(voxel[c]) + v * float(size) (size 1: the M6 values exactly, u * 1.0f == u).
+vec3 facePoint(ivec3 voxel, uint32_t face, float u, float v, int32_t size = 1);
 
 // CPU mirror of the table operations (single-threaded; for tests and checks). Entries are
 // value copies of the GPU layout.

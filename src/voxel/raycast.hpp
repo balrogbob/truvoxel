@@ -31,10 +31,30 @@
 //    point (clamped so it never moves backwards), so when a ray passes exactly through a
 //    voxel edge or corner the two may visit different voxels and differ in hit, t and
 //    voxel. Anywhere else they must agree: same hit, t within 1e-4 * max(1, t), same voxel.
+//
+// Level of detail (M7, voxel/lod.hpp). Each function takes an optional LodView; with nullptr
+// or a disabled view the result is bit-identical to the plain traversal (lodLevel 0).
+// With an enabled view the ray traverses the simplified scene of lodQuery: a solid cell of
+// exponent e is hit as a whole. Then voxel = the cell's min corner, lodLevel = e, attr = the
+// cell's attribute (lodQuery), normal = the entry face of the cell (the axis crossed last, as
+// for a voxel), t = where the ray enters the cell (0 and normal (0,0,0) if the origin is
+// inside a solid cell).
+//  - raycast(): in the descend loop, at node level L the group test (lod.hpp step 1) comes
+//    before the child test, and the collapsed child test (step 3) before descending (step 4).
+//    A leaf that is empty is skipped as one empty cell of its size (2 sc for a group, sc for
+//    a child), exactly like an empty child today: the cell's min corner and size feed the
+//    exit-face selection and the next-voxel step; the pop to the deepest common node level
+//    is unchanged (levels stay node levels). steps counts loop iterations as before.
+//  - raycastReference(): the same voxel-by-voxel march, but a voxel is solid when
+//    lodQuery(tree, view, v).solid; the hit reports that cell (cellMin, level, attr) with the
+//    t and normal of the voxel where the march met it (the first voxel of the cell along the
+//    ray, so t is the cell entry).
+//  The tie rule and the agreement promise above hold with "voxel" read as "(cell, lodLevel)".
 #include <cstdint>
 
 #include "core/math.hpp"
 #include "voxel/format.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv::voxel {
 
@@ -52,11 +72,13 @@ struct RayHit {
     ivec3 normal{};
     VoxelAttr attr{};
     uint32_t steps = 0; // traversal iterations (cost metric), filled by both functions
+    uint32_t lodLevel = 0; // e of the hit cell (voxel is its min corner); 0 without LOD
 };
 
-RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax);
-RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax);
-// Any-hit query for shadow rays: true if any solid voxel is hit with t in [0, tMax].
-bool occluded(const VoxelTree& tree, const Ray& ray, float tMax);
+RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
+RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax,
+                        const LodView* lod = nullptr);
+// Any-hit query for shadow rays: true if any solid voxel (cell) is hit with t in [0, tMax].
+bool occluded(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
 
 } // namespace tv::voxel

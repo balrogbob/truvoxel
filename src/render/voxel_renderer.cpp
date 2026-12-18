@@ -20,6 +20,7 @@
 #include "render/path_reference.hpp"
 #include "render/reprojection.hpp"
 #include "render/voxel_scene.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv {
 namespace {
@@ -42,10 +43,11 @@ constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache
 
 // Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
 // cache parameters of the frame and the rebuild target.
-constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                  // 384
-constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 480
-constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);    // 512
-static_assert(kCacheParamsOffset == 384 && kCacheRebuildOffset == 480 && kUniformBytes == 512);
+constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 416
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 512
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 544
+static_assert(sizeof(FrameUniforms) == 208);
+static_assert(kCacheParamsOffset == 416 && kCacheRebuildOffset == 512 && kUniformBytes == 544);
 constexpr uint32_t kCacheGroupSize = 64;        // 1D cache passes (see light_cache.hpp)
 constexpr uint64_t kCacheMinBackground = 256;   // backgroundMax = max(this, pixels / 16)
 constexpr uint64_t kCacheSmallTableSpacing = 8; // frames between rebuilds of a too-small table
@@ -110,12 +112,15 @@ bool sameCameraFields(const FrameUniforms& a, const FrameUniforms& b) {
 }
 
 // The fields that, besides the render size and scene generation, reset the history when they
-// change: the sun, the sky, the bounce count and the seed (the M4 key minus the camera).
+// change: the sun, the sky, the bounce count, the seed (the M4 key minus the camera) and the
+// level of detail (M7): LOD switched on or off, or its scale changed while on.
 bool sameResetKey(const FrameUniforms& a, const FrameUniforms& b) {
     return a.sunDirection == b.sunDirection && a.sunRadiance == b.sunRadiance &&
            a.sunCosAngle == b.sunCosAngle && a.skyZenith == b.skyZenith &&
            a.skyHorizon == b.skyHorizon && a.skyGround == b.skyGround &&
-           a.maxBounces == b.maxBounces && a.seed == b.seed;
+           a.maxBounces == b.maxBounces && a.seed == b.seed &&
+           (a.lodNodes != 0) == (b.lodNodes != 0) &&
+           (a.lodNodes == 0 || a.lodScale == b.lodScale);
 }
 
 FrameStats readMapped(const void* mapped) {
@@ -321,7 +326,7 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
 
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
-        // This frame's uniforms, then a copy of the previous path-traced frame's (at +192),
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +208),
         // then the cache parameters (kCacheParamsOffset) and rebuild target (kCacheRebuildOffset).
         BufferDesc uniformsDesc;
         uniformsDesc.size = kUniformBytes;
@@ -552,6 +557,10 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.seed = pt.seed;
     uniforms.lightCount = scene.lightCount();
     uniforms.lightTotalPower = scene.lightTotalPower();
+    // Level of detail (M7, voxel/lod.hpp): the same LodView for every traversal of the frame.
+    uniforms.lodScale =
+        params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
+    uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
 
     // The previous path-traced frame's uniforms. Copied into this slot after this frame's own,
     // so the path tracer and TAA read the previous camera from this slot's buffer.

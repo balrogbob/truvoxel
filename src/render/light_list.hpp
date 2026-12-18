@@ -1,6 +1,6 @@
 #pragma once
 // Emissive-voxel light list for next-event estimation (docs/PLAN.md §4.4; one global list
-// until sectors arrive in M8). Part of tv_scene. Pure C++, no Vulkan.
+// until sectors arrive in M9). Part of tv_scene. Pure C++, no Vulkan.
 #include <cstdint>
 #include <span>
 #include <vector>

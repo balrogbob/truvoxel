@@ -1,7 +1,7 @@
 #pragma once
 // GPU copy of a VoxelTree: node buffer, attribute buffer and material table, reached by
 // device address (STORAGE_BUFFER | TRANSFER_DST, GpuOnly). Full re-upload on change (M3);
-// incremental deltas arrive with M8.
+// incremental deltas arrive with M9.
 #include <cstdint>
 #include <span>
 
@@ -36,7 +36,8 @@ public:
     GpuVoxelScene& operator=(const GpuVoxelScene&) = delete;
 
     // Uploads tree.nodes(), tree.attrs() (whole arrays, free slots included, so indices stay
-    // valid), the material table and the light list (at least 16 bytes even when empty).
+    // valid), voxel::buildLod(tree) (M7; same length as the node array), the material table
+    // and the light list (at least 16 bytes even when empty).
     // Increments generation(). Previous buffers are released through `deletions` at
     // `lastUseFrame` (the last frame number that may still read them). Buffers are at least
     // 16 bytes (an empty attribute array still gets a valid address).
@@ -47,6 +48,7 @@ public:
     bool valid() const { return static_cast<bool>(m_nodes); }
     VkDeviceAddress nodes() const { return m_nodes.address; }
     VkDeviceAddress attrs() const { return m_attrs.address; }
+    VkDeviceAddress lod() const { return m_lod.address; }   // voxel::NodeLod[node array size]
     VkDeviceAddress materials() const { return m_materials.address; }
     VkDeviceAddress lights() const { return m_lights.address; }
     uint32_t lightCount() const { return m_lightCount; }
@@ -54,7 +56,7 @@ public:
     uint64_t generation() const { return m_generation; } // 0 before the first upload
     uint32_t rootLevel() const { return m_rootLevel; }
     uint32_t extent() const;        // 4^rootLevel
-    uint64_t bytes() const;         // total size of the four buffers
+    uint64_t bytes() const;         // total size of the five buffers
     uint64_t voxelCount() const { return m_voxelCount; }
     uint64_t nodeCount() const { return m_nodeCount; } // live nodes at upload time
 
@@ -63,6 +65,7 @@ private:
     DeviceAllocator& m_allocator;
     Buffer m_nodes;
     Buffer m_attrs;
+    Buffer m_lod;
     Buffer m_materials;
     Buffer m_lights;
     uint32_t m_lightCount = 0;

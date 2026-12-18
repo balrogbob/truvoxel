@@ -4,7 +4,7 @@
 // Pure C++: no Vulkan types, so CPU-only code (camera, traversal check, tests) can use it.
 //
 // Coordinates: tree space in voxel units (1 voxel = 2.5 mm), y up. The camera position is a
-// float in tree space (precision ~0.004 voxels at 65536; camera-relative origins arrive in M8).
+// float in tree space (precision ~0.004 voxels at 65536; camera-relative origins arrive in M9).
 #include <cstddef>
 #include <cstdint>
 
@@ -33,7 +33,7 @@ const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "step
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
-// read by every voxel pass through its device address. 192 bytes.
+// read by every voxel pass through its device address. 208 bytes.
 struct FrameUniforms {
     vec3 cameraPosition;   // ray origin, tree space
     float tanHalfFovY;     // tan(vertical fov / 2)
@@ -66,9 +66,15 @@ struct FrameUniforms {
     uint32_t seed;         // RNG stream: 0 for the GPU renderer, other values for references
     float jitterX;         // sub-pixel offset of every primary ray this frame, in pixels, in
     float jitterY;         // [-0.5, 0.5) (TAA; 0 when TAA is off); see the camera ray formula
-    uint32_t reserved2;
+    // Level of detail (M7, voxel/lod.hpp). Every traversal of the frame (primary, shadow,
+    // bounce, cache refresh) uses the LodView {lodNodes, cameraPosition, lodScale}.
+    float lodScale;        // voxel::lodScale(bias, tanHalfFovY, height); 0 = LOD off
+    uint64_t lodNodes;     // voxel::NodeLod[node count] (GpuVoxelScene::lod()); 0 = LOD off
+    uint64_t reserved3;
 };
-static_assert(sizeof(FrameUniforms) == 192);
+static_assert(sizeof(FrameUniforms) == 208);
+static_assert(offsetof(FrameUniforms, lodScale) == 188);
+static_assert(offsetof(FrameUniforms, lodNodes) == 192);
 static_assert(offsetof(FrameUniforms, sunRadiance) == 112);
 static_assert(offsetof(FrameUniforms, seed) == 176);
 static_assert(offsetof(FrameUniforms, cameraRight) == 16);
@@ -98,7 +104,8 @@ inline constexpr uint32_t kMaxMaterials = 256;
 // Statistics the primary pass accumulates on the GPU (device buffer, zeroed each frame,
 // copied to a host-visible buffer). 32 bytes.
 struct FrameStats {
-    uint32_t uniqueVoxels;   // distinct voxels hit by primary rays (exact, via hash set)
+    uint32_t uniqueVoxels;   // distinct hit cells' min corners of primary rays (exact, via hash
+                             // set; with LOD off: distinct voxels)
     uint32_t hitPixels;      // pixels whose primary ray hit a voxel
     uint64_t totalSteps;     // sum of traversal steps over all pixels
     uint32_t maxSteps;       // maximum steps of any pixel
@@ -226,7 +233,7 @@ inline constexpr uint32_t kTaaHavePrev = 1u; // historyIn and prevFrame are vali
 // 32 bytes, scalar layout. key 0 = empty slot (a cleared table is all zero, so every field of a
 // freshly claimed slot starts at 0).
 struct GpuCacheEntry {
-    uint64_t key;      // cacheKey(voxel, face code): voxelKey | face << 48 (face 1..6)
+    uint64_t key;      // cacheKey(cellMin, face code, e): voxelKey | face << 48 | e << 51
     vec3 mean;         // running mean of reflected-radiance samples (emission excluded)
     float var;         // plain-weighted mean square deviation of lum(sample) from mean
     float n;           // effective sample count, <= cacheCap
@@ -271,7 +278,7 @@ static_assert(sizeof(GpuCacheCounters) == 96);
 static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
 
 // Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
-// the two FrameUniforms (offset 384). 96 bytes.
+// the two FrameUniforms (offset 416). 96 bytes.
 struct GpuCacheParams {
     uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
     uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order
@@ -311,7 +318,7 @@ struct CachePush {
 };
 static_assert(sizeof(CachePush) == 64);
 
-// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 480
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 512
 // when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
 struct GpuCacheRebuild {
     uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)
@@ -324,12 +331,13 @@ static_assert(sizeof(GpuCacheRebuild) == 32);
 
 // Visibility buffer texel (R32G32B32A32_UINT), one per pixel:
 //   x = voxel.x | voxel.y << 16
-//   y = voxel.z | face << 16 | min(steps, 4095) << 19 | hit << 31
+//   y = voxel.z | face << 16 | lodLevel << 19 | min(steps, 255) << 23 | hit << 31
 //   z = floatBitsToUint(t)
 //   w = material | storedNormal << 16      (VoxelAttr as stored; material 0 = miss)
 // y layout: bits 0..15 voxel.z, bits 16..18 face (0 none/start-inside, 1 +x, 2 -x, 3 +y, 4 -y,
-// 5 +z, 6 -z: the face normal), bits 19..30 min(steps, 4095), bit 31 hit.
-// A miss is (0, steps << 19, floatBitsToUint(+inf), 0).
+// 5 +z, 6 -z: the face normal), bits 19..22 lodLevel (e of the hit cell, 0..15; voxel is
+// the cell's min corner, M7), bits 23..30 min(steps, 255), bit 31 hit.
+// A miss is (0, min(steps, 255) << 23, floatBitsToUint(+inf), 0).
 struct VisibilityTexel {
     uint32_t x, y, z, w;
 };
@@ -339,7 +347,8 @@ struct DecodedVisibility {
     bool hit = false;
     ivec3 voxel{};
     ivec3 normal{};       // face normal (0,0,0) when face == 0
-    uint32_t steps = 0;   // clamped to 4095
+    uint32_t lodLevel = 0; // e of the hit cell (0..15)
+    uint32_t steps = 0;   // clamped to 255
     float t = 0.0f;
     uint16_t material = 0;
     uint16_t storedNormal = 0;
@@ -366,10 +375,11 @@ constexpr uint64_t voxelKey(ivec3 v) {
 constexpr uint64_t hashSlotValue(ivec3 v, uint32_t epoch) {
     return voxelKey(v) | (uint64_t(epoch & 0xFFFFu) << 48);
 }
-// Light cache key of a voxel face: voxelKey | face << 48, face the visibility face code 1..6
-// (never 0, so a key is never 0).
-constexpr uint64_t cacheKey(ivec3 v, uint32_t face) {
-    return voxelKey(v) | (uint64_t(face & 7u) << 48);
+// Light cache key of a cell face: voxelKey(cellMin) | face << 48 | lodLevel << 51, face the
+// visibility face code 1..6 (never 0, so a key is never 0), lodLevel the cell's e (0..15).
+// Cells of different e are different entries even when they share a min corner.
+constexpr uint64_t cacheKey(ivec3 v, uint32_t face, uint32_t lodLevel = 0) {
+    return voxelKey(v) | (uint64_t(face & 7u) << 48) | (uint64_t(lodLevel & 15u) << 51);
 }
 
 } // namespace tv

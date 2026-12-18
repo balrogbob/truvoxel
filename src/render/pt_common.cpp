@@ -101,15 +101,16 @@ vec3 shadingNormal(uint16_t storedNormal, ivec3 faceNormal) {
     return face;
 }
 
-vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint) {
+vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, int32_t size) {
     vec3 origin;
     for (int a = 0; a < 3; ++a) {
         const float lo = static_cast<float>(voxel[a]);
         if (faceNormal[a] != 0) {
-            const float plane = static_cast<float>(voxel[a] + (faceNormal[a] > 0 ? 1 : 0));
+            const float plane = static_cast<float>(voxel[a] + (faceNormal[a] > 0 ? size : 0));
             origin[a] = plane + static_cast<float>(faceNormal[a]) * kRayOffset;
         } else {
-            origin[a] = std::min(std::max(hitPoint[a], lo + kEdgeInset), lo + 1.0f - kEdgeInset);
+            origin[a] = std::min(std::max(hitPoint[a], lo + kEdgeInset),
+                                 (lo + static_cast<float>(size)) - kEdgeInset);
         }
     }
     return origin;

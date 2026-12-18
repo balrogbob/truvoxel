@@ -50,7 +50,9 @@ struct TvFrameUniforms {
     uint seed;
     float jitterX;
     float jitterY;
-    uint reserved2;
+    float lodScale;      // M7: 0 = LOD off (voxel/lod.hpp)
+    uint64_t lodNodes;   // TvNodeLod[node count]; 0 = LOD off
+    uint64_t reserved3;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
@@ -73,6 +75,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tv
 // voxel::VoxelAttr: material in bits 0..15, stored normal in bits 16..31.
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer TvAttrRef {
     uint a[];
+};
+// voxel::NodeLod (M7), 32 bytes, parallel to the nodes: a = (collapsedLo, collapsedHi,
+// exposedLo, exposedHi), b = (groups, repAttr, 0, 0).
+struct TvNodeLod {
+    uvec4 a;
+    uvec4 b;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvNodeLodRef {
+    TvNodeLod l[];
 };
 
 struct TvFrameStats {
@@ -202,10 +213,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tv
     TvCacheRebuild r;
 };
 #define TV_CACHE_DETECT 1u
-// cacheKey (gpu_types.hpp): voxelKey | face << 48.
-uint64_t tvCacheKey(ivec3 v, uint face) {
+// cacheKey (gpu_types.hpp): voxelKey(cellMin) | face << 48 | lodLevel << 51.
+uint64_t tvCacheKey(ivec3 v, uint face, uint lodLevel) {
     return uint64_t(uint(v.x) & 0xFFFFu) | (uint64_t(uint(v.y) & 0xFFFFu) << 16) |
-           (uint64_t(uint(v.z) & 0xFFFFu) << 32) | (uint64_t(face & 7u) << 48);
+           (uint64_t(uint(v.z) & 0xFFFFu) << 32) | (uint64_t(face & 7u) << 48) |
+           (uint64_t(lodLevel & 15u) << 51);
 }
 
 // Visibility texel packing (see gpu_types.hpp).
@@ -224,17 +236,21 @@ ivec3 tvDecodeFace(uint face) {
     uint axis = (face - 1u) >> 1;
     return axis == 0u ? ivec3(s, 0, 0) : (axis == 1u ? ivec3(0, s, 0) : ivec3(0, 0, s));
 }
-uvec4 tvPackVisibility(bool hit, ivec3 voxel, ivec3 normal, uint steps, float t, uint attr) {
-    uint s = min(steps, 4095u) << 19;
+uvec4 tvPackVisibility(bool hit, ivec3 voxel, ivec3 normal, uint lodLevel, uint steps, float t,
+                       uint attr) {
+    uint s = min(steps, 255u) << 23;
     if (!hit) return uvec4(0u, s, 0x7f800000u, 0u); // t = +inf bits
     return uvec4(uint(voxel.x) | (uint(voxel.y) << 16),
-                 uint(voxel.z) | (tvEncodeFace(normal) << 16) | s | 0x80000000u,
+                 uint(voxel.z) | (tvEncodeFace(normal) << 16) | ((lodLevel & 15u) << 19) | s |
+                     0x80000000u,
                  floatBitsToUint(t), attr);
 }
 bool tvVisHit(uvec4 v) { return (v.y & 0x80000000u) != 0u; }
 ivec3 tvVisVoxel(uvec4 v) { return ivec3(int(v.x & 0xFFFFu), int(v.x >> 16), int(v.y & 0xFFFFu)); }
 ivec3 tvVisNormal(uvec4 v) { return tvDecodeFace((v.y >> 16) & 7u); }
-uint tvVisSteps(uvec4 v) { return (v.y >> 19) & 0xFFFu; }
+uint tvVisLodLevel(uvec4 v) { return (v.y >> 19) & 15u; }
+int tvVisCellSize(uvec4 v) { return 1 << int(tvVisLodLevel(v)); }
+uint tvVisSteps(uvec4 v) { return (v.y >> 23) & 0xFFu; }
 float tvVisT(uvec4 v) { return uintBitsToFloat(v.z); }
 uint tvVisMaterial(uvec4 v) { return v.w & 0xFFFFu; }
 uint tvVisStoredNormal(uvec4 v) { return v.w >> 16; }

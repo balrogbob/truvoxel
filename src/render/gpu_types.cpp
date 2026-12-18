@@ -11,7 +11,7 @@ namespace tv {
 
 namespace {
 
-constexpr uint32_t kMaxPackedSteps = 4095;
+constexpr uint32_t kMaxPackedSteps = 255;
 constexpr uint32_t kHitBit = 0x80000000u;
 
 uint32_t floatBits(float value) { return std::bit_cast<uint32_t>(value); }
@@ -71,16 +71,17 @@ ivec3 decodeFace(uint32_t face) {
 }
 
 VisibilityTexel packVisibility(const DecodedVisibility& v) {
-    const uint32_t steps = std::min(v.steps, kMaxPackedSteps) << 19;
+    const uint32_t steps = std::min(v.steps, kMaxPackedSteps) << 23;
     if (!v.hit) {
         return VisibilityTexel{0u, steps, floatBits(std::numeric_limits<float>::infinity()), 0u};
     }
+    const uint32_t lod = (v.lodLevel & 15u) << 19;
     const uint32_t vx = static_cast<uint32_t>(v.voxel.x) & 0xFFFFu;
     const uint32_t vy = static_cast<uint32_t>(v.voxel.y) & 0xFFFFu;
     const uint32_t vz = static_cast<uint32_t>(v.voxel.z) & 0xFFFFu;
     VisibilityTexel texel{};
     texel.x = vx | (vy << 16);
-    texel.y = vz | (encodeFace(v.normal) << 16) | steps | kHitBit;
+    texel.y = vz | (encodeFace(v.normal) << 16) | lod | steps | kHitBit;
     texel.z = floatBits(v.t);
     texel.w = static_cast<uint32_t>(v.material) | (static_cast<uint32_t>(v.storedNormal) << 16);
     return texel;
@@ -92,7 +93,8 @@ DecodedVisibility unpackVisibility(const VisibilityTexel& texel) {
     v.voxel = ivec3(static_cast<int32_t>(texel.x & 0xFFFFu), static_cast<int32_t>(texel.x >> 16),
                     static_cast<int32_t>(texel.y & 0xFFFFu));
     v.normal = decodeFace((texel.y >> 16) & 7u);
-    v.steps = (texel.y >> 19) & 0xFFFu;
+    v.lodLevel = (texel.y >> 19) & 15u;
+    v.steps = (texel.y >> 23) & 255u;
     v.t = bitsFloat(texel.z);
     v.material = static_cast<uint16_t>(texel.w & 0xFFFFu);
     v.storedNormal = static_cast<uint16_t>(texel.w >> 16);

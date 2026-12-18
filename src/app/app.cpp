@@ -38,9 +38,11 @@
 #include "render/pt_compare.hpp"
 #include "render/readback.hpp"
 #include "render/reprojection.hpp"
+#include "render/stability.hpp"
 #include "render/traversal_check.hpp"
 #include "render/voxel_renderer.hpp"
 #include "render/voxel_scene.hpp"
+#include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 #include "world/scenes.hpp"
@@ -115,6 +117,26 @@ constexpr double kCacheBudgetMax = 4.0;           // --cache-budget (refresh pat
 constexpr double kCacheFootprintMax = 1e6;        // --cache-footprint (pixels across)
 constexpr uint32_t kCacheReferenceTileMin = 2;    // --cache-reference-tile
 constexpr uint32_t kCacheReferenceTileMax = 16;
+// M7 level of detail (--lod-bias, --stability-check, --lod-check; criteria in app.hpp).
+constexpr double kLodBiasMin = 0.25;
+constexpr double kLodBiasMax = 8.0;
+constexpr uint32_t kLodCheckMinFrames = 16;    // --lod-check F: F frames per phase
+constexpr uint32_t kLodCheckMaxFrames = 256;
+constexpr uint32_t kLodCheckPhases = 2;        // LOD off, then LOD on
+constexpr uint32_t kStabilityFrames = 64;      // --stability-check: frames rendered
+constexpr uint32_t kLodImageTile = 8;          // tile size of the LOD image comparison
+constexpr double kStabilityLimit = 0.012;      // relative flicker of frames 62 and 63 (terrain 256
+                                                // at 240x135 on lavapipe: 0.005; 0.042 without
+                                                // the TAA jitter correction)
+constexpr double kLodStepsLimit = 0.9;         // steps on / steps off (terrain 1024 at 240x135,
+                                                // bias 1: 0.83; image diff 0.07)
+constexpr double kLodFlickerLimit = 1.5;       // flicker on <= limit * flicker off + slack (a
+                                                // regression guard: at 32 frames per phase both
+                                                // are mostly convergence noise, 0.013 vs 0.017)
+constexpr double kLodFlickerSlack = 1e-4;
+constexpr double kLodImageLimit = 0.10;        // tile difference of the last frames, LOD off vs on
+constexpr double kMinMeanLum = 0.01;           // mean luminance floor of a checked image (a black or
+                                                // empty render must not pass as stable)
 
 // The keys of the debug views, in view order: 1..9 then 0 (view 9 = cache).
 constexpr std::array<Key, kDebugViewCount> kViewKeys = {
@@ -253,10 +275,22 @@ void printUsage(std::FILE* out) {
                  "                     --frames is 4 F\n"
                  "  --cache-reference-tile T  tile size of the --cache-reference image comparison,\n"
                  "                     2..16 (default 8); needs --cache-reference\n"
+                 "  --lod on|off       level of detail (default on; F8 toggles): a cell that is at most\n"
+                 "                     --lod-bias pixels across is drawn as one solid or empty block. The M4..M6\n"
+                 "                     checks turn it off; --verify keeps it\n"
+                 "  --lod-bias F       LOD bias, 0.25..8 pixels (default 1)\n"
+                 "  --stability-check  still-camera flicker guard for TAA: 64 frames, the HDR images of\n"
+                 "                     frames 62 and 63 compared (relative difference limit 0.012, mean luminance\n"
+                 "                     at least 0.01); LOD and\n"
+                 "                     the cache off\n"
+                 "  --lod-check F      LOD off, then on, F frames each (16..256), still camera; steps ratio,\n"
+                 "                     flicker of the top third and tile difference of the last frames; --frames\n"
+                 "                     is 2 F\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
-                 "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check and the\n"
-                 "                     --cache-* checks are mutually exclusive\n"
+                 "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
+                 "                     --cache-* checks, --stability-check and --lod-check are mutually\n"
+                 "                     exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
@@ -403,6 +437,8 @@ struct OverlayInfo {
     const LightCacheStats& cache; // renderer.cacheStats()
     bool cacheOn;            // the cache is used for this frame
     bool cacheDetect;        // --cache-detect
+    bool lodOn;              // level of detail is used for this frame
+    float lodBias;           // --lod-bias
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -505,8 +541,12 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
     } else {
         text.print(1, row++, DebugText::Grey, "light cache: off (F7)");
     }
+    if (o.lodOn)
+        text.print(1, row++, DebugText::Green, "lod: on (bias %.2f, F8)", static_cast<double>(o.lodBias));
+    else
+        text.print(1, row++, DebugText::Grey, "lod: off (F8)");
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  right-drag look");
-    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  Esc quit");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  Esc quit");
 
     text.setBackground(false);
 }
@@ -515,10 +555,15 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
 // the GPU unique-voxel count with the CPU count of the same texels. Returns true when it passed.
 bool verifyLastFrame(const voxel::VoxelTree& tree, const VoxelRenderer& renderer,
                      const ImageReadback& readback, const AppOptions& options,
-                     bool countedLastFrame) {
+                     bool countedLastFrame, std::span<const voxel::NodeLod> lodNodes) {
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
-    const TraversalCheckResult result =
-        checkTraversal(tree, renderer.frameUniforms(), texels, options.verifyStride);
+    // The verified frame's own uniforms (lodScale included); the LOD data only when that frame used LOD.
+    const FrameUniforms& frame = renderer.frameUniforms();
+    const bool lodOnFrame = frame.lodNodes != 0 && frame.lodScale > 0.0f;
+    TV_LOG_INFO("verify: level of detail %s", lodOnFrame ? "on" : "off");
+    const TraversalCheckResult result = checkTraversal(
+        tree, frame, texels, options.verifyStride,
+        lodOnFrame ? lodNodes : std::span<const voxel::NodeLod>{});
 
     TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing, %llu mismatches",
                 static_cast<unsigned long long>(result.checked), options.verifyStride,
@@ -1057,6 +1102,140 @@ bool runCacheNoise(const AppOptions& options, const std::vector<CacheNoisePhase>
     return passed;
 }
 
+// Two consecutive HDR frames (RGB, linear, row-major) of a still view: A and B.
+struct HdrPair {
+    bool captured = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<vec3> a;
+    std::vector<vec3> b;
+};
+
+// The RGB of an RGBA16F readback (alpha dropped), decoded to floats.
+std::vector<vec3> copyRgb(const ImageReadback& readback) {
+    const VkExtent2D extent = readback.extent();
+    const size_t pixels = static_cast<size_t>(extent.width) * extent.height;
+    const auto* halves = static_cast<const uint16_t*>(readback.data());
+    std::vector<vec3> rgb(pixels);
+    for (size_t i = 0; i < pixels; ++i)
+        rgb[i] = vec3(halfToFloat(halves[4 * i]), halfToFloat(halves[4 * i + 1]),
+                      halfToFloat(halves[4 * i + 2]));
+    return rgb;
+}
+
+uint64_t countNonFinite(const std::vector<vec3>& image) {
+    uint64_t count = 0;
+    for (const vec3& p : image)
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) ++count;
+    return count;
+}
+
+// The two readbacks (both filled; the device is idle) as a pair.
+HdrPair captureHdrPair(const ImageReadback& first, const ImageReadback& second) {
+    HdrPair pair;
+    pair.captured = true;
+    pair.width = first.extent().width;
+    pair.height = first.extent().height;
+    pair.a = copyRgb(first);
+    pair.b = copyRgb(second);
+    return pair;
+}
+
+// --stability-check: flicker of the still path-traced view between frames 62 and 63 of 64
+// (frameDifference over all rows). Passes if no pixel is non-finite, relative <= limit and the
+// mean luminance of frame 62 is at least kMinMeanLum.
+bool runStabilityCheck(const HdrPair& pair) {
+    if (!pair.captured) {
+        TV_LOG_ERROR("stability-check: the last frames were not rendered (the window closed early?)");
+        return false;
+    }
+    const FrameDiff d = frameDifference(pair.a, pair.b, pair.width, pair.height, 0, pair.height);
+    const bool lumOk = d.meanLum >= kMinMeanLum;                                     // false for NaN
+    const bool passed = d.nonFinite == 0 && d.relative <= kStabilityLimit && lumOk; // false for NaN
+    TV_LOG_INFO("stability-check: frames %u and %u of %u, %ux%u, non-finite pixels %llu",
+                kStabilityFrames - 2, kStabilityFrames - 1, kStabilityFrames, pair.width, pair.height,
+                static_cast<unsigned long long>(d.nonFinite));
+    TV_LOG_INFO("stability-check: meanAbs %.6f relative %.6f limit %.4f -> %s", d.meanAbs, d.relative,
+                kStabilityLimit, passed ? "PASS" : "FAIL");
+    TV_LOG_INFO("stability-check: meanLum %.6f min %.4f -> %s", d.meanLum, kMinMeanLum,
+                lumOk ? "PASS" : "FAIL");
+    return passed;
+}
+
+// Per-phase data of --lod-check: the phase's last counted stats and its last two HDR frames.
+struct LodCheckPhase {
+    bool captured = false;
+    VoxelFrameStats stats;   // renderer.lastStats() at the phase end (frames in flight: an earlier frame)
+    HdrPair hdr;             // frames F-2 and F-1 of the phase
+    double msPerFrame = 0.0; // wall clock per frame over frames 2..F (device idle at both ends)
+};
+
+// --lod-check F: phase 0 is LOD off, phase 1 LOD on (--lod-bias), both still. Metrics:
+// stepsRatio = steps on / steps off (averageSteps of the counted stats); flicker off / on =
+// frameDifference(A, B) relative over the top third of the image; imageDiff = tileDifference of
+// the last frames (off vs on); the mean luminance of each phase's last frame B must be at least
+// kMinMeanLum. Passes if no image has non-finite pixels, stepsRatio <= kLodStepsLimit,
+// flickerOn <= kLodFlickerLimit * flickerOff + kLodFlickerSlack, imageDiff <= kLodImageLimit and
+// both mean luminances are at least kMinMeanLum.
+bool runLodCheck(const AppOptions& options, const std::vector<LodCheckPhase>& phases) {
+    for (size_t p = 0; p < phases.size(); ++p) {
+        if (!phases[p].captured || !phases[p].hdr.captured || !phases[p].stats.valid) {
+            TV_LOG_ERROR("lod-check: phase %zu was not rendered or has no counted stats (the window "
+                         "closed early?)", p + 1);
+            return false;
+        }
+    }
+    const LodCheckPhase& off = phases[0];
+    const LodCheckPhase& on = phases[1];
+    const uint32_t width = off.hdr.width;
+    const uint32_t height = off.hdr.height;
+    if (on.hdr.width != width || on.hdr.height != height) {
+        TV_LOG_ERROR("lod-check: the phases rendered different sizes");
+        return false;
+    }
+
+    const double stepsOff = off.stats.averageSteps;
+    const double stepsOn = on.stats.averageSteps;
+    const double stepsRatio = stepsOff > 0.0 ? stepsOn / stepsOff
+                                             : std::numeric_limits<double>::quiet_NaN();
+    const uint32_t flickerRows = std::max<uint32_t>(1, height / 3);
+    const double flickerOff =
+        frameDifference(off.hdr.a, off.hdr.b, width, height, 0, flickerRows).relative;
+    const double flickerOn =
+        frameDifference(on.hdr.a, on.hdr.b, width, height, 0, flickerRows).relative;
+    const double imageDiff = tileDifference(off.hdr.b, on.hdr.b, width, height, kLodImageTile);
+    const uint64_t nonFinite = countNonFinite(off.hdr.a) + countNonFinite(off.hdr.b) +
+                               countNonFinite(on.hdr.a) + countNonFinite(on.hdr.b);
+    const double lumOff = frameDifference(off.hdr.b, off.hdr.b, width, height, 0, height).meanLum;
+    const double lumOn = frameDifference(on.hdr.b, on.hdr.b, width, height, 0, height).meanLum;
+
+    const bool stepsOk = stepsRatio <= kLodStepsLimit;                                       // NaN fails
+    const bool flickerOk = flickerOn <= kLodFlickerLimit * flickerOff + kLodFlickerSlack;   // NaN fails
+    const bool imageOk = imageDiff <= kLodImageLimit;                                        // NaN fails
+    const bool lumOk = lumOff >= kMinMeanLum && lumOn >= kMinMeanLum; // NaN fails
+    const bool finiteOk = nonFinite == 0;
+    const bool passed = stepsOk && flickerOk && imageOk && lumOk && finiteOk;
+
+    TV_LOG_INFO("lod-check: %u frames per phase, %ux%u, bias %.3f; stats frames %llu (off) and %llu (on)",
+                options.lodCheck, width, height, static_cast<double>(options.lodBias),
+                static_cast<unsigned long long>(off.stats.frameNumber),
+                static_cast<unsigned long long>(on.stats.frameNumber));
+    TV_LOG_INFO("lod-check: steps off %.4f on %.4f ratio %.4f limit %.2f -> %s", stepsOff, stepsOn,
+                stepsRatio, kLodStepsLimit, stepsOk ? "PASS" : "FAIL");
+    TV_LOG_INFO("lod-check: flicker off %.6f on %.6f limit %.2f x off + %.0e -> %s", flickerOff,
+                flickerOn, kLodFlickerLimit, kLodFlickerSlack, flickerOk ? "PASS" : "FAIL");
+    TV_LOG_INFO("lod-check: image diff %.5f (tile %u) limit %.3f -> %s", imageDiff, kLodImageTile,
+                kLodImageLimit, imageOk ? "PASS" : "FAIL");
+    TV_LOG_INFO("lod-check: mean luminance off %.6f on %.6f min %.4f -> %s", lumOff, lumOn,
+                kMinMeanLum, lumOk ? "PASS" : "FAIL");
+    TV_LOG_INFO("lod-check: non-finite pixels %llu -> %s", static_cast<unsigned long long>(nonFinite),
+                finiteOk ? "PASS" : "FAIL");
+    TV_LOG_INFO("lod-check: wall clock per frame off %.3f ms, on %.3f ms over frames 2..F of each phase "
+                "(not a GPU timing on every driver)", off.msPerFrame, on.msPerFrame);
+    TV_LOG_INFO("lod-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
 } // namespace
 
 AppOptions parseOptions(int argc, char** argv) {
@@ -1205,6 +1384,14 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.cacheShadowCheck = true;
         } else if (std::strcmp(arg, "--cache-noise-check") == 0) {
             opts.cacheNoiseCheck = parseUnsigned(arg, takeValue(argc, argv, i), kCacheNoiseMinFrames, kCacheNoiseMaxFrames);
+        } else if (std::strcmp(arg, "--lod") == 0) {
+            opts.lod = parseOnOff(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--lod-bias") == 0) {
+            opts.lodBias = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), kLodBiasMin, kLodBiasMax));
+        } else if (std::strcmp(arg, "--stability-check") == 0) {
+            opts.stabilityCheck = true;
+        } else if (std::strcmp(arg, "--lod-check") == 0) {
+            opts.lodCheck = parseUnsigned(arg, takeValue(argc, argv, i), kLodCheckMinFrames, kLodCheckMaxFrames);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -1216,10 +1403,11 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.temporalCheck ? 1 : 0) + (opts.denoiseCheck != 0 ? 1 : 0) +
                       (opts.taaCheck ? 1 : 0) + (opts.cacheReference != 0 ? 1 : 0) +
                       (opts.cacheRevisitCheck ? 1 : 0) + (opts.cacheShadowCheck ? 1 : 0) +
-                      (opts.cacheNoiseCheck != 0 ? 1 : 0);
+                      (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
+                      (opts.lodCheck != 0 ? 1 : 0);
     if (modes > 1)
-        usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check and the "
-                   "--cache-* checks are mutually exclusive");
+        usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
+                   "--cache-* checks, --stability-check and --lod-check are mutually exclusive");
     if (ratioGiven && opts.denoiseCheck == 0)
         usageError("--denoise-check-ratio requires --denoise-check");
     if (tileGiven && opts.cacheReference == 0)
@@ -1256,8 +1444,12 @@ AppOptions parseOptions(int argc, char** argv) {
     }
 
     // The M5 checks test the per-pixel path tracer, so the light cache is off for them.
-    if (opts.ptReference != 0 || opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck)
-        opts.lightCache = false;
+    const bool m5Checks = opts.ptReference != 0 || opts.temporalCheck || opts.denoiseCheck != 0 ||
+                          opts.taaCheck;
+    if (m5Checks || opts.stabilityCheck) opts.lightCache = false;
+    // M7: every M4..M6 check and --stability-check force LOD off (--verify and --lod-check do not;
+    // --lod-check sets LOD per phase).
+    if (m5Checks || cacheChecks || opts.stabilityCheck) opts.lod = false;
 
     if (opts.temporalCheck) {
         if (framesGiven && opts.frames < kTemporalMinFrames)
@@ -1326,6 +1518,25 @@ AppOptions parseOptions(int argc, char** argv) {
             usageError("--cache-noise-check " + std::to_string(opts.cacheNoiseCheck) + " needs --frames " +
                        std::to_string(frames) + " (4 F), got " + std::to_string(opts.frames));
         opts.frames = frames;
+    }
+
+    if (opts.stabilityCheck) {
+        if (framesGiven && opts.frames != kStabilityFrames)
+            usageError("--stability-check needs --frames " + std::to_string(kStabilityFrames) +
+                       ", got " + std::to_string(opts.frames));
+        opts.frames = kStabilityFrames;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.denoise = true;
+        opts.taa = true;
+    }
+    if (opts.lodCheck != 0) {
+        const uint32_t frames = kLodCheckPhases * opts.lodCheck; // two phases of F frames
+        if (framesGiven && opts.frames != frames)
+            usageError("--lod-check " + std::to_string(opts.lodCheck) + " needs --frames " +
+                       std::to_string(frames) + " (2 F), got " + std::to_string(opts.frames));
+        opts.frames = frames;
+        opts.view = static_cast<uint32_t>(DebugView::PathTraced);
+        opts.countUnique = true; // the phases' stats (averageSteps)
     }
 
     const bool needsLastFrame = opts.verify || !opts.screenshot.empty();
@@ -1419,6 +1630,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     ImageReadback screenshotReadback(context, allocator);
     ImageReadback denoiseReadback(context, allocator);
     ImageReadback taaReadback(context, allocator);
+    ImageReadback hdrA(context, allocator); // --stability-check, --lod-check: frames period-2
+    ImageReadback hdrB(context, allocator); // ... and period-1 (the HDR image, after TAA)
     VoxelRenderer renderer(context, allocator, heap, pipelines, deletions, kFramesInFlight);
 
     std::array<GpuMaterial, kMaxMaterials> materials{};
@@ -1509,15 +1722,29 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool cacheShadowing = options.cacheShadowCheck;
     const bool cacheNoising = options.cacheNoiseCheck != 0;
     const bool cacheChecking = cacheReferencing || cacheRevisiting || cacheShadowing || cacheNoising;
-    const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking || cacheChecking;
-    const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking;
-    const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking || cacheChecking;
+    // M7: --stability-check (still, LOD and cache off) and --lod-check (LOD per phase) fix the
+    // view, the camera and the settings too. The HDR frames they read: period-2 and period-1.
+    const bool stabilityChecking = options.stabilityCheck;
+    const bool lodChecking = options.lodCheck != 0;
+    const uint32_t hdrPeriod = lodChecking ? options.lodCheck : (stabilityChecking ? kStabilityFrames : 0);
+    const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
+                          cacheChecking || stabilityChecking || lodChecking;
+    const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking ||
+                               stabilityChecking || lodChecking;
+    const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking ||
+                           cacheChecking || stabilityChecking || lodChecking;
     const bool verifying = options.verify;
+    // --verify: the LOD data of the tree (the same tree the scene was uploaded from).
+    const std::vector<voxel::NodeLod> verifyLod =
+        verifying ? voxel::buildLod(tree) : std::vector<voxel::NodeLod>{};
     const bool screenshotting = !options.screenshot.empty();
     bool lastFrameRecorded = false;
     bool lastFrameCounted = false;
     bool temporalRecorded = false;
     bool lightCacheOn = options.lightCache;  // F7 toggles (scripted modes lock it)
+    bool lodOn = options.lod;                // level of detail (--lod-check sets it per phase)
+    std::vector<LodCheckPhase> lodPhases(kLodCheckPhases);
+    std::chrono::steady_clock::time_point lodPhaseStart{};
     // --cache-revisit-check: the camera the still frames use, restored exactly at the end.
     const Camera revisitStart = camera;
     std::vector<GpuHistory> revisitBefore;   // history of the last still frame
@@ -1622,10 +1849,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
             if (!scripted && window.keyPressed(kViewKeys[i])) view = i;
         }
-        if (!referencing && window.keyPressed(Key::Tab)) counting = !counting;
+        if (!referencing && !lodChecking && window.keyPressed(Key::Tab)) counting = !counting;
         if (!denoiseLocked && window.keyPressed(Key::F5)) denoiseOn = !denoiseOn;
         if (!taaLocked && window.keyPressed(Key::F6)) taaOn = !taaOn;
         if (!scripted && window.keyPressed(Key::F7)) lightCacheOn = !lightCacheOn;
+        if (!scripted && window.keyPressed(Key::F8)) lodOn = !lodOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
 
         // Only reset the fence once we know work will be submitted for it.
@@ -1681,6 +1909,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         params.pathTrace.cacheCap = options.cacheCap;
         params.pathTrace.cacheBudget = options.cacheBudget;
         params.pathTrace.cacheShowFootprint = options.cacheFootprint;
+        // --lod-check: phase p = frameNumber / F; phase 0 is LOD off, phase 1 LOD on (--lod-bias).
+        params.lod.enabled = lodChecking ? frameNumber / options.lodCheck == 1 : lodOn;
+        params.lod.bias = options.lodBias;
         if (cacheNoising) params.pathTrace.seed = kCacheNoiseSeeds[noisePhase % 2];
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
@@ -1716,6 +1947,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (cacheNoising && !lastFrame && (frameNumber + 1) % options.cacheNoiseCheck == 0)
             verifyReadback.addPass(graph, "cache_noise_readback", visibility, renderExtent,
                                    static_cast<uint32_t>(sizeof(VisibilityTexel)));
+        // --stability-check, --lod-check: the HDR image of frames period-2 (A) and period-1 (B),
+        // read back when the device is idle at the period's end.
+        if (hdrPeriod != 0 && frameNumber % hdrPeriod == hdrPeriod - 2)
+            hdrA.addPass(graph, "hdr_a_readback", hdr, renderExtent, 8);
+        if (hdrPeriod != 0 && frameNumber % hdrPeriod == hdrPeriod - 1)
+            hdrB.addPass(graph, "hdr_b_readback", hdr, renderExtent, 8);
 
         // Overlay text is built after addPasses so the sample count shows this frame, and before
         // graph.execute, since the present pass reads its address.
@@ -1745,7 +1982,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    options.historyCap,
                                    renderer.cacheStats(),
                                    params.pathTrace.lightCache,
-                                   options.cacheDetect};
+                                   options.cacheDetect,
+                                   params.lod.enabled,
+                                   options.lodBias};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -1845,6 +2084,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
 
         ++frameNumber;
 
+        // --lod-check: the phase clock starts when its first frame is done (device idle), so the
+        // startup and the first frame of each phase are not timed.
+        if (lodChecking && frameNumber % options.lodCheck == 1) {
+            context.waitIdle();
+            lodPhaseStart = std::chrono::steady_clock::now();
+        }
+
         // Idle the device at the frames the checks read back (the readbacks then belong to them).
         if (cacheRevisiting && frameNumber == kCacheRevisitTurnFrame) {
             context.waitIdle();
@@ -1864,6 +2110,16 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             phase.texels = copyTexels(verifyReadback);
             phase.msPerFrame = millisecondsPer(noisePhaseStart, split, options.cacheNoiseCheck);
             noisePhaseStart = split;
+        }
+        // --lod-check: at each phase end (device idle) the phase's stats and its last two HDR frames.
+        if (lodChecking && frameNumber % options.lodCheck == 0) {
+            context.waitIdle();
+            const auto split = std::chrono::steady_clock::now();
+            LodCheckPhase& phase = lodPhases[frameNumber / options.lodCheck - 1];
+            phase.captured = true;
+            phase.stats = renderer.lastStats();
+            phase.hdr = captureHdrPair(hdrA, hdrB);
+            phase.msPerFrame = millisecondsPer(lodPhaseStart, split, options.lodCheck - 1);
         }
 
         if (temporalFrame) {
@@ -1895,7 +2151,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             TV_LOG_ERROR("verify/screenshot: the last frame was not rendered");
             runFailed = true;
         } else {
-            if (verifying && !verifyLastFrame(tree, renderer, verifyReadback, options, lastFrameCounted))
+            if (verifying &&
+                !verifyLastFrame(tree, renderer, verifyReadback, options, lastFrameCounted, verifyLod))
                 runFailed = true;
             if (screenshotting) {
                 const VkExtent2D shotExtent = screenshotReadback.extent();
@@ -1935,6 +2192,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                         verifyReadback, lastFrameRecorded))
         runFailed = true;
     if (cacheNoising && !runCacheNoise(options, noisePhases))
+        runFailed = true;
+    if (stabilityChecking) {
+        HdrPair pair;
+        if (lastFrameRecorded) pair = captureHdrPair(hdrA, hdrB); // the device is idle here
+        if (!runStabilityCheck(pair)) runFailed = true;
+    }
+    if (lodChecking && !runLodCheck(options, lodPhases))
         runFailed = true;
 
     // Release everything this function created. Pending deletions reference the heap and the

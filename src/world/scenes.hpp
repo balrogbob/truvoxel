@@ -1,7 +1,7 @@
 #pragma once
 // Named demo/benchmark scenes for the app (CPU). Every scene lives in a rootLevel 8 tree
 // (65536^3 voxels = 163.84 m per axis at 2.5 mm). Full-resolution content is a patch of the
-// tree until streaming/LOD arrive (docs/PLAN.md M8).
+// tree until streaming arrives (docs/PLAN.md M9).
 #include <cstdint>
 #include <string>
 

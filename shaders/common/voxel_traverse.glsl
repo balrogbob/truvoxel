@@ -1,5 +1,6 @@
-// Hierarchical DDA over the sparse 64-tree: GLSL port of voxel::raycast() (src/voxel/raycast.cpp).
-// Comments name the C++ step each block implements. Floats only, no recursion, no doubles.
+// Hierarchical DDA over the sparse 64-tree: GLSL port of voxel::raycast() (src/voxel/raycast.cpp)
+// with the M7 level of detail of voxel/lod.hpp and voxel/raycast.hpp. Comments name the C++ step
+// each block implements. Floats only, no recursion, no doubles.
 // `precise` on every float that carries a parameter t, a position or a plane crossing stops
 // FMA contraction so the GPU result matches the CPU build (-ffp-contract=off).
 #ifndef TV_VOXEL_TRAVERSE_GLSL
@@ -7,6 +8,8 @@
 
 #include "common/gpu_types.glsl"
 
+// One hit. For a plain voxel hit level = 0 and voxel is the voxel. For an LOD hit, level = e of
+// the solid cell (size 2^e, min corner `voxel`), and attr is the cell's attribute (lod.hpp).
 struct TvHit {
     bool hit;
     float t;
@@ -14,7 +17,56 @@ struct TvHit {
     ivec3 normal;
     uint attr;   // VoxelAttr as stored: material | normal << 16
     uint steps;  // loop iterations, including the finding one (clamped by the caller if needed)
+    uint level;  // lodLevel e of the hit cell (RayHit::lodLevel); 0 for a voxel
 };
+
+// LOD state of one frame (lod.hpp, LodView). scale <= 0 (or no node data) = LOD off: the
+// traversal never dereferences nodes then.
+struct TvLod {
+    TvNodeLodRef nodes;  // NodeLod[node count], parallel to the nodes
+    vec3 camera;         // tree space (FrameUniforms::cameraPosition)
+    float scale;         // FrameUniforms::lodScale
+};
+
+// LodView of this frame: enabled iff lodNodes != 0 and lodScale > 0 (lod.hpp, LodView::enabled).
+TvLod tvLodFromFrame(TvFrameUniforms f) {
+    TvLod lod;
+    lod.scale = f.lodNodes == uint64_t(0) ? 0.0 : f.lodScale;
+    lod.nodes = TvNodeLodRef(f.lodNodes);
+    lod.camera = f.cameraPosition;
+    return lod;
+}
+
+// LOD off (plain traversal).
+TvLod tvLodOff() {
+    TvLod lod;
+    lod.scale = 0.0;
+    lod.nodes = TvNodeLodRef(uint64_t(0));
+    lod.camera = vec3(0.0);
+    return lod;
+}
+
+// Leaf rule (lod.hpp, lodIsLeaf): the cell (cellMin, size) is a leaf if
+//   dist2 * (scale * scale) >= float(size) * float(size),
+// dist2 from the cell centre c = float(cellMin[a]) + 0.5 * float(size) to the camera, in that
+// float order. scale <= 0 never makes a leaf.
+bool tvLodIsLeaf(TvLod lod, ivec3 cellMin, int size) {
+    if (!(lod.scale > 0.0)) {
+        return false;
+    }
+    const float fs = float(size);
+    precise float cx = float(cellMin.x) + 0.5 * fs;
+    precise float cy = float(cellMin.y) + 0.5 * fs;
+    precise float cz = float(cellMin.z) + 0.5 * fs;
+    precise float dx = cx - lod.camera.x;
+    precise float dy = cy - lod.camera.y;
+    precise float dz = cz - lod.camera.z;
+    precise float dist2 = (dx * dx + dy * dy) + dz * dz;
+    precise float scale2 = lod.scale * lod.scale;
+    precise float lhs = dist2 * scale2;
+    precise float rhs = fs * fs;
+    return lhs >= rhs;
+}
 
 // Finite test on the bit pattern (isnan/isinf may not be preserved by every shader compiler).
 bool tvIsFinite(float x) {
@@ -38,6 +90,32 @@ uint tvMaskRank(uvec4 n, uint i) {
     return uint(bitCount(n.x)) + uint(bitCount(n.y & ((1u << j) - 1u)));
 }
 
+// groupChildMask(g) (lod.hpp) = 0x330033 << (2 gx + 8 gy + 32 gz) as two words (lo, hi). The
+// shifts used are 0, 2, 8, 10 (groups 0..3, bits 0..31 with no spill into the high word) and
+// 32, 34, 40, 42 (groups 4..7, all in the high word). The branches keep every shift below 32.
+uvec2 tvGroupMask(uint g) {
+    const uint shift = 2u * (g & 1u) + 8u * ((g >> 1u) & 1u) + 32u * (g >> 2u);
+    if (shift >= 32u) {
+        return uvec2(0u, 0x330033u << (shift - 32u));
+    }
+    return uvec2(0x330033u << shift, 0u);
+}
+
+// groupRep(N, g) (lod.hpp): C = collapsed & groupChildMask(g); E = C & exposed;
+// j = lowest set bit of (E != 0 ? E : C); slot = childBase + rankBelow(mask, j); level 1: the
+// voxel attribute, else the child's repAttr.
+// n = node N (mask, childBase), ln = its NodeLod. Only called when groups bit g is set, so C is
+// non-empty. The 64-bit sets are two 32-bit words: lo = bits 0..31, hi = bits 32..63.
+uint tvGroupRep(uvec4 n, TvNodeLod ln, TvAttrRef attrs, TvNodeLodRef lodNodes, int level, uint g) {
+    const uvec2 gm = tvGroupMask(g);
+    const uvec2 c = uvec2(ln.a.x & gm.x, ln.a.y & gm.y);          // collapsed & groupChildMask(g)
+    const uvec2 e = c & uvec2(ln.a.z, ln.a.w);                    // & exposed
+    const uvec2 s = (e.x != 0u || e.y != 0u) ? e : c;
+    const uint j = s.x != 0u ? uint(findLSB(s.x)) : 32u + uint(findLSB(s.y));
+    const uint slot = n.z + tvMaskRank(n, j);
+    return level == 1 ? attrs.a[slot] : lodNodes.l[slot].b.y;
+}
+
 // Same aligned cell of size 4^level (C++ sameCell).
 bool tvSameCell(ivec3 a, ivec3 b, int level) {
     int sh = 2 * level;
@@ -49,10 +127,13 @@ int tvVoxelCoord(float p, int hi) {
     return int(floor(clamp(p, 0.0, float(hi))));
 }
 
-// Traces one ray through the tree rooted at node 0 at level rootLevel. Returns the first solid
-// voxel with t <= tMax. origin/dir are tree space; dir need not be normalized. Returns a miss
-// with steps = 0 for a non-finite input, a zero direction or an empty entry, as the CPU does.
-TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, uint rootLevel, vec3 origin, vec3 dir, float tMax) {
+// Traces one ray through the tree rooted at node 0 at level rootLevel, with the LOD state lod
+// (tvLodFromFrame, or tvLodOff()). Returns the first solid voxel, or with LOD on the first
+// solid cell (lod.hpp), with t <= tMax. origin/dir are tree space; dir need not be normalized.
+// Returns a miss with steps = 0 for a non-finite input, a zero direction or an empty entry, as
+// the CPU does.
+TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                 vec3 dir, float tMax) {
     rootLevel = min(rootLevel, 8u);   // nodeAt[9] holds levels 0..8
     TvHit r;
     r.hit = false;
@@ -61,6 +142,7 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, uint rootLevel, vec3 origin, 
     r.normal = ivec3(0);
     r.attr = 0u;
     r.steps = 0u;
+    r.level = 0u;
 
     const float kTinyDirection = 1e-30;
 
@@ -141,35 +223,103 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, uint rootLevel, vec3 origin, 
     ivec3 v = vox;
     precise float t = tStart;
 
+    // LOD on iff the frame has node data and lodScale > 0 (tvLodFromFrame; scale <= 0 = off).
+    const bool lodOn = lod.scale > 0.0;
     for (uint it = 0u; it < cap; ++it) {
         r.steps = it + 1u;
 
-        // Descend while the child is a node; stop at an empty child (skip its cell) or at a set
-        // voxel bit on level 1 (hit).
+        // Descend while the child is a node. Stop at an empty cell (skip it; size and cellMin
+        // are set for the exit below) or at a solid cell (hit). With LOD on (lodOn) each node of
+        // level L is checked in this order (lod.hpp, raycast.cpp lod steps 1, 3); with LOD off
+        // only steps 2 and 4 run, which is the pre-M7 plain descent:
+        // 1. the group of v (2 x 2 x 2 children, size 2 sc) if it is a leaf;
+        // 2. the child of v: at L == 1 the voxel itself;
+        // 3. at L >= 2 the child if it is a leaf: solid iff its mask bit and its collapsed bit;
+        // 4. otherwise the child node if its mask bit is set, else an empty child.
+        int size = 0;
+        ivec3 cellMin = ivec3(0);
         for (;;) {
             const int shift = 2 * (level - 1);
-            const uint i = uint((v.x >> shift) & 3) + 4u * uint((v.y >> shift) & 3) +
-                           16u * uint((v.z >> shift) & 3);   // childIndex(local)
-            const uvec4 n = nodes.n[nodeAt[level]];
-            if (!tvMaskBit(n, i)) {
-                break;
+            const int sc = 1 << shift;               // child size
+            const uint lx = uint((v.x >> shift) & 3);
+            const uint ly = uint((v.y >> shift) & 3);
+            const uint lz = uint((v.z >> shift) & 3);
+            const uint i = lx + 4u * ly + 16u * lz;   // childIndex(local)
+            const uint nodeIdx = nodeAt[level];
+            const uvec4 n = nodes.n[nodeIdx];
+
+            // 1. Group leaf (lod.hpp step 1), LOD on only.
+            if (lodOn) {
+                const int gsize = 2 * sc;
+                const ivec3 gmin = ivec3(v.x & ~(gsize - 1), v.y & ~(gsize - 1), v.z & ~(gsize - 1));
+                if (tvLodIsLeaf(lod, gmin, gsize)) {
+                    const uint g = (lx >> 1u) | ((ly >> 1u) << 1u) | ((lz >> 1u) << 2u); // childGroup
+                    const TvNodeLod ln = lod.nodes.l[nodeIdx];
+                    if (((ln.b.x >> g) & 1u) != 0u) {
+                        r.hit = true;
+                        r.t = t;
+                        r.voxel = gmin;
+                        r.normal = normal;
+                        r.attr = tvGroupRep(n, ln, attrs, lod.nodes, level, g);
+                        r.level = uint(2 * level - 1);
+                        return r;
+                    }
+                    cellMin = gmin;
+                    size = gsize;
+                    break;
+                }
             }
-            const uint slot = n.z + tvMaskRank(n, i);   // childBase + rankBelow
+
+            // 2. Child voxel at level 1 (lod.hpp step 2).
             if (level == 1) {
+                if (!tvMaskBit(n, i)) {
+                    cellMin = ivec3(v.x & ~(sc - 1), v.y & ~(sc - 1), v.z & ~(sc - 1));
+                    size = sc;
+                    break;
+                }
+                const uint slot = n.z + tvMaskRank(n, i);   // childBase + rankBelow
                 r.hit = true;
                 r.t = t;
                 r.voxel = v;
                 r.normal = normal;
                 r.attr = attrs.a[slot];
+                r.level = 0u;
                 return r;
             }
+
+            // 3. Collapsed child leaf (lod.hpp step 3), LOD on only. Solid needs the mask bit as
+            // well as the collapsed bit (raycast.cpp: set && collapsed), so a LOD buffer that is
+            // inconsistent with the nodes never gives a slot from a clear mask bit.
+            if (lodOn) {
+                const ivec3 childMin = ivec3(v.x & ~(sc - 1), v.y & ~(sc - 1), v.z & ~(sc - 1));
+                if (tvLodIsLeaf(lod, childMin, sc)) {
+                    const uvec4 collapsedWords = lod.nodes.l[nodeIdx].a;   // collapsed lo, hi
+                    if (tvMaskBit(n, i) && tvMaskBit(collapsedWords, i)) {
+                        const uint slot = n.z + tvMaskRank(n, i);
+                        r.hit = true;
+                        r.t = t;
+                        r.voxel = childMin;
+                        r.normal = normal;
+                        r.attr = lod.nodes.l[slot].b.y;   // repAttr of the child
+                        r.level = uint(2 * level - 2);
+                        return r;
+                    }
+                    cellMin = childMin;
+                    size = sc;
+                    break;
+                }
+            }
+
+            // 4. Empty child: skip it. Otherwise descend into the child node.
+            if (!tvMaskBit(n, i)) {
+                cellMin = ivec3(v.x & ~(sc - 1), v.y & ~(sc - 1), v.z & ~(sc - 1));
+                size = sc;
+                break;
+            }
+            const uint slot = n.z + tvMaskRank(n, i);   // childBase + rankBelow
             nodeAt[level - 1] = slot;
             --level;
         }
-
-        // The empty cell: the child of the node at `level` that contains v.
-        const int size = 1 << (2 * (level - 1));
-        const ivec3 cellMin = ivec3(v.x & ~(size - 1), v.y & ~(size - 1), v.z & ~(size - 1));
 
         // Exit the cell through the nearest face (ties x, y, z: strict <).
         int axis = -1;

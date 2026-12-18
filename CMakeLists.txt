@@ -75,6 +75,7 @@ add_library(tv_voxel STATIC
     src/voxel/run_allocator.cpp
     src/voxel/tree.cpp
     src/voxel/raycast.cpp
+    src/voxel/lod.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -98,6 +99,7 @@ add_library(tv_scene STATIC
     src/render/reprojection.cpp
     src/render/denoise.cpp
     src/render/light_cache.cpp
+    src/render/stability.cpp
     src/world/scenes.cpp
 )
 find_package(Threads REQUIRED)
@@ -189,6 +191,8 @@ if(BUILD_TESTING)
         tests/reprojection_test.cpp
         tests/denoise_test.cpp
         tests/light_cache_test.cpp
+        tests/lod_test.cpp
+        tests/stability_test.cpp
     )
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
@@ -219,8 +223,15 @@ if(BUILD_TESTING)
              --scene-size 256 --camera 32768,30010,32768,30,-10)
     add_test(NAME gpu_verify_outside_tree COMMAND truvoxel ${_verify_common} --scene terrain
              --scene-size 256 --camera 32768,70000,-4000,0,-40)
+    # M7 (LOD): the verify of terrain runs with LOD on (default bias 1); _nolod is the plain
+    # traversal, _lod a bias of 2 pixels so that LOD cells (not only voxels) are hit and checked.
+    add_test(NAME gpu_verify_terrain_nolod COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 1024 --lod off)
+    add_test(NAME gpu_verify_terrain_lod COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 1024 --lod on --lod-bias 2)
     set_tests_properties(gpu_verify_terrain gpu_verify_spheres gpu_verify_camera_inside
-                         gpu_verify_outside_tree PROPERTIES LABELS gpu TIMEOUT 120)
+                         gpu_verify_outside_tree gpu_verify_terrain_nolod gpu_verify_terrain_lod
+                         PROPERTIES LABELS gpu TIMEOUT 120)
 
     # GPU path tracer vs the CPU reference (statistical, per 8x8 tile) after N samples per
     # pixel; every run first renders 3 frames with another sun, so the accumulation reset is
@@ -287,8 +298,15 @@ if(BUILD_TESTING)
     add_test(NAME gpu_cache_closeup COMMAND truvoxel --render-size 160x90 --validation
              --scene box --scene-size 64 --cache-reference 128 --cache-reference-tile 4
              --pt-reference-spp 256)
+    # M7 (LOD): still-camera flicker and the image of the terrain at 240x135 with LOD on, held
+    # to the limits in app.cpp (the stability check renders 64 frames, the LOD check 2 x 32).
+    add_test(NAME gpu_stability_terrain COMMAND truvoxel --render-size 240x135 --validation
+             --scene terrain --scene-size 256 --stability-check)
+    add_test(NAME gpu_lod_check_terrain COMMAND truvoxel --render-size 240x135 --validation
+             --scene terrain --scene-size 1024 --lod-check 32)
     set_tests_properties(gpu_cache_furnace gpu_cache_box gpu_cache_revisit gpu_cache_shadow
                          gpu_cache_noise gpu_cache_closeup gpu_cache_shadow_gather PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_stability_terrain gpu_lod_check_terrain PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_temporal_terrain gpu_temporal_box gpu_denoise_box
                          gpu_denoise_terrain gpu_denoise_terrain_fresh gpu_denoise_lights
                          gpu_taa_check PROPERTIES LABELS gpu TIMEOUT 300)

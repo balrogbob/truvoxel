@@ -157,15 +157,19 @@ vec3 tvShadingNormal(uint stored, ivec3 faceNormal) {
     return face;
 }
 
-vec3 tvOffsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint) {
+// Ray origin leaving the cell of `size` voxels at `voxel` (min corner) through faceNormal
+// (pt_common.hpp, offsetFromFace). The face plane is voxel[a] + (n[a] > 0 ? size : 0); the other
+// two axes are hitPoint's clamped to [lo + TV_EDGE_INSET, (lo + size) - TV_EDGE_INSET]. size 1
+// gives the M4 values exactly.
+vec3 tvOffsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, int size) {
     vec3 origin;
     for (int a = 0; a < 3; ++a) {
         float lo = float(voxel[a]);
         if (faceNormal[a] != 0) {
-            float plane = float(voxel[a] + (faceNormal[a] > 0 ? 1 : 0));
+            float plane = float(voxel[a] + (faceNormal[a] > 0 ? size : 0));
             origin[a] = plane + float(faceNormal[a]) * float(TV_RAY_OFFSET);
         } else {
-            origin[a] = min(max(hitPoint[a], lo + TV_EDGE_INSET), lo + 1.0 - TV_EDGE_INSET);
+            origin[a] = min(max(hitPoint[a], lo + TV_EDGE_INSET), (lo + float(size)) - TV_EDGE_INSET);
         }
     }
     return origin;

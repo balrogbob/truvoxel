@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <span>
 
+#include "core/log.hpp"
 #include "core/math.hpp"
 #include "voxel/format.hpp"
 #include "voxel/tree.hpp"
@@ -129,9 +132,17 @@ bool sameCell(ivec3 a, ivec3 b, uint32_t level) {
            (a.z >> shift) == (b.z >> shift);
 }
 
+// A LodView that is in use must have been built from this tree (lod.hpp): a stale array would
+// read out of bounds. Checked once per call.
+void checkView(const VoxelTree& tree, const LodView& view) {
+    TV_ASSERT(view.nodes.size() == tree.nodes().size(),
+              "stale LodView: %zu entries for a tree of %zu nodes", view.nodes.size(),
+              tree.nodes().size());
+}
+
 } // namespace
 
-RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax) {
+RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
     RayHit r;
     const Setup s = setup(ray);
     const Entry e = enterTree(tree, s, tMax);
@@ -139,6 +150,9 @@ RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax) {
         return r;
     const int32_t extent = tree.extent();
     const uint32_t cap = iterationCap(tree);
+    const bool useLod = lod != nullptr && lod->enabled();
+    if (useLod)
+        checkView(tree, *lod);
     ivec3 v = e.voxel;
     ivec3 normal = e.normal;
     float t = e.tEnter;
@@ -162,7 +176,18 @@ RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax) {
 
     for (uint32_t it = 0; it < cap; ++it) {
         r.steps = it + 1;
-        if (const auto start = tree.get(v)) {
+        if (useLod) {
+            const LodCell cell = lodQuery(tree, lod, v);
+            if (cell.solid) {
+                r.hit = true;
+                r.t = t;
+                r.voxel = cell.cellMin;
+                r.normal = normal;
+                r.attr = cell.attr;
+                r.lodLevel = cell.level;
+                return r;
+            }
+        } else if (const auto start = tree.get(v)) {
             r.hit = true;
             r.t = t;
             r.voxel = v;
@@ -190,7 +215,7 @@ RayHit raycastReference(const VoxelTree& tree, const Ray& ray, float tMax) {
     return r; // cap reached: miss
 }
 
-RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax) {
+RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
     RayHit r;
     const Setup s = setup(ray);
     const Entry e = enterTree(tree, s, tMax);
@@ -201,6 +226,9 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax) {
     const uint32_t root = tree.rootLevel();
     const int32_t extent = tree.extent();
     const uint32_t cap = iterationCap(tree);
+    const bool useLod = lod != nullptr && lod->enabled();
+    if (useLod)
+        checkView(tree, *lod);
 
     // nodeAt[L] is the node at level L whose cell contains the current voxel. Levels above
     // `level` are ancestors, so they stay valid until the voxel leaves them.
@@ -215,32 +243,81 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax) {
     for (uint32_t it = 0; it < cap; ++it) {
         r.steps = it + 1;
 
-        // Descend while the child is a node. Stop at an empty child (its whole cell is
-        // skipped) or at a set voxel bit on level 1 (hit).
+        // Descend while the child is a node. Stop at an empty cell (skipped whole), at a
+        // collapsed LOD cell (hit), or at a set voxel bit on level 1 (hit). The empty cell is
+        // the child of the node at `level` that contains v, or a LOD group of size 2 sc.
+        int32_t size = 0;
+        ivec3 cellMin{};
         for (;;) {
+            const uint32_t node = nodeAt[level];
+            const Node& n = nodes[node];
+            const uint64_t mask = n.mask();
             const int shift = 2 * (static_cast<int>(level) - 1);
             const ivec3 local{(v.x >> shift) & 3, (v.y >> shift) & 3, (v.z >> shift) & 3};
             const uint32_t i = childIndex(local);
-            const Node& n = nodes[nodeAt[level]];
-            const uint64_t mask = n.mask();
-            if (((mask >> i) & 1u) == 0)
-                break;
-            const uint32_t slot = n.childBase + rankBelow(mask, i);
-            if (level == 1) {
-                r.hit = true;
-                r.t = t;
-                r.voxel = v;
-                r.normal = normal;
-                r.attr = attrs[slot];
-                return r;
+            const int32_t sc = levelSize(level - 1);
+
+            // Lod step 1: the group of v (2 sc per axis) as one cell.
+            if (useLod) {
+                const int32_t gSize = 2 * sc;
+                const ivec3 gMin{v.x & ~(gSize - 1), v.y & ~(gSize - 1), v.z & ~(gSize - 1)};
+                if (lodIsLeaf(*lod, gMin, gSize)) {
+                    const uint32_t g = childGroup(i);
+                    if (((lod->nodes[node].groups >> g) & 1u) != 0) {
+                        r.hit = true;
+                        r.t = t;
+                        r.voxel = gMin;
+                        r.normal = normal;
+                        r.attr = unpackAttr(lodGroupRep(tree, lod->nodes, node, level, g));
+                        r.lodLevel = 2 * level - 1;
+                        return r;
+                    }
+                    size = gSize;
+                    cellMin = gMin;
+                    break;
+                }
             }
-            nodeAt[level - 1] = slot;
+
+            const bool set = ((mask >> i) & 1u) != 0;
+            if (level == 1) {
+                if (set) {
+                    r.hit = true;
+                    r.t = t;
+                    r.voxel = v;
+                    r.normal = normal;
+                    r.attr = attrs[n.childBase + rankBelow(mask, i)];
+                    return r;
+                }
+                size = 1;
+                cellMin = v;
+                break;
+            }
+
+            const ivec3 childMin{v.x & ~(sc - 1), v.y & ~(sc - 1), v.z & ~(sc - 1)};
+            // Lod step 3: the child cell is a leaf.
+            if (useLod && lodIsLeaf(*lod, childMin, sc)) {
+                if (set && ((lod->nodes[node].collapsed() >> i) & 1u) != 0) {
+                    const uint32_t slot = n.childBase + rankBelow(mask, i);
+                    r.hit = true;
+                    r.t = t;
+                    r.voxel = childMin;
+                    r.normal = normal;
+                    r.attr = unpackAttr(lod->nodes[slot].repAttr);
+                    r.lodLevel = 2 * level - 2;
+                    return r;
+                }
+                size = sc;
+                cellMin = childMin;
+                break;
+            }
+            if (!set) {
+                size = sc;
+                cellMin = childMin;
+                break;
+            }
+            nodeAt[level - 1] = n.childBase + rankBelow(mask, i);
             --level;
         }
-
-        // The empty cell is the child of the node at `level` that contains v.
-        const int32_t size = levelSize(level - 1);
-        const ivec3 cellMin{v.x & ~(size - 1), v.y & ~(size - 1), v.z & ~(size - 1)};
 
         // Exit the cell through the nearest face (ties x, y, z).
         int axis = -1;
@@ -297,8 +374,8 @@ RayHit raycast(const VoxelTree& tree, const Ray& ray, float tMax) {
     return r; // cap reached: miss
 }
 
-bool occluded(const VoxelTree& tree, const Ray& ray, float tMax) {
-    return raycast(tree, ray, tMax).hit;
+bool occluded(const VoxelTree& tree, const Ray& ray, float tMax, const LodView* lod) {
+    return raycast(tree, ray, tMax, lod).hit;
 }
 
 } // namespace tv::voxel

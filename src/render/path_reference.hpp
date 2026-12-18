@@ -8,6 +8,7 @@
 
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv::voxel {
 class VoxelTree;
@@ -28,10 +29,13 @@ struct PtImage {
 // One sample of pixel (px, py) with sample index `sampleIndex`, using frame.seed. Follows
 // pt_common.hpp exactly; the first hit is voxel::raycast(tree, cameraRay(frame, px, py), +inf).
 // Non-finite or negative samples are returned as 0.
+// Every trace uses the LodView {lod, frame.cameraPosition, frame.lodScale} (M7; disabled when
+// lod is empty or frame.lodScale is 0, which is bit-identical to M4).
 vec3 tracePathSample(const voxel::VoxelTree& tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                     uint32_t py, uint32_t sampleIndex);
+                     uint32_t py, uint32_t sampleIndex,
+                     std::span<const voxel::NodeLod> lod = {});
 
 // Renders frame.width x frame.height with `samples` samples per pixel (sample indices
 // 0..samples-1, frame.seed as given; pass a seed different from the GPU's 0 to get an
@@ -41,6 +45,6 @@ vec3 tracePathSample(const voxel::VoxelTree& tree,
 PtImage renderReference(const voxel::VoxelTree& tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
-                        uint32_t threads = 0);
+                        uint32_t threads = 0, std::span<const voxel::NodeLod> lod = {});
 
 } // namespace tv

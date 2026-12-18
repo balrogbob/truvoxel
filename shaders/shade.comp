@@ -98,12 +98,12 @@ uint64_t tvCacheHash(uint64_t k) {
 
 // Light cache entry of (voxel, face) as the Pixels rule of render/light_cache.hpp looks it up:
 // probe 32 slots from the hash, stop at an empty slot. Returns false if there is no entry.
-bool cacheLookup(uint64_t cacheParams, ivec3 voxel, uint face, out float n) {
+bool cacheLookup(uint64_t cacheParams, ivec3 voxel, uint face, uint lodLevel, out float n) {
     n = 0.0;
     if (face == 0u)
         return false;
     const TvCacheParams cp = TvCacheParamsRef(cacheParams).p;
-    const uint64_t key = tvCacheKey(voxel, face);
+    const uint64_t key = tvCacheKey(voxel, face, lodLevel);
     const uint64_t h = tvCacheHash(key);
     for (uint i = 0u; i < 32u; ++i) {
         const uint slot = uint((h + uint64_t(i)) & uint64_t(cp.mask));
@@ -217,7 +217,8 @@ void main() {
             break;
         float n = 0.0;
         const bool found = pc.cache != uint64_t(0) &&
-                           cacheLookup(pc.cache, tvVisVoxel(vis), tvEncodeFace(tvVisNormal(vis)), n);
+                           cacheLookup(pc.cache, tvVisVoxel(vis), tvEncodeFace(tvVisNormal(vis)),
+                                       tvVisLodLevel(vis), n);
         if (!found) {
             colour = vec3(1.0, 0.0, 1.0);
             break;
@@ -228,7 +229,7 @@ void main() {
         // brightness.
         const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
         const float z = dot(hp - f.cameraPosition, f.cameraForward);
-        const float span = z > 0.0 ? float(f.height) / (2.0 * f.tanHalfFovY * z) : 1e30;
+        const float span = z > 0.0 ? (float(tvVisCellSize(vis)) * float(f.height)) / (2.0 * f.tanHalfFovY * z) : 1e30;
         if (span > cp.showFootprint)
             colour *= 0.5;
         break;

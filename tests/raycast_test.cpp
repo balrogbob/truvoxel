@@ -1,6 +1,8 @@
 // Tests for the CPU ray queries (voxel/raycast.hpp). The hierarchical raycast() must agree with
 // the voxel-stepping raycastReference() on random scenes, within the tie rules in raycast.hpp.
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,12 +12,14 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "core/math.hpp"
 #include "test.hpp"
 #include "voxel/format.hpp"
+#include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 #include "world/generators.hpp"
@@ -826,4 +830,313 @@ TV_TEST(RaycastBoundaryCases) {
         expectHit(tree, Ray{vec3{0.0f, 20.5f, 30.5f}, vec3{1.0f, 0.0f, 0.0f}}, inf, ivec3{0, 20, 30}, 0.0f,
                   ivec3{0, 0, 0});
     }
+}
+
+// ---- Level of detail (voxel/lod.hpp, raycast.hpp "Level of detail") ----
+
+namespace {
+
+using tv::voxel::buildLod;
+using tv::voxel::LodCell;
+using tv::voxel::LodView;
+using tv::voxel::lodQuery;
+using tv::voxel::NodeLod;
+
+// Same hit in every field, t compared bitwise.
+bool identicalHit(const RayHit& a, const RayHit& b) {
+    return a.hit == b.hit && std::bit_cast<uint32_t>(a.t) == std::bit_cast<uint32_t>(b.t) &&
+           a.voxel == b.voxel && a.normal == b.normal && a.attr == b.attr && a.steps == b.steps &&
+           a.lodLevel == b.lodLevel;
+}
+
+// Checks one LOD hit against lodQuery: the hit names a solid cell of the simplified scene, its
+// attribute and level agree with that cell, and t and the normal describe its entry face.
+std::string checkLodHit(const VoxelTree& tree, const LodView& view, const Ray& ray, float tMax,
+                        const RayHit& h, float tol) {
+    if (h.t < -tol || h.t > tMax + tol)
+        return "t outside [0, tMax]";
+    const LodCell cell = lodQuery(tree, &view, h.voxel);
+    if (!cell.solid)
+        return "hit cell is not solid in lodQuery";
+    if (!(cell.cellMin == h.voxel) || cell.level != h.lodLevel)
+        return "hit (cell min, level) differs from lodQuery";
+    if (!(cell.attr == h.attr))
+        return "hit attr differs from lodQuery";
+    if (!validNormal(h.normal, ray.direction, h.t, tol))
+        return "normal is not a unit axis facing the ray";
+    if (!(h.normal == ivec3{0, 0, 0})) {
+        const int32_t ax = h.normal.x != 0 ? 0 : (h.normal.y != 0 ? 1 : 2);
+        const float size = static_cast<float>(1u << h.lodLevel);
+        const float face = static_cast<float>(h.voxel[ax]) + (h.normal[ax] < 0 ? 0.0f : size);
+        const float pos = ray.origin[ax] + h.t * ray.direction[ax];
+        if (std::fabs(pos - face) > 1e-3f * std::max(1.0f, std::fabs(face)))
+            return "hit point is not on the reported entry face";
+    }
+    return {};
+}
+
+// As disagreement(), for LOD hits: the same agreement rules with "voxel" read as (cell, level),
+// and each hit checked against lodQuery.
+std::string disagreementLod(const VoxelTree& tree, const LodView& view, const Ray& ray, float tMax,
+                            const RayHit& a, const RayHit& b) {
+    if (!a.hit && !b.hit)
+        return {};
+    const float tEstimate = std::max(a.hit ? std::fabs(a.t) : 0.0f, b.hit ? std::fabs(b.t) : 0.0f);
+    const float tol = 1e-4f * std::max(1.0f, tEstimate);
+
+    if (a.hit != b.hit) {
+        const RayHit& hit = a.hit ? a : b;
+        if (!atTie(ray, hit.t))
+            return "hit flag differs";
+    } else if (std::fabs(a.t - b.t) > tol) {
+        if (!atTie(ray, std::min(a.t, b.t)))
+            return "t differs";
+    } else if (!(a.voxel == b.voxel && a.lodLevel == b.lodLevel) && !atTie(ray, std::min(a.t, b.t))) {
+        return "cells differ away from an exact tie";
+    }
+    if (a.hit) {
+        const std::string why = checkLodHit(tree, view, ray, tMax, a, tol);
+        if (!why.empty())
+            return why;
+    }
+    if (b.hit) {
+        const std::string why = checkLodHit(tree, view, ray, tMax, b, tol);
+        if (!why.empty())
+            return why;
+    }
+    return {};
+}
+
+// Number of hits per lodLevel (index = lodLevel; the largest is 2 * rootLevel - 1 <= 15).
+using LevelHistogram = std::array<int, 16>;
+
+// Rays from makeRay(rng, n) with LOD on: raycast() and raycastReference() must agree, occluded()
+// must match raycast().hit, and enough hits must sit on LOD cells (lodLevel > 0) for the test to
+// mean something. Returns the histogram of lodLevel over the hits.
+template <typename MakeRay>
+LevelHistogram checkRaysLod(const char* scene, const VoxelTree& tree, const LodView& view,
+                            uint32_t seed, int rayCount, MakeRay makeRay) {
+    Rng rng(seed);
+    const float n = static_cast<float>(tree.extent());
+    int mismatches = 0;
+    int hits = 0;
+    int lodHits = 0;
+    int tieResolved = 0;
+    LevelHistogram levels{};
+    for (int i = 0; i < rayCount; ++i) {
+        const Ray ray = makeRay(rng, n);
+        const float tMax = randomTMax(rng, n);
+        const RayHit a = raycast(tree, ray, tMax, &view);
+        const RayHit b = raycastReference(tree, ray, tMax, &view);
+        if (a.hit) {
+            ++hits;
+            ++levels[a.lodLevel];
+        }
+        if (a.hit && a.lodLevel > 0)
+            ++lodHits;
+
+        std::string why = disagreementLod(tree, view, ray, tMax, a, b);
+        if (why.empty() && occluded(tree, ray, tMax, &view) != a.hit)
+            why = "occluded() disagrees with raycast().hit";
+        const bool tieDiffers =
+            a.hit != b.hit || (a.hit && std::fabs(a.t - b.t) > 1e-4f * std::max(1.0f, std::fabs(a.t)));
+        if (why.empty() && tieDiffers)
+            ++tieResolved;
+        if (!why.empty()) {
+            if (mismatches < 5)
+                reportMismatch(scene, ray, tMax, why, a, b);
+            ++mismatches;
+        }
+    }
+    std::printf("    [%s] LOD: %d rays, %d hits (%d on LOD cells), %d mismatches, %d tie resolutions\n",
+                scene, rayCount, hits, lodHits, mismatches, tieResolved);
+    TV_CHECK_EQ(mismatches, 0);
+    TV_CHECK(tieResolved * 100 <= rayCount);
+    TV_CHECK(hits > 0);
+    TV_CHECK(lodHits > 0);
+    return levels;
+}
+
+// Random rays (randomRay) with LOD on; see checkRaysLod.
+LevelHistogram checkSceneLod(const char* scene, const VoxelTree& tree, const LodView& view,
+                             uint32_t seed, int rayCount) {
+    return checkRaysLod(scene, tree, view, seed, rayCount,
+                        [](Rng& rng, float n) { return randomRay(rng, n); });
+}
+
+// A ray from a random point 300 to 1500 voxels from one of `targets`, aimed at it with a small
+// random miss. Used where random rays rarely reach the solid parts of a large, sparse tree.
+Ray aimedRay(Rng& rng, const std::vector<vec3>& targets) {
+    const vec3 target = targets[static_cast<size_t>(rng.range(0, static_cast<int32_t>(targets.size()) - 1))];
+    const vec3 origin = target + randomUnit(rng) * rng.uniform(300.0f, 1500.0f);
+    const vec3 aim = target + randomUnit(rng) * rng.uniform(0.0f, 100.0f);
+    return Ray{origin, aim - origin};
+}
+
+} // namespace
+
+TV_TEST(RaycastLodDisabledIsIdentical) {
+    VoxelTree tree(4); // 256^3
+    Rng sceneRng(0x10D0);
+    populateSparse(tree, sceneRng);
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const vec3 camera{100.0f, 20.0f, 50.0f};
+    const LodView zeroScale{lodNodes, camera, 0.0f};
+    const LodView noNodes{std::span<const NodeLod>{}, camera, 1.0f};
+
+    Rng rng(0x10D1);
+    const float n = static_cast<float>(tree.extent());
+    int mismatches = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const Ray ray = randomRay(rng, n);
+        const float tMax = randomTMax(rng, n);
+        const RayHit base = raycast(tree, ray, tMax);
+        const RayHit baseRef = raycastReference(tree, ray, tMax);
+        const bool baseOcc = occluded(tree, ray, tMax);
+        for (const LodView* view : {static_cast<const LodView*>(nullptr), &zeroScale, &noNodes}) {
+            if (!identicalHit(raycast(tree, ray, tMax, view), base))
+                ++mismatches;
+            if (!identicalHit(raycastReference(tree, ray, tMax, view), baseRef))
+                ++mismatches;
+            if (occluded(tree, ray, tMax, view) != baseOcc)
+                ++mismatches;
+        }
+    }
+    TV_CHECK_EQ(mismatches, 0);
+}
+
+TV_TEST(RaycastLodAgreesWithReferenceBlobs) {
+    VoxelTree tree(3); // 64^3
+    tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{64, 64, 64}, 24.0f, 0.2f, 21);
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodView near{lodNodes, vec3{32.0f, 32.0f, -60.0f}, 0.1f};
+    checkSceneLod("blobs 64^3, camera near", tree, near, 0x1B01, 600);
+    const LodView far{lodNodes, vec3{32.0f, 32.0f, -200.0f}, 0.1f};
+    checkSceneLod("blobs 64^3, camera far", tree, far, 0x1B02, 600);
+}
+
+TV_TEST(RaycastLodAgreesWithReferenceSparse) {
+    VoxelTree tree(4); // 256^3
+    Rng sceneRng(0x10A0);
+    populateSparse(tree, sceneRng);
+    // Large solid objects, so that enough rays hit (LOD cells are big only where it matters).
+    tree.fillSphere(vec3{128.0f, 128.0f, 128.0f}, 60.0f, VoxelAttr{4, 0});
+    tree.fillBox(ivec3{20, 150, 30}, ivec3{90, 200, 70}, VoxelAttr{6, 0});
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodView outside{lodNodes, vec3{128.0f, 128.0f, 400.0f}, 0.1f};
+    checkSceneLod("sparse 256^3, camera outside", tree, outside, 0x1A01, 1200);
+    const LodView inside{lodNodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f};
+    checkSceneLod("sparse 256^3, camera inside", tree, inside, 0x1A02, 1200);
+}
+
+TV_TEST(RaycastLodOccludedMatchesHit) {
+    VoxelTree tree(3);
+    tv::world::generateBlobs(tree, ivec3{0, 0, 0}, ivec3{64, 64, 64}, 24.0f, 0.2f, 22);
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    const LodView view{lodNodes, vec3{32.0f, 32.0f, -120.0f}, 0.1f};
+    Rng rng(0x0CC2);
+    const float n = static_cast<float>(tree.extent());
+    int mismatches = 0;
+    int lodOccluded = 0;
+    for (int i = 0; i < 500; ++i) {
+        const Ray ray = randomRay(rng, n);
+        const float tMax = randomTMax(rng, n);
+        const RayHit h = raycast(tree, ray, tMax, &view);
+        if (occluded(tree, ray, tMax, &view) != h.hit)
+            ++mismatches;
+        if (h.hit && h.lodLevel > 0)
+            ++lodOccluded;
+    }
+    TV_CHECK_EQ(mismatches, 0);
+    TV_CHECK(lodOccluded > 0);
+}
+
+TV_TEST(RaycastLodMixedLevels) {
+    VoxelTree tree(4); // 256^3
+    Rng sceneRng(0x7A11);
+    populateSparse(tree, sceneRng);
+    tree.fillSphere(vec3{128.0f, 128.0f, 128.0f}, 60.0f, VoxelAttr{4, 0});
+    tree.fillBox(ivec3{20, 150, 30}, ivec3{90, 200, 70}, VoxelAttr{6, 0});
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    // Camera beside one part of the scene: near hits are voxels (lodLevel 0), far hits are cells
+    // of several sizes, odd (groups) and even (node cells) alike.
+    const LodView view{lodNodes, vec3{100.0f, 100.0f, 100.0f}, 0.05f};
+    const LevelHistogram levels =
+        checkSceneLod("sparse 256^3, camera beside one part", tree, view, 0x7A12, 1500);
+
+    int distinct = 0;
+    for (const int count : levels)
+        distinct += count > 0 ? 1 : 0;
+    bool evenCell = false; // lodLevel = 2k, k >= 1: a node cell
+    bool oddCell = false;  // lodLevel = 2k - 1: a group
+    for (int l = 1; l < 16; ++l) {
+        if (levels[l] > 0)
+            ((l & 1) == 0 ? evenCell : oddCell) = true;
+    }
+    TV_CHECK(levels[0] > 0);
+    TV_CHECK(distinct >= 3);
+    TV_CHECK(evenCell);
+    TV_CHECK(oddCell);
+}
+
+TV_TEST(RaycastLodRootLevel1) {
+    VoxelTree tree(1); // 4^3: the root is a level-1 node, its groups are 2^3 voxels
+    tree.fillBox(ivec3{0, 0, 0}, ivec3{2, 4, 4}, VoxelAttr{3, 0});
+    tree.set(ivec3{3, 3, 3}, VoxelAttr{5, 0});
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    // Large scale and a camera 30 voxels away: every root group (size 2) is a leaf.
+    const LodView view{lodNodes, vec3{-30.0f, 2.0f, 2.0f}, 1.0f};
+    const LevelHistogram levels = checkSceneLod("root level 1, groups are leaves", tree, view, 0x0A01, 800);
+    TV_CHECK(levels[1] > 0); // lodLevel 2 * 1 - 1: the root's groups
+}
+
+TV_TEST(RaycastLodRootLevel8Sparse) {
+    VoxelTree tree(8); // 65536^3
+    // Three 128^3 boxes far apart in the tree, but close to each other near the camera.
+    const ivec3 corners[3] = {ivec3{29950, 29950, 29950}, ivec3{30200, 30050, 29800},
+                              ivec3{29800, 30250, 30300}};
+    std::vector<vec3> targets;
+    for (const ivec3& c : corners) {
+        tree.fillBox(c, c + ivec3{128, 128, 128}, VoxelAttr{3, 0});
+        targets.push_back(vec3{static_cast<float>(c.x) + 64.0f, static_cast<float>(c.y) + 64.0f,
+                               static_cast<float>(c.z) + 64.0f});
+    }
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    // The camera about 1500 voxels from the boxes: at scale 0.1 cells up to ~150 voxels are
+    // leaves there, so the boxes show as LOD cells (a box much smaller than the cells at its
+    // distance is correctly simplified away). Rays are aimed at the boxes.
+    const LodView view{lodNodes, vec3{30000.0f, 30000.0f, 28500.0f}, 0.1f};
+    const LevelHistogram levels = checkRaysLod(
+        "sparse 65536^3, three boxes", tree, view, 0x8A01, 300,
+        [&targets](Rng& rng, float) { return aimedRay(rng, targets); });
+    TV_CHECK(levels[0] == 0); // the hits are all LOD cells (no voxel is near the camera)
+}
+
+TV_TEST(RaycastLodEmptyTree) {
+    VoxelTree tree(3); // 64^3, no voxels
+    const std::vector<NodeLod> lodNodes = buildLod(tree);
+    // A scale so small that no cell is a leaf: the traversal must equal the plain one exactly.
+    const LodView noLeaves{lodNodes, vec3{10.0f, 10.0f, -50.0f}, 1e-9f};
+    // A large scale and a far camera: every cell that can be a leaf is one, and still nothing hits.
+    const LodView big{lodNodes, vec3{32.0f, 32.0f, -200.0f}, 1.0f};
+    Rng rng(0xE0D1);
+    const float n = static_cast<float>(tree.extent());
+    int mismatches = 0;
+    int bigHits = 0;
+    for (int i = 0; i < 500; ++i) {
+        const Ray ray = randomRay(rng, n);
+        const float tMax = randomTMax(rng, n);
+        const RayHit base = raycast(tree, ray, tMax);
+        const RayHit baseRef = raycastReference(tree, ray, tMax);
+        if (!identicalHit(raycast(tree, ray, tMax, &noLeaves), base))
+            ++mismatches;
+        if (!identicalHit(raycastReference(tree, ray, tMax, &noLeaves), baseRef))
+            ++mismatches;
+        if (raycast(tree, ray, tMax, &big).hit || raycastReference(tree, ray, tMax, &big).hit)
+            ++bigHits;
+        if (occluded(tree, ray, tMax, &big))
+            ++bigHits;
+    }
+    TV_CHECK_EQ(mismatches, 0);
+    TV_CHECK_EQ(bigHits, 0);
 }

@@ -62,13 +62,14 @@ vec3 estimate(uvec2 pixel, TvPathScene sc, vec3 dir0, uvec4 vis, uint cacheMode)
 
     TvRng rng = tvRngForSample(pixel.x, pixel.y, pc.sampleIndex, f.seed);
     ivec3 x = tvVisVoxel(vis);
+    const uint lvl = tvVisLodLevel(vis);   // cell exponent of the first hit (M7)
     uint mat = min(tvVisMaterial(vis), TV_MAX_MATERIALS - 1u);
     uint sn = tvVisStoredNormal(vis);
     precise float t = tvVisT(vis);
     precise vec3 p = f.cameraPosition + dir0 * t;
 
     const vec3 Le = sc.materials.m[mat].emission;   // light seen directly
-    return tvPathFromSurface(sc, cacheMode, Le, x, ngi, mat, sn, p, rng);
+    return tvPathFromSurface(sc, cacheMode, Le, x, lvl, ngi, mat, sn, p, rng);
 }
 
 // History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
@@ -174,7 +175,8 @@ void main() {
         if (face != 0u) {
             TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
             bool created;
-            const int slot = tvCacheLookupOrInsert(cp, tvCacheKey(tvVisVoxel(vis), face), created);
+            const int slot = tvCacheLookupOrInsert(
+                cp, tvCacheKey(tvVisVoxel(vis), face, tvVisLodLevel(vis)), created);
             if (slot >= 0) {
                 TvCacheEntryRef entries = TvCacheEntryRef(cp.p.entries);
                 tvCacheUseVisible(cp, uint(slot), wh);
@@ -183,7 +185,7 @@ void main() {
                 // non-positive depth counts as a gathered face.
                 const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
                 const float z = dot(hp - f.cameraPosition, f.cameraForward);
-                const float span = z > 0.0 ? float(f.height) / (2.0 * f.tanHalfFovY * z) : 1e30;
+                const float span = z > 0.0 ? (float(tvVisCellSize(vis)) * float(f.height)) / (2.0 * f.tanHalfFovY * z) : 1e30;
                 if (floor(entry.n) >= kCacheShowSamples && span <= cp.p.showFootprint) {
                     const TvHistory shown = tvCacheDisplayHistory(Le, entry, pc.historyCap);
                     TvHistoryRef(pc.historyCur).h[i] = shown;
@@ -220,7 +222,7 @@ void main() {
         tvCameraRay(f, pixel, origin, dir0);
         TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
                                            TvMaterialRef(pc.materials), TvLightRef(pc.lights),
-                                           cp, pc.rootLevel);
+                                           cp, pc.rootLevel, tvLodFromFrame(f));
         const vec3 Ls = tvSanitize(estimate(pixel, sc, dir0, vis, cacheMode));
         const float lum = tvLuminance(Ls);
         h.n = min(h.n + 1.0, pc.historyCap);

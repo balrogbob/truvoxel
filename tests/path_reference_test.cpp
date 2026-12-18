@@ -635,3 +635,61 @@ TV_TEST(path_compare_adaptive_limit) {
     TV_CHECK(noisyResult.imageRelLimit > 0.01);
     TV_CHECK(noisyResult.passed());
 }
+
+// M7: with LOD on, a solid cube of one material, aligned to the node cells (so the collapsed
+// scene has exactly the same surface), under a constant sky gives the analytic value on every
+// pixel: a hit is the emission plus albedo times the sky (one bounce, every bounce leaves the
+// convex cube and sees the sky), a miss is the sky. Some hits are collapsed cells (lodLevel > 0).
+TV_TEST(path_reference_lod_solid_cube_analytic) {
+    VoxelTree tree{4};
+    Materials materials{};
+    materials[1] = material(vec3(0.5f), vec3(1.0f));
+    tree.fillBox({64, 64, 64}, {128, 128, 128}, attr(1));
+    const std::vector<tv::voxel::NodeLod> lod = tv::voxel::buildLod(tree);
+    const LightList lights = tv::buildLightList(tree, materials);
+
+    // Camera 200 voxels from the cube's centre, looking along +z at it.
+    const Camera camera = makeCamera({96.0f, 96.0f, -104.0f}, 0.0f, 0.0f);
+    constexpr uint32_t kSize = 32;
+    FrameUniforms frame = makeFrame(camera, kSize, kSize, 1);
+    attachLights(frame, lights);
+    const float sky = 0.25f;
+    frame.skyZenith = vec3(sky);
+    frame.skyHorizon = vec3(sky);
+    frame.skyGround = vec3(sky);
+    frame.lodScale = tv::voxel::lodScale(8.0f, frame.tanHalfFovY, kSize);
+
+    // The LOD path is really exercised: some pixels hit a cell of level > 0.
+    const tv::voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+    uint32_t hits = 0;
+    uint32_t coarseHits = 0;
+    for (uint32_t py = 0; py < kSize; ++py) {
+        for (uint32_t px = 0; px < kSize; ++px) {
+            const tv::voxel::RayHit h =
+                tv::voxel::raycast(tree, tv::cameraRay(frame, px, py), kInf, &view);
+            if (h.hit)
+                ++hits;
+            if (h.hit && h.lodLevel > 0)
+                ++coarseHits;
+        }
+    }
+    TV_CHECK(hits > 0);
+    TV_CHECK(coarseHits > 0);
+
+    const float hitValue = 1.0f + 0.5f * sky;
+    const PtImage withLod = tv::renderReference(tree, materials, lights, frame, 2, 1, lod);
+    const PtImage withoutLod = tv::renderReference(tree, materials, lights, frame, 2, 1);
+    int wrong = 0;
+    for (uint32_t py = 0; py < kSize; ++py) {
+        for (uint32_t px = 0; px < kSize; ++px) {
+            const tv::voxel::RayHit plain =
+                tv::voxel::raycast(tree, tv::cameraRay(frame, px, py), kInf);
+            const vec3 want = plain.hit ? vec3(hitValue) : vec3(sky);
+            const size_t i = size_t(py) * kSize + px;
+            if (!nearRel(withLod.mean[i], want, 1e-4f) ||
+                !nearRel(withoutLod.mean[i], want, 1e-4f))
+                ++wrong;
+        }
+    }
+    TV_CHECK_EQ(wrong, 0);
+}

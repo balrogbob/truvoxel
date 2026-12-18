@@ -160,7 +160,7 @@ that is revisited shows converged lighting immediately instead of restarting acc
   from where it happens (a shadow), so invalidation cannot be done by region alone. Each
   entry compares its fresh samples with its stored mean and variance; when they disagree
   beyond noise (shadow arrives or leaves, light switched), the entry's history is cut back
-  so it re-converges within a few frames. Edits (M8) additionally reset entries on and
+  so it re-converges within a few frames. Edits (M9) additionally reset entries on and
   next to edited voxels, and a sun or sky change resets everything.
 - **Trade-off.** After a lighting change, faces can show the old light for a few frames
   (ghosting) until detection catches it; the thresholds trade that lag against noise.
@@ -213,6 +213,20 @@ descriptor indexing); ray tracing extensions optional.
   levels ≥ L3 (coarse LOD with prefiltered materials), dropping leaf and attribute data.
 - **Disk format**: per-sector compressed blobs (node arrays + attributes, LZ4/zstd optional later).
 
+### 6.1 View-dependent LOD (M7)
+
+A voxel far away covers less than a pixel, so tracing it to full depth costs steps and,
+under TAA jitter, makes each pixel land on a different sub-pixel face every frame (shimmer).
+The traversal therefore stops at aligned cells of size 2^e (node cells and 2×2×2 groups of
+a node's children) once a cell is at most `bias` pixels across at its distance, and treats
+the cell as one solid or empty block: solid when at least half of its sub-cells are (judged
+the same way one level down), with the attribute of its first solid sub-cell. The decision
+depends only on the cell and the camera, so primary, shadow, bounce and cache rays all see
+the same simplified scene. Per node a 32-byte `NodeLod` (collapsed child mask, surface child mask, group mask,
+representative attribute) is built bottom-up next to the node array. Hits carry the cell's
+exponent e through the visibility buffer and the light-cache key. Specification:
+`src/voxel/lod.hpp`.
+
 ---
 
 ## 7. Milestones
@@ -224,14 +238,15 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M0 | Repo scaffold: CMake, GLFW, volk, shader build, validation layers, CI building on Linux + Windows | Window clears to a colour; zero validation errors |
 | M1 | GPU foundation: memory allocator, buffers, bindless descriptors, render graph v1, timestamps, hot reload | Fullscreen compute pass writing to swapchain, timings overlay |
 | M2 | CPU 64-tree: build from dense array/generator, edit API, unit tests (insert/remove/query/ray) | Tests pass; CPU ray cast matches brute force on random scenes |
-| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural terrain renders in a 163.84 m (root level 8) tree — full-resolution content is a patch (5–10 m) until streaming/LOD (M8), since a populated 160 m × 160 m surface alone is ~10¹⁰ voxels; GPU traversal matches the CPU ray cast (`--verify`); ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
+| M3 | Compute traversal: upload tree, primary rays → visibility buffer, debug views (normals, depth, step count) | Procedural terrain renders in a 163.84 m (root level 8) tree — full-resolution content is a patch (5–10 m) until streaming (M9), since a populated 160 m × 160 m surface alone is ~10¹⁰ voxels; GPU traversal matches the CPU ray cast (`--verify`); ≥ 4 M unique visible voxels counted at 2160p (1440p has only 3.7 M pixels, so one primary ray per pixel cannot show 4 M distinct voxels there); ≥ 60 fps at 1440p primary-only |
 | M4 | Path tracer v1: sun/sky, diffuse + emissive materials, NEE, 2 bounces, accumulation when camera is still | Converged image matches a CPU reference render within tolerance |
 | M5 | Denoiser + TAA: temporal reprojection keyed by voxel id (history kept wherever a pixel still sees the same voxel face, rejected on disocclusion), SVGF à-trous, TAA | Small camera moves keep accumulated samples on surfaces still in view; moving camera at 1 spp stable; target 60 fps at 1440p |
 | M6 | World-space light cache on voxel faces (§4.2): hashed per-face irradiance, read at primary hits and to end bounce paths, per-frame refresh budget, change detection | Revisited areas show converged light immediately; cached image converges to the M4 reference; a moving occluder's shadow updates within a few frames; equal-time noise lower than plain 2-bounce |
-| M7 | Hardware RT backend: sector BLAS of L2 AABBs, TLAS, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
-| M8 | Sectors, streaming, LOD, edit pipeline | 1 B-voxel world streamed; 10 k-voxel edits visible next frame |
-| M9 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
-| M10 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
+| M7 | View-dependent voxel LOD (§6.1): per-node collapsed masks (majority, half up), traversal stops at cells smaller than `bias` pixels, cells keyed in the visibility buffer and light cache | LOD off is bit-identical to M6; GPU matches the CPU LOD ray cast (`--verify`); fewer traversal steps and less far-field flicker than LOD off with a small tile difference (`--lod-check`); still-camera TAA flicker guard (`--stability-check`) |
+| M8 | Hardware RT backend: sector BLAS of L2 AABBs, TLAS, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
+| M9 | Sectors, streaming, edit pipeline | 1 B-voxel world streamed; 10 k-voxel edits visible next frame |
+| M10 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
+| M11 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 
 M0–M3 is the critical path that proves the 4 M-voxel target; everything after builds on
 the same structure.
@@ -266,7 +281,7 @@ Decided:
 - **Target hardware: both.** The compute traversal is the required baseline and must meet
   every §1 target on its own; hardware RT is an optional, faster backend chosen at runtime
   when `VK_KHR_ray_tracing_pipeline`/`VK_KHR_ray_query` are present. Build order stays
-  compute first (M3–M6), hardware RT second (M7), and both must render identical images.
+  compute first (M3–M7), hardware RT second (M8), and both must render identical images.
 
 Still open (defaults above apply until confirmed):
 1. **Shader language**: GLSL (default) or Slang.

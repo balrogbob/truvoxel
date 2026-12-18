@@ -44,11 +44,12 @@
 // (TAA) uvec2 per pixel. All are (re)created together at the render size, imported with
 // initial = final = ComputeWrite (the read side as ComputeRead in the passes that read it).
 // Each slot's uniform buffer holds two FrameUniforms: this frame's and, right after it, a
-// copy of the previous path-traced frame's (prevFrame address = uniforms + 192), so no frame
+// copy of the previous path-traced frame's (prevFrame address = uniforms + 208), so no frame
 // reads another slot's buffer.
 //   kPtResetHistory: the buffers were just created, the previous frame was not path traced
 //     (any other view, History counting as path traced), or anything other than the camera
-//     changed: scene generation, sun and sky fields, maxBounces, seed, historyCap. TAA's
+//     changed: scene generation, sun and sky fields, maxBounces, seed, historyCap, LOD
+//     (lodNodes != 0, or lodScale while lodNodes != 0; M7). TAA's
 //     kTaaHavePrev is cleared at the same moments.
 //   kPtSameCamera: cameraPosition/Right/Up/Forward, tanHalfFovY, aspect, width, height equal
 //     the previous frame's (jitter may differ).
@@ -67,9 +68,10 @@
 // two recreated with the render size; that alone is not a reset). All are imported into each
 // cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
 // frames in flight are ordered by the graph like the M5 history.
-// GpuCacheParams (96 bytes) of the frame is written at offset 384 of the slot's uniform
+// GpuCacheParams (96 bytes) of the frame is written at offset 416 of the slot's uniform
 // buffer (budget = cacheBudget, showFootprint = cacheShowFootprint); GpuCacheRebuild after
-// it (480). Counters: 96 bytes, indirect
+// it (512); the uniform buffer is 544 bytes. The cache's reset key includes the LOD fields
+// like the history's (a bias change alters the scene the entries describe). Counters: 96 bytes, indirect
 // arguments at 16 (visible), 28 (background), 60 (carry).
 // backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).
 // Cache resets and eviction: render/light_cache.hpp. The cache view needs the cache on (it
@@ -137,6 +139,15 @@ struct PathTraceSettings {
                                               // (0: gather every pixel; neither resets)
 };
 
+// Level of detail (M7, voxel/lod.hpp). FrameUniforms::lodScale = enabled ?
+// voxel::lodScale(bias, tanHalfFovY, renderExtent.height) : 0; lodNodes = enabled ?
+// scene.lod() : 0. Applies to every view (the debug views show the simplified scene too).
+struct LodSettings {
+    bool enabled = true;
+    float bias = 1.0f;   // cell width on screen, in pixels, at which a cell becomes a leaf
+                         // (0.25..8)
+};
+
 struct VoxelFrameParams {
     Camera camera;
     VkExtent2D renderExtent{0, 0}; // visibility/hdr size (may differ from the swapchain)
@@ -146,6 +157,7 @@ struct VoxelFrameParams {
     float time = 0.0f;
     vec3 sunDirection{0.4f, 0.8f, 0.3f}; // normalized by the renderer
     PathTraceSettings pathTrace;
+    LodSettings lod;
 };
 
 // Light cache counters of the most recent frame whose readback completed (frames-in-flight

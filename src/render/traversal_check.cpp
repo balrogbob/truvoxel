@@ -15,6 +15,7 @@
 
 #include "core/log.hpp"
 #include "render/camera.hpp"
+#include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 
@@ -61,12 +62,14 @@ double directionLength(const voxel::Ray& ray) {
     return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 }
 
-// Box of voxel v grown by `grow` on every side: [v - grow, v + 1 + grow].
-void voxelBox(ivec3 v, double grow, Vec3d& lo, Vec3d& hi) {
+// Box of the cell at v of size `size` (voxels; 1 for a voxel) grown by `grow` on every side:
+// [v - grow, v + size + grow].
+void voxelBox(ivec3 v, int32_t size, double grow, Vec3d& lo, Vec3d& hi) {
+    const double s = static_cast<double>(size);
     lo = {static_cast<double>(v.x) - grow, static_cast<double>(v.y) - grow,
           static_cast<double>(v.z) - grow};
-    hi = {static_cast<double>(v.x) + 1.0 + grow, static_cast<double>(v.y) + 1.0 + grow,
-          static_cast<double>(v.z) + 1.0 + grow};
+    hi = {static_cast<double>(v.x) + s + grow, static_cast<double>(v.y) + s + grow,
+          static_cast<double>(v.z) + s + grow};
 }
 
 // Double-precision slab test of the ray origin + t * direction (t >= 0) against the closed box
@@ -100,46 +103,51 @@ bool slabEntry(const voxel::Ray& ray, const Vec3d& lo, const Vec3d& hi, double& 
 
 // Does the point origin + t * direction lie within eps of two face planes of voxel v (i.e. near
 // an edge of the voxel), and within the voxel grown by eps?
-bool nearEdgeAt(const voxel::Ray& ray, ivec3 v, double t, double eps) {
+bool nearEdgeAt(const voxel::Ray& ray, ivec3 v, int32_t size, double t, double eps) {
     const Vec3d o = rayOrigin(ray);
     const Vec3d d = rayDirection(ray);
     Vec3d lo{};
     Vec3d hi{};
-    voxelBox(v, eps, lo, hi);
+    voxelBox(v, size, eps, lo, hi);
     int nearPlanes = 0;
     for (size_t a = 0; a < 3; ++a) {
         const double p = o[a] + t * d[a];
         if (!(p >= lo[a] && p <= hi[a]))
             return false;
         const double plane0 = static_cast<double>(v[static_cast<int>(a)]);
-        const double plane1 = plane0 + 1.0;
+        const double plane1 = plane0 + static_cast<double>(size);
         if (std::fabs(p - plane0) <= eps || std::fabs(p - plane1) <= eps)
             ++nearPlanes;
     }
     return nearPlanes >= 2;
 }
 
-// The tree stores the reported material and normal at `p`.
-bool voxelMatches(const voxel::VoxelTree& tree, ivec3 p, uint16_t material, uint16_t normal) {
-    const std::optional<voxel::VoxelAttr> attr = tree.get(p);
-    return attr.has_value() && attr->material == material && attr->normal == normal;
+// The tree's solid cell at p (lodQuery: the plain voxel when the view is disabled) has min
+// corner p, exponent `level` and the reported material and normal.
+bool cellMatches(const voxel::VoxelTree& tree, const voxel::LodView* view, ivec3 p,
+                 uint32_t level, uint16_t material, uint16_t normal) {
+    if (!tree.contains(p))
+        return false;
+    const voxel::LodCell cell = voxel::lodQuery(tree, view, p);
+    return cell.solid && cell.cellMin == p && cell.level == level &&
+           cell.attr.material == material && cell.attr.normal == normal;
 }
 
 std::string describePixel(uint32_t x, uint32_t y, const voxel::Ray& ray,
                           const DecodedVisibility& gpu, const voxel::RayHit& cpu,
                           const char* reason) {
-    char buf[768];
+    char buf[896];
     std::snprintf(
         buf, sizeof buf,
         "pixel (%u,%u): %s; ray origin (%.7g,%.7g,%.7g) dir (%.7g,%.7g,%.7g); "
-        "GPU hit=%d voxel (%d,%d,%d) normal (%d,%d,%d) t=%.7g material=%u stored=%u; "
-        "CPU hit=%d voxel (%d,%d,%d) normal (%d,%d,%d) t=%.7g material=%u normal=%u",
+        "GPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g material=%u stored=%u; "
+        "CPU hit=%d voxel (%d,%d,%d) level %u normal (%d,%d,%d) t=%.7g material=%u normal=%u",
         x, y, reason, ray.origin.x, ray.origin.y, ray.origin.z, ray.direction.x, ray.direction.y,
         ray.direction.z, static_cast<int>(gpu.hit), gpu.voxel.x, gpu.voxel.y, gpu.voxel.z,
-        gpu.normal.x, gpu.normal.y, gpu.normal.z, static_cast<double>(gpu.t),
+        gpu.lodLevel, gpu.normal.x, gpu.normal.y, gpu.normal.z, static_cast<double>(gpu.t),
         static_cast<unsigned>(gpu.material), static_cast<unsigned>(gpu.storedNormal),
-        static_cast<int>(cpu.hit), cpu.voxel.x, cpu.voxel.y, cpu.voxel.z, cpu.normal.x,
-        cpu.normal.y, cpu.normal.z, static_cast<double>(cpu.t),
+        static_cast<int>(cpu.hit), cpu.voxel.x, cpu.voxel.y, cpu.voxel.z, cpu.lodLevel,
+        cpu.normal.x, cpu.normal.y, cpu.normal.z, static_cast<double>(cpu.t),
         static_cast<unsigned>(cpu.attr.material), static_cast<unsigned>(cpu.attr.normal));
     return std::string(buf);
 }
@@ -153,7 +161,7 @@ const char* checkSameVoxel(const voxel::Ray& ray, const DecodedVisibility& gpu,
     const double tGpu = static_cast<double>(gpu.t);
     if (!(std::fabs(tGpu - tCpu) * dirLength <= eps))
         return "same voxel, t differs by more than eps (along the ray)";
-    if (!nearEdgeAt(ray, cpu.voxel, tCpu, eps))
+    if (!nearEdgeAt(ray, cpu.voxel, int32_t(1) << cpu.lodLevel, tCpu, eps))
         return gpu.normal == cpu.normal
                    ? "same voxel and face, t differs and the CPU hit point is not near an edge"
                    : "same voxel, face differs and the CPU hit point is not near an edge";
@@ -166,10 +174,13 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
     const bool gpuIsEarlier = gpu.hit && (!cpu.hit || static_cast<double>(gpu.t) <=
                                                           static_cast<double>(cpu.t));
     const ivec3 earlierVoxel = gpuIsEarlier ? gpu.voxel : cpu.voxel;
+    const int32_t earlierSize = int32_t(1) << (gpuIsEarlier ? gpu.lodLevel : cpu.lodLevel);
     const ivec3* laterVoxel = nullptr;
+    int32_t laterSize = 1;
     double laterT = 0.0;
     if (gpu.hit && cpu.hit) {
         laterVoxel = gpuIsEarlier ? &cpu.voxel : &gpu.voxel;
+        laterSize = int32_t(1) << (gpuIsEarlier ? cpu.lodLevel : gpu.lodLevel);
         laterT = gpuIsEarlier ? static_cast<double>(cpu.t) : static_cast<double>(gpu.t);
     }
 
@@ -182,13 +193,13 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
     Vec3d exactHi{};
     Vec3d grownLo{};
     Vec3d grownHi{};
-    voxelBox(earlierVoxel, 0.0, exactLo, exactHi);
-    voxelBox(earlierVoxel, eps, grownLo, grownHi);
+    voxelBox(earlierVoxel, earlierSize, 0.0, exactLo, exactHi);
+    voxelBox(earlierVoxel, earlierSize, eps, grownLo, grownHi);
     double tEntryExact = 0.0;
     double tEntryGrown = 0.0;
     const bool meetsExact = slabEntry(ray, exactLo, exactHi, tEntryExact);
     const bool meetsGrown = slabEntry(ray, grownLo, grownHi, tEntryGrown);
-    const bool earlierOk = meetsExact ? nearEdgeAt(ray, earlierVoxel, tEntryExact, eps)
+    const bool earlierOk = meetsExact ? nearEdgeAt(ray, earlierVoxel, earlierSize, tEntryExact, eps)
                                       : meetsGrown;
     if (!earlierOk)
         return "hits differ and the CPU ray does not pass within eps of the earlier hit";
@@ -201,8 +212,8 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
         Vec3d lExactHi{};
         Vec3d lGrownLo{};
         Vec3d lGrownHi{};
-        voxelBox(*laterVoxel, 0.0, lExactLo, lExactHi);
-        voxelBox(*laterVoxel, eps, lGrownLo, lGrownHi);
+        voxelBox(*laterVoxel, laterSize, 0.0, lExactLo, lExactHi);
+        voxelBox(*laterVoxel, laterSize, eps, lGrownLo, lGrownHi);
         double tEntryL = 0.0;
         double tEntryLGrown = 0.0;
         const bool laterExact = slabEntry(ray, lExactLo, lExactHi, tEntryL);
@@ -220,7 +231,8 @@ const char* checkDifferentVoxels(const voxel::Ray& ray, const DecodedVisibility&
 } // namespace
 
 TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUniforms& frame,
-                                    const VisibilityTexel* texels, uint32_t stride) {
+                                    const VisibilityTexel* texels, uint32_t stride,
+                                    std::span<const voxel::NodeLod> lod) {
     TV_ASSERT(stride >= 1, "stride=%u", stride);
     TV_ASSERT(texels != nullptr);
     TV_ASSERT(frame.width > 0 && frame.height > 0, "render size %ux%u", frame.width, frame.height);
@@ -228,13 +240,14 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
     TraversalCheckResult result;
     std::unordered_set<uint64_t> uniqueVoxels;
     const float infinity = std::numeric_limits<float>::infinity();
+    const voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
 
     for (uint32_t y = 0; y < frame.height; y += stride) {
         for (uint32_t x = 0; x < frame.width; x += stride) {
             const DecodedVisibility gpu =
                 unpackVisibility(texels[static_cast<size_t>(y) * frame.width + x]);
             const voxel::Ray ray = cameraRay(frame, x, y);
-            const voxel::RayHit cpu = voxel::raycast(tree, ray, infinity);
+            const voxel::RayHit cpu = voxel::raycast(tree, ray, infinity, &view);
 
             ++result.checked;
             if (gpu.hit) {
@@ -249,10 +262,12 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
             bool exact = false;
             if (!gpu.hit && !cpu.hit) {
                 exact = true;
-            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel && gpu.normal == cpu.normal &&
+            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel &&
+                       gpu.lodLevel == cpu.lodLevel && gpu.normal == cpu.normal &&
                        std::fabs(static_cast<double>(gpu.t) - static_cast<double>(cpu.t)) <=
                            tolerance(static_cast<double>(cpu.t)) &&
-                       voxelMatches(tree, gpu.voxel, gpu.material, gpu.storedNormal)) {
+                       cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpu.material,
+                                   gpu.storedNormal)) {
                 exact = true;
             }
             if (exact) {
@@ -263,11 +278,14 @@ TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUni
             // Grazing: every reported hit must be a solid voxel with the reported material and
             // normal; then one of the two float-rounding rules must explain the difference.
             const char* problem = nullptr;
-            if (gpu.hit && !voxelMatches(tree, gpu.voxel, gpu.material, gpu.storedNormal)) {
+            if (gpu.hit && !cellMatches(tree, &view, gpu.voxel, gpu.lodLevel, gpu.material,
+                                        gpu.storedNormal)) {
                 problem = "GPU hit is not a solid voxel with the reported material/normal";
-            } else if (cpu.hit && !voxelMatches(tree, cpu.voxel, cpu.attr.material, cpu.attr.normal)) {
+            } else if (cpu.hit && !cellMatches(tree, &view, cpu.voxel, cpu.lodLevel,
+                                               cpu.attr.material, cpu.attr.normal)) {
                 problem = "CPU hit is not a solid voxel with its stored attribute";
-            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel) {
+            } else if (gpu.hit && cpu.hit && gpu.voxel == cpu.voxel &&
+                       gpu.lodLevel == cpu.lodLevel) {
                 problem = checkSameVoxel(ray, gpu, cpu);
             } else {
                 problem = checkDifferentVoxels(ray, gpu, cpu);

@@ -61,6 +61,38 @@ struct AppOptions {
     uint32_t cacheCap = 512;
     float cacheBudget = 0.5f;
     float cacheFootprint = 2.0f;
+    // Level of detail (M7, voxel/lod.hpp): --lod on|off (default on; key F8 toggles),
+    // --lod-bias F (0.25..8, default 1: a cell becomes a leaf when it is at most F pixels
+    // across). The overlay shows "lod: on (bias F, F8)" / "lod: off (F8)". Every M4..M6 check
+    // (--pt-reference, --temporal-check, --denoise-check, --taa-check, the four --cache-*
+    // checks) forces LOD off, so it tests what it tested before; --verify keeps the setting
+    // (the CPU side uses buildLod(tree) with the frame's camera and lodScale).
+    bool lod = true;
+    float lodBias = 1.0f;
+    // --stability-check: still-camera flicker guard for TAA (the fdb147c jitter fix). Forces
+    // the path view, denoise and TAA on, the cache and LOD off, the scene camera unmoved;
+    // renders 64 frames (--frames is fixed: 64) and downloads the final HDR image (the image
+    // present samples, after TAA) of frames 62 and 63. d = frameDifference(f62, f63, all
+    // rows) (render/stability.hpp). Logs d.meanAbs, d.relative; passes if d.nonFinite == 0 and
+    // d.relative <= kStabilityLimit and d.meanLum >= kMinMeanLum (0.01: not a black image)
+    // (0.012: lavapipe measures 0.005 on the CI scene, and
+    // 0.042 with the jitter correction removed).
+    bool stabilityCheck = false;
+    // --lod-check F (16..256): two phases of F frames each with a still camera, path view,
+    // denoise, TAA and cache at their option values, unique counting on (FrameStats): LOD
+    // off, then LOD on at --lod-bias (the switch resets history and cache). Per phase: the
+    // averageSteps of its last counted frame, and the final HDR image of its last two frames
+    // (A = frame F-2, B = frame F-1 of the phase). Metrics: stepsRatio = stepsOn / stepsOff;
+    // flickerOff / flickerOn = frameDifference(A, B, rows [0, height / 3)).relative (the top
+    // third: the far field in the terrain views); imageDiff = tileDifference(B_off, B_on,
+    // tile 8). Logs all of them and the wall-clock ms per frame of each phase (timed from the end
+    // of the phase's first frame, so startup is excluded). Passes if no image has non-finite
+    // pixels, both phases' B images have mean luminance >= kMinMeanLum (frameDifference over
+    // all rows), stepsRatio <= kLodStepsLimit, flickerOn <=
+    // kLodFlickerLimit * flickerOff + 1e-4 and imageDiff <= kLodImageLimit (constants in
+    // app.cpp: 0.9, 1.5 and 0.10; measured 0.83, 1.26 and 0.07 on the CI scene; the flicker
+    // bound is a regression guard, since after 32 frames both phases are still converging). (--frames is fixed: 2 F.)
+    uint32_t lodCheck = 0;
     // --log-gpu-timings: at exit, log the GPU profiler's smoothed time of every pass and the
     // total ("gpu: <pass> <ms>"; nothing when timestamps are unsupported).
     bool logGpuTimings = false;
@@ -138,7 +170,8 @@ struct AppOptions {
     // compare with comparePtImages (default options) and log the result; for the furnace
     // scene also compare the GPU image with the analytic constant sum_{d<=bounces} 0.5^d.
     // Any failure makes the exit code 1. --verify, --pt-reference, --temporal-check,
-    // --denoise-check, --taa-check and the four --cache-* checks are mutually exclusive.
+    // --denoise-check, --taa-check, the four --cache-* checks, --stability-check and
+    // --lod-check are mutually exclusive.
     uint32_t ptReference = 0;
     uint32_t ptReferenceSpp = 0;
     // Option values may not start with "--" (a missing value is reported, not swallowed).

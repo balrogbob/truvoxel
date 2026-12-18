@@ -12,13 +12,13 @@
 //   first hit = the visibility texel (GPU) / voxel::raycast(tree, cameraRay, +inf) (CPU)
 //   miss            -> L = primaryMissRadiance(frame, normalize(dir0)); done
 //   hit, face == 0  -> L = 0 (camera inside a solid voxel); done
-//   x = hit voxel, ng = face normal, mat = material, sn = stored normal,
-//   p = cameraPosition + dir0 * t
+//   x = hit cell's min corner, e = its lodLevel (s = 1 << e; M7, below), ng = face normal,
+//   mat = material, sn = stored normal, p = cameraPosition + dir0 * t
 //   L += emission[mat]                                     (light seen directly)
 //   for depth = 1 .. maxBounces:
 //     draw exactly 9 numbers in this order (always all 9, used or not):
 //       s0 s1 (sun cone)  l0 l1 (light select, alias)  l2 (face)  l3 l4 (point)  b0 b1 (bounce)
-//     albedo = materials[mat].albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p)
+//     albedo = materials[mat].albedo; ns = shadingNormal(sn, ng); o = offsetFromFace(x, ng, p, s)
 //     Sun NEE (no MIS; the sun disk is never added to escaped bounce rays):
 //       if any(sunRadiance > 0):
 //         l = sampleCone(sunDirection, sunCosAngle, s0, s1)
@@ -27,12 +27,13 @@
 //     Emissive NEE (MIS, power heuristic):
 //       if lightCount > 0:
 //         j = aliasSelect(l0, l1); v = light j's voxel, Le = emission[light j's material]
-//         if v != x and sampleVoxelLight(v, o, l2, l3, l4, q, nl, pdfArea):
+//         if v is not inside cell (x, s) and sampleVoxelLight(v, o, l2, l3, l4, q, nl, pdfArea):
 //           d = q - o; dist2 = dot(d, d); l = d / sqrt(dist2)
 //           cosL = -dot(l, nl); cosS = dot(l, ns)
 //           if cosL > 0 and dot(l, ng) > 0 and cosS > 0:
 //             pdfLight = luminance(Le) / lightTotalPower * pdfArea * dist2 / cosL
 //             trace (o, d) with tMax = 1 + 1e-3 (t in units of d); visible iff it hits voxel v
+//             at lodLevel 0 (a light inside a collapsed cell is reached by bounces only)
 //             if visible: L += beta * albedo / pi * Le * cosS / pdfLight
 //                                * misPower(pdfLight, cosS / pi)
 //     Bounce:
@@ -42,15 +43,25 @@
 //       trace (o, wi) with tMax TV_FAR (wi is unit, so t is a distance in voxels)
 //       miss            -> L += beta * skyRadiance(frame, wi); stop
 //       hit, face == 0  -> stop
-//       hit voxel y, face ny, material m2, Le2 = emission[m2]:
-//         nF = facingFaceCount(y, o); cosL = -dot(wi, ny); dist2 = t * t
-//         if luminance(Le2) > 0 and lightCount > 0 and nF > 0 and cosL > 0:
-//           pdfLight = luminance(Le2) / lightTotalPower * (1 / nF) * dist2 / cosL
-//           L += beta * Le2 * misPower(dot(wi, ns) / pi, pdfLight)
-//         x = y, ng = ny, mat = m2, sn = its stored normal, p = o + wi * t
+//       hit cell y (lodLevel ey), face ny, material m2, Le2 = emission[m2]:
+//         ey == 0 (a voxel): as M4:
+//           nF = facingFaceCount(y, o); cosL = -dot(wi, ny); dist2 = t * t
+//           if luminance(Le2) > 0 and lightCount > 0 and nF > 0 and cosL > 0:
+//             pdfLight = luminance(Le2) / lightTotalPower * (1 / nF) * dist2 / cosL
+//             L += beta * Le2 * misPower(dot(wi, ns) / pi, pdfLight)
+//         ey > 0 (a collapsed cell; NEE never counts it, so weight 1):
+//           if luminance(Le2) > 0 and -dot(wi, ny) > 0: L += beta * Le2
+//         x = y, e = ey, ng = ny, mat = m2, sn = its stored normal, p = o + wi * t
 //   A sample with any non-finite or negative component is replaced by 0 (every return path,
 //   including the primary miss and the camera-inside case).
 //   maxBounces == 0 therefore shows only emission and the primary sky: no direct light.
+//
+// Level of detail (M7, voxel/lod.hpp): every trace above uses the frame's LodView, so hits
+// are cells; "cell (x, s) contains v" is x <= v < x + s on every axis. Light sampling stays
+// per voxel. The combined estimator is still unbiased for the simplified scene: a direction
+// that reaches a light voxel at level 0 is weighted by MIS as before, one that reaches an
+// emissive collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD
+// off every cell is a voxel (s = 1, e = 0) and this is the M4 estimator bit for bit.
 //
 // Consequences (tested): in a closed box whose walls all have albedo a and emission Le, every
 // pixel converges to Le * (1 + a + ... + a^maxBounces); a flat floor of albedo a under a
@@ -119,12 +130,13 @@ float misPower(float a, float b);
 // and dot(it, faceNormal) > 0; otherwise the face normal.
 vec3 shadingNormal(uint16_t storedNormal, ivec3 faceNormal);
 
-// Ray origin leaving voxel `voxel` through face `faceNormal` near `hitPoint`: the face's axis
-// coordinate is the face plane (voxel[a] + (n[a] > 0 ? 1 : 0)) + n[a] * kRayOffset; the other
-// two coordinates are hitPoint's clamped to [voxel + kEdgeInset, voxel + 1 - kEdgeInset], so
-// float error in hitPoint can never place the origin in the neighbouring column (which may be
-// solid at a corner).
-vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint);
+// Ray origin leaving the cell of `size` voxels at `voxel` (min corner) through face
+// `faceNormal` near `hitPoint`: the face's axis coordinate is the face plane
+// float(voxel[a] + (n[a] > 0 ? size : 0)) + float(n[a]) * kRayOffset; the other two
+// coordinates are hitPoint's clamped to [lo + kEdgeInset, (lo + float(size)) - kEdgeInset],
+// lo = float(voxel[b]), so float error in hitPoint can never place the origin in the
+// neighbouring column (which may be solid at a corner). size 1: the M4 values exactly.
+vec3 offsetFromFace(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, int32_t size = 1);
 
 // Faces of the unit cube at `voxel` that face point p (p strictly outside the cube's slab on
 // that axis): for each axis a (x, y, z order), p[a] < voxel[a] -> face -a, p[a] > voxel[a] + 1
@@ -144,7 +156,7 @@ bool sampleVoxelLight(ivec3 voxel, vec3 p, float u0, float u1, float u2, vec3& p
 
 // i = min(uint(u0 * count), count - 1); return u1 < lights[i].aliasProb ? i : lights[i].aliasIndex.
 // (u0 has 24 bits, so with more than 2^24 lights not every column is reachable; the light list
-// is per scene until M8 sectors split it.)
+// is per scene until M9 sectors split it.)
 uint32_t aliasSelect(const GpuLight* lights, uint32_t count, float u0, float u1);
 
 // Light voxel and material of a list entry.

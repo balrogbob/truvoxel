@@ -107,7 +107,11 @@ uint32_t cacheKeyFace(uint64_t key) {
     return static_cast<uint32_t>((key >> 48) & 7u);
 }
 
-vec3 facePoint(ivec3 voxel, uint32_t face, float u, float v) {
+uint32_t cacheKeyLevel(uint64_t key) {
+    return static_cast<uint32_t>((key >> 51) & 15u);
+}
+
+vec3 facePoint(ivec3 voxel, uint32_t face, float u, float v, int32_t size) {
     const ivec3 normal = decodeFace(face);
     int a = -1;
     if (normal.x != 0)
@@ -122,9 +126,9 @@ vec3 facePoint(ivec3 voxel, uint32_t face, float u, float v) {
     const int b = a == 0 ? 1 : 0;
     const int c = a == 2 ? 1 : 2;
     vec3 p{};
-    p[a] = static_cast<float>(voxel[a]) + (normal[a] > 0 ? 1.0f : 0.0f);
-    p[b] = static_cast<float>(voxel[b]) + u;
-    p[c] = static_cast<float>(voxel[c]) + v;
+    p[a] = static_cast<float>(voxel[a] + (normal[a] > 0 ? size : 0));
+    p[b] = static_cast<float>(voxel[b]) + u * static_cast<float>(size);
+    p[c] = static_cast<float>(voxel[c]) + v * static_cast<float>(size);
     return p;
 }
 

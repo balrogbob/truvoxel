@@ -43,18 +43,24 @@ uint tvCacheKeyFace(uint64_t key) {
     return uint((key >> 48) & 7ul);
 }
 
-// Point on face `face` (code 1..6) of `voxel` at (u, v): the face axis a is the face plane
-// voxel[a] + (normal[a] > 0 ? 1 : 0); the other two axes, lower-numbered first, are voxel + u
-// and voxel + v (facePoint in light_cache.hpp).
-vec3 tvFacePoint(ivec3 voxel, uint face, float u, float v) {
+// Level e of a cache key (bits 51..54): the entry's cell is (voxel, e), size 2^e (M7).
+uint tvCacheKeyLevel(uint64_t key) {
+    return uint((key >> 51) & 15ul);
+}
+
+// Point on face `face` (code 1..6) of the cell of `size` voxels at `voxel`, at (u, v) in
+// [0, 1)^2 (facePoint in light_cache.hpp): the face axis a is the face plane
+// voxel[a] + (normal[a] > 0 ? size : 0); the other two axes, lower-numbered first, are
+// voxel + u * size and voxel + v * size. size 1 gives the M6 point exactly.
+vec3 tvFacePoint(ivec3 voxel, uint face, float u, float v, int size) {
     const uint axis = (face - 1u) >> 1u;
     const bool positive = (face & 1u) == 1u;
     const uint o0 = axis == 0u ? 1u : 0u;
     const uint o1 = axis == 2u ? 1u : 2u;
     vec3 p;
-    p[axis] = float(voxel[axis] + (positive ? 1 : 0));
-    p[o0] = float(voxel[o0]) + u;
-    p[o1] = float(voxel[o1]) + v;
+    p[axis] = float(voxel[axis] + (positive ? size : 0));
+    p[o0] = float(voxel[o0]) + u * float(size);
+    p[o1] = float(voxel[o1]) + v * float(size);
     return p;
 }
 

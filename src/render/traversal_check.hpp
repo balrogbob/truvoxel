@@ -2,9 +2,11 @@
 // Compares a GPU visibility buffer with the CPU ray cast (voxel::raycast) of the same camera
 // rays. CPU-only. Used by `truvoxel --verify` and by the tests.
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "render/gpu_types.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv {
 
@@ -50,6 +52,13 @@ struct TraversalCheckResult {
 //      box grown by eps, with |t_L - (slab entry t into L's exact box, or into the grown box
 //      if the exact box is missed)| <= tol(t_L) + 2 * eps / |dir|.
 // Anything else is a mismatch.
+// Level of detail (M7): `lod` (buildLod(tree), may be empty) with frame.cameraPosition and
+// frame.lodScale forms the LodView of every CPU ray (raycast(..., &view)). Then "voxel"
+// above means the hit cell (min corner, lodLevel): same voxel = same min corner and same
+// lodLevel; a voxel's box is the cell's box [x, x + s)^3, s = 1 << lodLevel; "a solid voxel
+// of tree with stored attribute A" means lodQuery(tree, &view, x) is solid with cellMin x,
+// level lodLevel and attr A. cpuUniqueVoxels counts distinct (min corner) of hit cells, as
+// the GPU hash set does. With LOD disabled all of this is the M3 check unchanged.
 // These rules assume the GPU builds the same ray bit for bit (camera.glsl uses `precise` and
 // invWidth/invHeight for that), so only traversal rounding differs. They deliberately do not
 // tolerate ray-setup error: an origin error of about 2e-3 voxels shifts t at face interiors
@@ -57,6 +66,7 @@ struct TraversalCheckResult {
 // hit's t can move further than (b) allows and is also reported; it needs direction error
 // near 1e-5, far above what bit-identical rays produce.
 TraversalCheckResult checkTraversal(const voxel::VoxelTree& tree, const FrameUniforms& frame,
-                                    const VisibilityTexel* texels, uint32_t stride);
+                                    const VisibilityTexel* texels, uint32_t stride,
+                                    std::span<const voxel::NodeLod> lod = {});
 
 } // namespace tv

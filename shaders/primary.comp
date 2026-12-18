@@ -67,11 +67,11 @@ void main() {
         vec3 origin;
         vec3 dir;
         tvCameraRay(frame, pixel, origin, dir);
-        const TvHit hit = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), pc.rootLevel,
-                                     origin, dir, TV_FAR);
+        const TvHit hit = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), tvLodFromFrame(frame),
+                                     pc.rootLevel, origin, dir, TV_FAR);
 
-        const uvec4 texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.steps, hit.t,
-                                             hit.attr);
+        const uvec4 texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.level, hit.steps,
+                                             hit.t, hit.attr);
         imageStore(tvUImages2D[pc.visibility], ivec2(pixel), texel);
         if (pc.visibilityCopy != 0ul) {
             TvVisBufRef(pc.visibilityCopy).v[pixel.y * frame.width + pixel.x] = texel;

@@ -88,18 +88,21 @@ void main() {
     }
     if (!skip) {
         const ivec3 x = tvCacheKeyVoxel(key);
+        const uint e = tvCacheKeyLevel(key);
+        const int cs = 1 << int(e);   // cell size (s is the sample index below)
         const ivec3 nf = tvDecodeFace(face);
 
-        // Material and stored normal of the voxel: a short ray from just outside the face.
-        precise vec3 o0 = tvFacePoint(x, face, 0.5, 0.5) + vec3(nf) * 0.5;
-        const TvHit mh = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), pc.rootLevel,
-                                    o0, vec3(-nf), 1.0);
-        if (mh.hit && mh.voxel == x) {
+        // Material and stored normal of the cell: a short ray from just outside the face. The
+        // cell must still be a leaf of this frame's LOD, and be hit as (x, e) (M7).
+        precise vec3 o0 = tvFacePoint(x, face, 0.5, 0.5, cs) + vec3(nf) * (0.5 * float(cs));
+        const TvHit mh = tvTraceRay(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs), tvLodFromFrame(f),
+                                    pc.rootLevel, o0, vec3(-nf), float(cs));
+        if (mh.hit && mh.voxel == x && mh.level == e) {
             const uint mat = min(mh.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
             const uint sn = mh.attr >> 16;
             TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
                                          TvMaterialRef(pc.materials), TvLightRef(pc.lights),
-                                         cp, pc.rootLevel);
+                                         cp, pc.rootLevel, tvLodFromFrame(f));
             vec3 sum = vec3(0.0);
             float sumLum2 = 0.0;
             // Refresh samples: per-entry budget (visible and carry, counters.samplesPerEntry) or
@@ -113,9 +116,9 @@ void main() {
                 TvRng rng = tvRngForSample(slot, s, cp.p.frameLo, f.seed ^ kCacheSeedSalt);
                 const float u = tvRngNext(rng);
                 const float v = tvRngNext(rng);
-                precise vec3 p = tvFacePoint(x, face, u, v);
-                const vec3 Ls = tvSanitize(
-                    tvPathFromSurface(sc, TV_PATH_CACHE_INSERT, vec3(0.0), x, nf, mat, sn, p, rng));
+                precise vec3 p = tvFacePoint(x, face, u, v, cs);
+                const vec3 Ls = tvSanitize(tvPathFromSurface(
+                    sc, TV_PATH_CACHE_INSERT, vec3(0.0), x, e, nf, mat, sn, p, rng));
                 const float lum = tvLuminance(Ls);
                 sum += Ls;
                 sumLum2 += lum * lum;

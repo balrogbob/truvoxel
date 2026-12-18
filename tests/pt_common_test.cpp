@@ -1,7 +1,9 @@
 // Tests for the path tracer's shared estimator helpers (render/pt_common) and the emissive
 // light list (render/light_list): RNG, sampling, sky, MIS, shading normals, face geometry and
 // the alias table.
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -269,6 +271,74 @@ TV_TEST(pt_offset_from_face) {
     TV_CHECK(near(o.x, 3.0f - pt::kEdgeInset, 1e-6f));
     TV_CHECK(near(o.y, 3.0f + pt::kEdgeInset, 1e-6f));
     TV_CHECK(near(o.z, 5.0f + eps, 1e-6f));
+}
+
+TV_TEST(pt_offset_from_face_size_one_is_m4_bitwise) {
+    // The M4 formula written out here: size 1 must reproduce it bit for bit.
+    const auto oldOffset = [](ivec3 voxel, ivec3 n, vec3 hit) {
+        vec3 origin;
+        for (int a = 0; a < 3; ++a) {
+            const float lo = static_cast<float>(voxel[a]);
+            if (n[a] != 0) {
+                const float plane = static_cast<float>(voxel[a] + (n[a] > 0 ? 1 : 0));
+                origin[a] = plane + static_cast<float>(n[a]) * pt::kRayOffset;
+            } else {
+                origin[a] = std::min(std::max(hit[a], lo + pt::kEdgeInset),
+                                     lo + 1.0f - pt::kEdgeInset);
+            }
+        }
+        return origin;
+    };
+    const std::array<ivec3, 6> faces = {ivec3(1, 0, 0),  ivec3(-1, 0, 0), ivec3(0, 1, 0),
+                                        ivec3(0, -1, 0), ivec3(0, 0, 1),  ivec3(0, 0, -1)};
+    uint32_t state = 0x1234567u;
+    const auto unit = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);
+    };
+    int mismatches = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const ivec3 v(static_cast<int32_t>(unit() * 4000.0f),
+                      static_cast<int32_t>(unit() * 4000.0f),
+                      static_cast<int32_t>(unit() * 4000.0f));
+        // Hit points inside, on and outside the voxel's slab.
+        const vec3 hit(static_cast<float>(v.x) + 3.0f * unit() - 1.0f,
+                       static_cast<float>(v.y) + 3.0f * unit() - 1.0f,
+                       static_cast<float>(v.z) + 3.0f * unit() - 1.0f);
+        for (const ivec3& n : faces) {
+            const vec3 want = oldOffset(v, n, hit);
+            const vec3 got = pt::offsetFromFace(v, n, hit, 1);
+            const vec3 gotDefault = pt::offsetFromFace(v, n, hit);
+            for (int a = 0; a < 3; ++a) {
+                if (std::bit_cast<uint32_t>(want[a]) != std::bit_cast<uint32_t>(got[a]) ||
+                    std::bit_cast<uint32_t>(want[a]) != std::bit_cast<uint32_t>(gotDefault[a]))
+                    ++mismatches;
+            }
+        }
+    }
+    TV_CHECK_EQ(mismatches, 0);
+}
+
+TV_TEST(pt_offset_from_face_large_cell) {
+    // Size 4 at voxel (2, 3, 4): the face plane moves to the cell's far side, and the lateral
+    // coordinates are clamped to the 4-voxel cell with the same inset.
+    const float eps = 1.0f / 64.0f;
+    const vec3 posX = pt::offsetFromFace(ivec3(2, 3, 4), ivec3(1, 0, 0), vec3(9.0f, 3.5f, 4.2f), 4);
+    TV_CHECK(near(posX.x, 6.0f + eps, 1e-6f));
+    TV_CHECK(near(posX.y, 3.5f, 1e-6f));
+    TV_CHECK(near(posX.z, 4.2f, 1e-6f));
+
+    // The near face of the cell (-x) sits on the plane x = 2 whatever the hit point.
+    const vec3 negX =
+        pt::offsetFromFace(ivec3(2, 3, 4), ivec3(-1, 0, 0), vec3(9.0f, 3.5f, 4.2f), 4);
+    TV_CHECK(near(negX.x, 2.0f - eps, 1e-6f));
+
+    // Lateral clamping to [lo + inset, lo + size - inset] of the 4-voxel cell.
+    const vec3 low =
+        pt::offsetFromFace(ivec3(2, 3, 4), ivec3(0, 1, 0), vec3(-9.0f, -4.0f, 30.0f), 4);
+    TV_CHECK(near(low.x, 2.0f + pt::kEdgeInset, 1e-6f));
+    TV_CHECK(near(low.z, 8.0f - pt::kEdgeInset, 1e-6f));
+    TV_CHECK(near(low.y, 7.0f + eps, 1e-6f)); // +y face of the cell: plane y = 3 + 4
 }
 
 TV_TEST(pt_facing_faces) {

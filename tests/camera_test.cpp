@@ -620,13 +620,47 @@ TV_TEST(VisibilityRoundTripHit) {
     }
 }
 
+TV_TEST(VisibilityLodLevelRoundTrip) {
+    // Every cell exponent 0..15 survives, next to the other fields (M7 layout: lodLevel in
+    // bits 19..22, steps in bits 23..30).
+    DecodedVisibility d;
+    d.hit = true;
+    d.voxel = ivec3{1234, 4321, 999};
+    d.normal = ivec3{-1, 0, 0};
+    d.t = 3.25f;
+    d.material = 9;
+    d.storedNormal = 0x4321;
+    for (uint32_t e = 0; e < 16; ++e) {
+        d.lodLevel = e;
+        d.steps = 100 + e;
+        const DecodedVisibility back = tv::unpackVisibility(tv::packVisibility(d));
+        TV_CHECK(back.hit);
+        TV_CHECK(back.voxel == d.voxel);
+        TV_CHECK(back.normal == d.normal);
+        TV_CHECK_EQ(back.lodLevel, e);
+        TV_CHECK_EQ(back.steps, 100 + e);
+        TV_CHECK(back.t == d.t);
+        TV_CHECK_EQ(back.material, d.material);
+        TV_CHECK_EQ(back.storedNormal, d.storedNormal);
+    }
+    // Steps clamp at 255 and do not spill into the hit bit or the lodLevel field.
+    d.lodLevel = 15;
+    d.steps = 100000;
+    const VisibilityTexel texel = tv::packVisibility(d);
+    TV_CHECK_EQ((texel.y >> 23) & 0xFFu, 255u);
+    TV_CHECK_EQ((texel.y >> 19) & 0xFu, 15u);
+    TV_CHECK_EQ(tv::unpackVisibility(texel).steps, 255u);
+    TV_CHECK_EQ(tv::unpackVisibility(texel).lodLevel, 15u);
+    TV_CHECK(tv::unpackVisibility(texel).hit);
+}
+
 TV_TEST(VisibilityRoundTripMiss) {
     DecodedVisibility d;
     d.hit = false;
     d.steps = 77;
     const VisibilityTexel texel = tv::packVisibility(d);
     TV_CHECK_EQ(texel.x, 0u);
-    TV_CHECK_EQ(texel.y, 77u << 19);
+    TV_CHECK_EQ(texel.y, 77u << 23);
     TV_CHECK_EQ(texel.z, std::bit_cast<uint32_t>(kInf));
     TV_CHECK_EQ(texel.w, 0u);
     const DecodedVisibility back = tv::unpackVisibility(texel);
@@ -636,9 +670,9 @@ TV_TEST(VisibilityRoundTripMiss) {
     TV_CHECK_EQ(back.material, 0u);
     TV_CHECK(back.normal == ivec3(0));
 
-    // Steps are clamped to 4095 for misses too.
+    // Steps are clamped to 255 for misses too.
     d.steps = 100000;
-    TV_CHECK_EQ(tv::unpackVisibility(tv::packVisibility(d)).steps, 4095u);
+    TV_CHECK_EQ(tv::unpackVisibility(tv::packVisibility(d)).steps, 255u);
 }
 
 TV_TEST(VisibilityFaces) {
@@ -677,13 +711,18 @@ TV_TEST(VisibilityBitLayout) {
     d.storedNormal = 0x0102;
     const VisibilityTexel texel = tv::packVisibility(d);
     TV_CHECK_EQ(texel.x, 0x00020001u);
-    TV_CHECK_EQ(texel.y, 3u | (6u << 16) | (9u << 19) | 0x80000000u);
+    TV_CHECK_EQ(texel.y, 3u | (6u << 16) | (9u << 23) | 0x80000000u);
     TV_CHECK_EQ(texel.z, 0x40000000u); // bits of 2.0f
     TV_CHECK_EQ(texel.w, 0x01020005u);
 
-    // Step clamp in the hit texel: 5000 -> 4095 in bits 19..30.
+    // Lod level in bits 19..22 (level 0 here), step clamp in the hit texel: 5000 -> 255 in
+    // bits 23..30.
+    TV_CHECK_EQ((tv::packVisibility(d).y >> 19) & 0xFu, 0u);
+    d.lodLevel = 11;
+    TV_CHECK_EQ(tv::packVisibility(d).y, 3u | (6u << 16) | (11u << 19) | (9u << 23) | 0x80000000u);
     d.steps = 5000;
-    TV_CHECK_EQ((tv::packVisibility(d).y >> 19) & 0xFFFu, 4095u);
+    TV_CHECK_EQ((tv::packVisibility(d).y >> 23) & 0xFFu, 255u);
+    TV_CHECK_EQ((tv::packVisibility(d).y >> 19) & 0xFu, 11u);
 }
 
 TV_TEST(DebugViewNames) {
@@ -1066,4 +1105,62 @@ TV_TEST(TraversalCheckSkippedHitOnEdge) {
     TV_CHECK_EQ(ok.mismatches, uint64_t(0));
     const TraversalCheckResult bad = tv::checkTraversal(*scene.tree, frame, shifted.data(), 1);
     TV_CHECK(bad.mismatches * 10 >= uint64_t(withLater) * 9);
+}
+
+TV_TEST(TraversalCheckWithLodSpan) {
+    // Terrain 256 from 200 voxels behind its default view, 64x36 (cheap): far cells are below the
+    // LOD bias (4 pixels) and merge, so the GPU-style texels carry lodLevel > 0. The CPU rays use
+    // the same LodView as checkTraversal's lod span.
+    VoxelTree tree(8);
+    const tv::world::SceneInfo info = tv::world::buildScene(tree, SceneKind::Terrain, 256);
+    Camera camera = info.defaultCamera;
+    camera.position = camera.position - camera.forward() * 200.0f;
+    FrameUniforms frame{};
+    tv::fillCameraUniforms(camera, 64, 36, frame);
+    frame.lodScale = tv::voxel::lodScale(4.0f, frame.tanHalfFovY, frame.height);
+    TV_REQUIRE(frame.lodScale > 0.0f);
+    const std::vector<tv::voxel::NodeLod> lod = tv::voxel::buildLod(tree);
+    const tv::voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+
+    std::vector<VisibilityTexel> texels(static_cast<size_t>(frame.width) * frame.height);
+    uint64_t lodTexels = 0;
+    for (uint32_t y = 0; y < frame.height; ++y) {
+        for (uint32_t x = 0; x < frame.width; ++x) {
+            const tv::voxel::RayHit hit = tv::voxel::raycast(tree, tv::cameraRay(frame, x, y), kInf, &view);
+            DecodedVisibility d;
+            d.hit = hit.hit;
+            d.voxel = hit.voxel;
+            d.normal = hit.normal;
+            d.steps = hit.steps;
+            d.t = hit.t;
+            d.lodLevel = hit.lodLevel;
+            d.material = hit.attr.material;
+            d.storedNormal = hit.attr.normal;
+            texels[static_cast<size_t>(y) * frame.width + x] = tv::packVisibility(d);
+            if (hit.hit && hit.lodLevel > 0)
+                ++lodTexels;
+        }
+    }
+    TV_REQUIRE(lodTexels > 0);
+
+    const TraversalCheckResult r = tv::checkTraversal(tree, frame, texels.data(), 1, lod);
+    TV_CHECK_EQ(r.checked, uint64_t(64 * 36));
+    TV_CHECK_EQ(r.mismatches, uint64_t(0));
+    TV_CHECK(r.passed());
+    TV_CHECK(r.gpuHits > 0);
+    TV_CHECK_EQ(r.gpuHits, r.cpuHits);
+
+    // Corrupt the lod level of one LOD hit: the cell reported is not the cell the ray meets.
+    for (size_t i = 0; i < texels.size(); ++i) {
+        DecodedVisibility d = tv::unpackVisibility(texels[i]);
+        if (!d.hit || d.lodLevel == 0)
+            continue;
+        d.lodLevel += 1;
+        texels[i] = tv::packVisibility(d);
+        break;
+    }
+    const TraversalCheckResult bad = tv::checkTraversal(tree, frame, texels.data(), 1, lod);
+    TV_CHECK(bad.mismatches >= 1);
+    TV_CHECK(!bad.passed());
+    TV_CHECK(!bad.firstMismatch.empty());
 }

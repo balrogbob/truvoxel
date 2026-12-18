@@ -30,14 +30,20 @@ bool finiteNonNegative(vec3 c) {
 
 bool anyPositive(vec3 c) { return c.x > 0.0f || c.y > 0.0f || c.z > 0.0f; }
 
+// v inside the cell of min corner `cell` and size `size` (x <= v < x + size on every axis).
+bool insideCell(ivec3 cell, int32_t size, ivec3 v) {
+    return v.x >= cell.x && v.x < cell.x + size && v.y >= cell.y && v.y < cell.y + size &&
+           v.z >= cell.z && v.z < cell.z + size;
+}
+
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
 vec3 traceUnchecked(const voxel::VoxelTree& tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
                     const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                    uint32_t py, uint32_t sampleIndex) {
+                    uint32_t py, uint32_t sampleIndex, const voxel::LodView& view) {
     pt::Rng rng = pt::rngForSample(px, py, sampleIndex, frame.seed);
     const voxel::Ray primary = cameraRay(frame, px, py);
-    const voxel::RayHit first = voxel::raycast(tree, primary, kInf);
+    const voxel::RayHit first = voxel::raycast(tree, primary, kInf, &view);
     if (!first.hit)
         return pt::primaryMissRadiance(frame, normalize(primary.direction));
     if (first.normal == ivec3{}) // camera inside a solid voxel
@@ -45,6 +51,7 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
 
     const vec3 dir0 = primary.direction;
     ivec3 x = first.voxel;
+    uint32_t e = first.lodLevel; // exponent of the current surface cell (s = 1 << e)
     ivec3 ng = first.normal;
     uint16_t mat = first.attr.material;
     uint16_t sn = first.attr.normal;
@@ -69,13 +76,14 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
         const vec3 albedo = materials[mat].albedo;
         const vec3 ns = pt::shadingNormal(sn, ng);
         const vec3 ngf(ng);
-        const vec3 o = pt::offsetFromFace(x, ng, p);
+        const int32_t s = int32_t(1) << e;
+        const vec3 o = pt::offsetFromFace(x, ng, p, s);
 
         // Sun NEE (no MIS).
         if (anyPositive(frame.sunRadiance)) {
             const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
             if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
-                const voxel::RayHit shadow = voxel::raycast(tree, {o, l}, kTFar);
+                const voxel::RayHit shadow = voxel::raycast(tree, {o, l}, kTFar, &view);
                 if (!shadow.hit)
                     L = L + beta * albedo / pt::kPi * frame.sunRadiance *
                          (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
@@ -91,7 +99,7 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
             vec3 q{};
             ivec3 nlI{};
             float pdfArea = 0.0f;
-            if (v != x && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
+            if (!insideCell(x, s, v) && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
                 const vec3 d = q - o;
                 const float dist2 = dot(d, d);
                 const vec3 l = d / std::sqrt(dist2);
@@ -101,8 +109,9 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
                 if (cosL > 0.0f && dot(l, ngf) > 0.0f && cosS > 0.0f) {
                     const float pdfLight =
                         pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
-                    const voxel::RayHit toLight = voxel::raycast(tree, {o, d}, kLightRayTMax);
-                    if (toLight.hit && toLight.voxel == v)
+                    const voxel::RayHit toLight =
+                        voxel::raycast(tree, {o, d}, kLightRayTMax, &view);
+                    if (toLight.hit && toLight.lodLevel == 0 && toLight.voxel == v)
                         L = L + beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
                              pt::misPower(pdfLight, cosS / pt::kPi);
                 }
@@ -114,7 +123,7 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
         if (dot(wi, ngf) <= 0.0f)
             break;
         beta = beta * albedo;
-        const voxel::RayHit hit = voxel::raycast(tree, {o, wi}, kTFar);
+        const voxel::RayHit hit = voxel::raycast(tree, {o, wi}, kTFar, &view);
         if (!hit.hit) {
             L = L + beta * pt::skyRadiance(frame, wi);
             break;
@@ -124,19 +133,26 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
 
         const uint16_t m2 = hit.attr.material;
         const vec3 Le2 = materials[m2].emission;
-        // The bounce hit an emissive voxel: add it with MIS against light sampling.
-        const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
         const vec3 ny(hit.normal);
-        const float cosL = -dot(wi, ny);
-        const float dist2 = hit.t * hit.t;
         const float lumLe = pt::luminance(Le2);
-        if (lumLe > 0.0f && lightCount > 0 && nF > 0 && cosL > 0.0f) {
-            const float pdfLight =
-                lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
-            L = L + beta * Le2 * pt::misPower(dot(wi, ns) / pt::kPi, pdfLight);
+        if (hit.lodLevel == 0) {
+            // A voxel: add its emission with MIS against light sampling.
+            const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
+            const float cosL = -dot(wi, ny);
+            const float dist2 = hit.t * hit.t;
+            if (lumLe > 0.0f && lightCount > 0 && nF > 0 && cosL > 0.0f) {
+                const float pdfLight =
+                    lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
+                L = L + beta * Le2 * pt::misPower(dot(wi, ns) / pt::kPi, pdfLight);
+            }
+        } else {
+            // A collapsed cell: NEE never counts it, so the bounce gets weight 1.
+            if (lumLe > 0.0f && -dot(wi, ny) > 0.0f)
+                L = L + beta * Le2;
         }
 
         x = hit.voxel;
+        e = hit.lodLevel;
         ng = hit.normal;
         mat = m2;
         sn = hit.attr.normal;
@@ -150,15 +166,16 @@ vec3 traceUnchecked(const voxel::VoxelTree& tree,
 vec3 tracePathSample(const voxel::VoxelTree& tree,
                      std::span<const GpuMaterial, kMaxMaterials> materials,
                      const LightList& lights, const FrameUniforms& frame, uint32_t px,
-                     uint32_t py, uint32_t sampleIndex) {
-    const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex);
+                     uint32_t py, uint32_t sampleIndex, std::span<const voxel::NodeLod> lod) {
+    const voxel::LodView view{lod, frame.cameraPosition, frame.lodScale};
+    const vec3 L = traceUnchecked(tree, materials, lights, frame, px, py, sampleIndex, view);
     return finiteNonNegative(L) ? L : vec3{};
 }
 
 PtImage renderReference(const voxel::VoxelTree& tree,
                         std::span<const GpuMaterial, kMaxMaterials> materials,
                         const LightList& lights, const FrameUniforms& frame, uint32_t samples,
-                        uint32_t threads) {
+                        uint32_t threads, std::span<const voxel::NodeLod> lod) {
     TV_ASSERT(samples >= 1, "samples=%u", samples);
 
     PtImage image;
@@ -183,7 +200,8 @@ PtImage renderReference(const voxel::VoxelTree& tree,
             for (uint32_t px = 0; px < frame.width; ++px) {
                 double sumR = 0.0, sumG = 0.0, sumB = 0.0, sumLum2 = 0.0;
                 for (uint32_t s = 0; s < samples; ++s) {
-                    const vec3 c = tracePathSample(tree, materials, lights, frame, px, py, s);
+                    const vec3 c =
+                        tracePathSample(tree, materials, lights, frame, px, py, s, lod);
                     sumR += double(c.x);
                     sumG += double(c.y);
                     sumB += double(c.z);

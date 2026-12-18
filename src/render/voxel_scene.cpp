@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <vector>
 
 #include "core/log.hpp"
 #include "gpu/context.hpp"
@@ -10,6 +11,7 @@
 #include "gpu/upload.hpp"
 #include "gpu/vk.hpp"
 #include "voxel/format.hpp"
+#include "voxel/lod.hpp"
 #include "voxel/tree.hpp"
 #include "world/generators.hpp"
 
@@ -65,6 +67,7 @@ GpuVoxelScene::~GpuVoxelScene() {
     // Caller has waited for the device; the buffers are not referenced any more.
     destroyBuffer(m_context, m_allocator, m_nodes);
     destroyBuffer(m_context, m_allocator, m_attrs);
+    destroyBuffer(m_context, m_allocator, m_lod);
     destroyBuffer(m_context, m_allocator, m_materials);
     destroyBuffer(m_context, m_allocator, m_lights);
 }
@@ -77,18 +80,23 @@ void GpuVoxelScene::upload(const voxel::VoxelTree& tree,
     const std::vector<voxel::VoxelAttr>& attrs = tree.attrs();
     const VkDeviceSize nodeBytes = nodes.size() * sizeof(voxel::Node);
     const VkDeviceSize attrBytes = attrs.size() * sizeof(voxel::VoxelAttr);
+    // Level of detail (M7): one NodeLod per node, parallel to the node array.
+    const std::vector<voxel::NodeLod> lod = voxel::buildLod(tree);
+    const VkDeviceSize lodBytes = lod.size() * sizeof(voxel::NodeLod);
     const VkDeviceSize materialBytes = materials.size() * sizeof(GpuMaterial);
     const VkDeviceSize lightBytes = lights.lights.size() * sizeof(GpuLight);
 
     // New buffers first, so the old ones stay valid until the upload has completed.
     Buffer nodeBuffer = createSceneBuffer(m_context, m_allocator, nodeBytes, "voxel nodes");
     Buffer attrBuffer = createSceneBuffer(m_context, m_allocator, attrBytes, "voxel attributes");
+    Buffer lodBuffer = createSceneBuffer(m_context, m_allocator, lodBytes, "voxel lod nodes");
     Buffer materialBuffer =
         createSceneBuffer(m_context, m_allocator, materialBytes, "voxel materials");
     Buffer lightBuffer = createSceneBuffer(m_context, m_allocator, lightBytes, "voxel lights");
 
     uploader.upload(nodeBuffer, 0, nodes.data(), nodeBytes);
     uploader.upload(attrBuffer, 0, attrs.data(), attrBytes);
+    uploader.upload(lodBuffer, 0, lod.data(), lodBytes);
     uploader.upload(materialBuffer, 0, materials.data(), materialBytes);
     uploader.upload(lightBuffer, 0, lights.lights.data(), lightBytes);
 
@@ -96,7 +104,7 @@ void GpuVoxelScene::upload(const voxel::VoxelTree& tree,
     // captured by value (plain handles), so the deferred callback owns it from here on.
     const Context* context = &m_context;
     DeviceAllocator* allocator = &m_allocator;
-    for (Buffer old : {m_nodes, m_attrs, m_materials, m_lights}) {
+    for (Buffer old : {m_nodes, m_attrs, m_lod, m_materials, m_lights}) {
         if (!old) continue;
         deletions.push(lastUseFrame, [context, allocator, old]() mutable {
             destroyBuffer(*context, *allocator, old);
@@ -105,6 +113,7 @@ void GpuVoxelScene::upload(const voxel::VoxelTree& tree,
 
     m_nodes = nodeBuffer;
     m_attrs = attrBuffer;
+    m_lod = lodBuffer;
     m_materials = materialBuffer;
     m_lights = lightBuffer;
     m_lightCount = static_cast<uint32_t>(lights.lights.size());
@@ -121,7 +130,7 @@ uint32_t GpuVoxelScene::extent() const {
 }
 
 uint64_t GpuVoxelScene::bytes() const {
-    return m_nodes.size + m_attrs.size + m_materials.size + m_lights.size;
+    return m_nodes.size + m_attrs.size + m_lod.size + m_materials.size + m_lights.size;
 }
 
 } // namespace tv
