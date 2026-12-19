@@ -608,16 +608,27 @@ ModelSceneSource::ModelSceneSource(std::shared_ptr<const voxel::ChunkSource> gro
 ivec3 ModelSceneSource::boundsMin() const { return m_min; }
 ivec3 ModelSceneSource::boundsMax() const { return m_max; }
 
+static int32_t floorDivInt(int32_t a, int32_t b) { // b > 0
+    int32_t q = a / b;
+    return (a % b != 0 && a < 0) ? q - 1 : q;
+}
+
+// Does instance p possibly have voxels in the world box [lo, hi)? Its bounds first, then the
+// Voxelizer's triangle test (M13d).
+template <class P>
+static bool placedMayHave(const P& p, ivec3 lo, ivec3 hi) {
+    if (!p.active) return false;
+    if (!(lo.x < p.max.x && hi.x > p.min.x && lo.y < p.max.y && hi.y > p.min.y && lo.z < p.max.z &&
+          hi.z > p.min.z))
+        return false;
+    return p.vox->mayHaveVoxels(lo, hi);
+}
+
 bool ModelSceneSource::mayHaveContent(ivec3 chunkMin) const {
     if (m_ground && m_ground->mayHaveContent(chunkMin)) return true;
     const ivec3 cMax = chunkMin + ivec3(kChunkSize);
-    for (const auto& p : m_placed) {
-        if (!p->active) continue;
-        if (chunkMin.x < p->max.x && cMax.x > p->min.x && chunkMin.y < p->max.y && cMax.y > p->min.y &&
-            chunkMin.z < p->max.z && cMax.z > p->min.z) {
-            return true;
-        }
-    }
+    for (const auto& p : m_placed)
+        if (placedMayHave(*p, chunkMin, cMax)) return true;
     return false;
 }
 
@@ -640,9 +651,22 @@ bool ModelSceneSource::contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t
     }
     for (const auto& p : m_placed) {
         if (!p->active) continue;
-        if (x < p->max.x && x + kChunkSize > p->min.x && z < p->max.z && z + kChunkSize > p->min.z) {
-            take(p->min.y, p->max.y);
+        if (!(x < p->max.x && x + kChunkSize > p->min.x && z < p->max.z && z + kChunkSize > p->min.z))
+            continue;
+        // The y range of the chunks of this column where the instance may have voxels (chunk
+        // rows are multiples of kChunkSize; the range is rounded to whole chunks, inside the
+        // instance's bounds).
+        const int32_t y0 = floorDivInt(p->min.y, kChunkSize) * kChunkSize;
+        int32_t first = 0, last = 0;
+        bool have = false;
+        for (int32_t y = y0; y < p->max.y; y += kChunkSize) {
+            if (!placedMayHave(*p, ivec3(x, y, z), ivec3(x + kChunkSize, y + kChunkSize, z + kChunkSize)))
+                continue;
+            if (!have) first = y;
+            last = y + kChunkSize;
+            have = true;
         }
+        if (have) take(std::max(first, p->min.y), std::min(last, p->max.y));
     }
     if (!any) return false;
     yMin = lo;
@@ -656,11 +680,7 @@ void ModelSceneSource::generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, 
     const ivec3 wMax = chunkMin + localMax;
     const ivec3 offset = ivec3(0, 0, 0) - chunkMin;
     for (const auto& p : m_placed) {
-        if (!p->active) continue;
-        if (!(wMin.x < p->max.x && wMax.x > p->min.x && wMin.y < p->max.y && wMax.y > p->min.y &&
-              wMin.z < p->max.z && wMax.z > p->min.z)) {
-            continue;
-        }
+        if (!placedMayHave(*p, wMin, wMax)) continue;
         p->vox->voxelizeInto(wMin, wMax, offset, chunk);
     }
 }

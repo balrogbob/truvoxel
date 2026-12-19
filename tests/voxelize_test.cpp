@@ -1145,3 +1145,239 @@ TV_TEST(voxelize_threaded_overload_random_windows) {
     if (!sameList(runThreads(vz, bmin, bmax, 3), run(vz, bmin, bmax))) ++bad;
     TV_CHECK_EQ(bad, 0);
 }
+
+// --- M13d: window-clipped sampling, mayHaveVoxels, bulk tree writes --------------------------------
+
+namespace {
+
+std::string contentPath(const char* name) { return std::string(TV_TEST_DATA_DIR) + "/content/" + name; }
+
+// Soup of one asset at `vpm` voxels per metre (rest pose).
+struct LoadedAsset {
+    tv::content::MaterialTable tab{16};
+    tv::content::VoxelModel model;
+    TriangleSoup soup;
+};
+bool loadAsset(LoadedAsset& a, const char* name, double vpm, const VoxelizeSettings& vs) {
+    tv::content::ModelSettings ms;
+    ms.voxelsPerMetre = vpm;
+    ms.paletteVoxelsPerMetre = 8.0;
+    ms.voxelize = vs;
+    std::string err;
+    if (!a.model.load(contentPath(name), a.tab, ms, &err)) return false;
+    a.model.buildSoup(-1, 0, tv::content::Placement{}, a.soup);
+    return true;
+}
+
+// Slabs of thickness 1, 4 and 16 on each axis at random offsets give exactly the whole output
+// clipped to the slab. Returns the number of mismatches.
+int checkSlabs(const Voxelizer& vz, const std::vector<VoxelOut>& whole, uint32_t seed, int perKind) {
+    std::mt19937 rng(seed);
+    auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    const ivec3 bmin = vz.boundsMin(), bmax = vz.boundsMax();
+    int bad = 0;
+    for (int axis = 0; axis < 3; ++axis)
+        for (int thick : {1, 4, 16})
+            for (int n = 0; n < perKind; ++n) {
+                ivec3 lo = bmin - ivec3(3), hi = bmax + ivec3(3);
+                const int a0 = pick(bmin[axis] - 2, bmax[axis]);
+                lo[axis] = a0;
+                hi[axis] = a0 + thick;
+                if (!sameList(run(vz, lo, hi), clipTo(whole, lo, hi))) ++bad;
+            }
+    return bad;
+}
+
+} // namespace
+
+TV_TEST(voxelize_thin_slabs_equal_whole_car) {
+    const VoxelizeSettings variants[3] = {solid(3.0), shell(), solid(0.0)};
+    for (int v = 0; v < 3; ++v) {
+        LoadedAsset a;
+        TV_REQUIRE(loadAsset(a, "car_sedan.glb", 32.0, variants[v]));
+        Voxelizer vz(a.soup, variants[v]);
+        const auto whole = run(vz, vz.boundsMin(), vz.boundsMax());
+        TV_REQUIRE(!whole.empty());
+        TV_CHECK_EQ(checkSlabs(vz, whole, 7000u + uint32_t(v), 8), 0);
+    }
+}
+
+TV_TEST(voxelize_thin_slabs_equal_whole_all_assets) {
+    for (const char* name : {"car_sedan.glb", "excavator.glb", "tree_oak.glb", "building_shop.glb",
+                             "street_light.glb"}) {
+        LoadedAsset a;
+        TV_REQUIRE(loadAsset(a, name, 12.0, solid(3.0)));
+        Voxelizer vz(a.soup, solid(3.0));
+        const auto whole = run(vz, vz.boundsMin(), vz.boundsMax());
+        TV_REQUIRE(!whole.empty());
+        TV_CHECK_EQ(checkSlabs(vz, whole, 9100u, 3), 0);
+    }
+}
+
+TV_TEST(voxelize_thin_slabs_across_block_boundaries) {
+    // Slabs that straddle the 64-voxel block planes, and windows of a few voxels in the corner of a block.
+    const TriangleSoup s = sphereSoup(70.0, 80.0, 28, 56);
+    Voxelizer vz(s, solid(3.0));
+    const auto whole = run(vz, vz.boundsMin(), vz.boundsMax());
+    TV_REQUIRE(!whole.empty());
+    int bad = 0;
+    for (int axis = 0; axis < 3; ++axis)
+        for (int plane : {64, 128})
+            for (int thick : {1, 2, 4, 16})
+                for (int back : {0, 1, 3, 15}) {
+                    ivec3 lo(0), hi(200);
+                    lo[axis] = plane - back;
+                    hi[axis] = lo[axis] + thick;
+                    if (!sameList(run(vz, lo, hi), clipTo(whole, lo, hi))) ++bad;
+                }
+    for (int c = 0; c < 6; ++c) {
+        const ivec3 lo(62 + (c & 1) * 2, 62 + ((c >> 1) & 1) * 2, 126 + (c % 3));
+        const ivec3 hi = lo + ivec3(4, 3, 5);
+        if (!sameList(run(vz, lo, hi), clipTo(whole, lo, hi))) ++bad;
+    }
+    TV_CHECK_EQ(bad, 0);
+}
+
+namespace {
+
+// Random open triangles in [0, extent)^3 plus a few closed boxes, like the fuzz soups of the
+// window tests.
+TriangleSoup fuzzSoup(uint32_t seed, int tris, double extent) {
+    std::mt19937 rng(seed);
+    auto r = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng); };
+    TriangleSoup s;
+    s.groups.push_back(plainGroup());
+    for (int i = 0; i < tris; ++i) {
+        const double cx = r(0, extent), cy = r(0, extent), cz = r(0, extent);
+        const double sz = r(0.5, 12.0);
+        auto pt = [&] { return V{{cx + r(-sz, sz), cy + r(-sz, sz), cz + r(-sz, sz)}}; };
+        addTri(s, 0, pt(), pt(), pt());
+    }
+    for (int i = 0; i < 3; ++i) {
+        const double x = r(0, extent - 30), y = r(0, extent - 30), z = r(0, extent - 30);
+        addBox(s, 0, {x, y, z}, {x + r(4, 25), y + r(4, 25), z + r(4, 25)});
+    }
+    tv::content::markClosed(s);
+    return s;
+}
+
+struct MayStats {
+    int bad = 0;        // false although the window holds voxels
+    int empty = 0;      // windows without voxels
+    int emptyFalse = 0; // of those, mayHaveVoxels false
+};
+
+MayStats checkMayHave(const Voxelizer& vz, uint32_t seed, int count, int maxSize) {
+    std::mt19937 rng(seed);
+    auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    const ivec3 bmin = vz.boundsMin(), bmax = vz.boundsMax();
+    MayStats st;
+    for (int n = 0; n < count; ++n) {
+        const int size = pick(1, maxSize);
+        const ivec3 lo(pick(bmin.x - 30, bmax.x + 10), pick(bmin.y - 30, bmax.y + 10), pick(bmin.z - 30, bmax.z + 10));
+        const ivec3 hi(lo.x + pick(1, size), lo.y + pick(1, size), lo.z + pick(1, size));
+        const bool may = vz.mayHaveVoxels(lo, hi);
+        const bool has = !run(vz, lo, hi).empty();
+        if (has && !may) ++st.bad;
+        if (!has) {
+            ++st.empty;
+            if (!may) ++st.emptyFalse;
+        }
+    }
+    return st;
+}
+
+} // namespace
+
+TV_TEST(voxelize_may_have_voxels_is_conservative) {
+    int bad = 0, empty = 0, emptyFalse = 0;
+    auto add = [&](const MayStats& m) {
+        bad += m.bad;
+        empty += m.empty;
+        emptyFalse += m.emptyFalse;
+    };
+    const VoxelizeSettings sets[4] = {solid(3.0), solid(0.0), shell(), solid(1.0)};
+    // A real asset.
+    for (int v = 0; v < 4; ++v) {
+        LoadedAsset a;
+        TV_REQUIRE(loadAsset(a, "car_sedan.glb", 24.0, sets[v]));
+        Voxelizer vz(a.soup, sets[v]);
+        add(checkMayHave(vz, 100u + uint32_t(v), 150, 40));
+    }
+    for (const char* name : {"excavator.glb", "tree_oak.glb", "street_light.glb"}) {
+        LoadedAsset a;
+        TV_REQUIRE(loadAsset(a, name, 10.0, solid(3.0)));
+        Voxelizer vz(a.soup, solid(3.0));
+        add(checkMayHave(vz, 300u, 100, 50));
+    }
+    // Fuzz soups and a sphere.
+    for (int v = 0; v < 4; ++v) {
+        const TriangleSoup fs = fuzzSoup(500u + uint32_t(v), 60, 90.0);
+        Voxelizer vz(fs, sets[v]);
+        add(checkMayHave(vz, 700u + uint32_t(v), 150, 30));
+        const TriangleSoup sp = sphereSoup(25.0, 40.0, 16, 32);
+        Voxelizer vs(sp, sets[v]);
+        add(checkMayHave(vs, 900u + uint32_t(v), 120, 40));
+    }
+    TV_CHECK_EQ(bad, 0);
+    TV_CHECK(empty > 50);
+    // A good share of the empty windows is recognised (deep interiors of Solid depth 0 are not).
+    TV_CHECK(emptyFalse * 3 > empty);
+}
+
+TV_TEST(voxelize_may_have_voxels_edge_cases) {
+    const TriangleSoup sp = sphereSoup(20.0, 30.0, 16, 32);
+    Voxelizer vz(sp, solid(3.0));
+    const ivec3 bmin = vz.boundsMin(), bmax = vz.boundsMax();
+    TV_CHECK(vz.mayHaveVoxels(bmin, bmax));
+    TV_CHECK(!vz.mayHaveVoxels(bmax, bmax + ivec3(5)));                  // beyond the bounds
+    TV_CHECK(!vz.mayHaveVoxels(bmin - ivec3(9), bmin));                  // before them
+    TV_CHECK(!vz.mayHaveVoxels(ivec3(30, 30, 30), ivec3(30, 31, 31)));   // empty window
+    TV_CHECK(!vz.mayHaveVoxels(ivec3(29, 29, 29), ivec3(31, 31, 31)));   // the sphere's hollow core (depth 3)
+    TV_CHECK(vz.mayHaveVoxels(ivec3(49, 29, 29), ivec3(52, 31, 31)));    // the surface at x = 50
+    const TriangleSoup none;
+    Voxelizer ev(none, solid(3.0));
+    TV_CHECK(!ev.mayHaveVoxels(ivec3(-5), ivec3(5)));
+}
+
+TV_TEST(voxelize_into_tree_matches_per_voxel_set) {
+    // voxelizeInto onto a tree that already holds voxels (the brick merge keeps them), for
+    // random windows and offsets (including ones that cut the tree and unaligned ones), equals
+    // writing the voxelize() output with tree.set.
+    const TriangleSoup s = sphereSoup(30.0, 40.0, 20, 40);
+    Voxelizer vz(s, solid(3.0));
+    std::mt19937 rng(424242u);
+    auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    int bad = 0;
+    for (int n = 0; n < 12; ++n) {
+        VoxelTree a(3), b(3); // 64^3: voxels land on both sides of its faces
+        for (int k = 0; k < 400; ++k) {
+            const ivec3 p(pick(0, 63), pick(0, 63), pick(0, 63));
+            const VoxelAttr at{uint16_t(pick(1, 40)), uint16_t(pick(0, 3))};
+            a.set(p, at);
+            b.set(p, at);
+        }
+        const ivec3 off(pick(-60, 40), pick(-60, 40), pick(-60, 40));
+        const ivec3 lo(pick(0, 50), pick(0, 50), pick(0, 50));
+        const ivec3 hi = n % 4 == 0 ? vz.boundsMax() : lo + ivec3(pick(1, 90), pick(1, 90), pick(1, 90));
+        const auto vox = run(vz, lo, hi);
+        uint64_t expect = 0;
+        for (const VoxelOut& v : vox) {
+            const ivec3 q = v.p + off;
+            if (!b.contains(q)) continue;
+            b.set(q, v.attr);
+            ++expect;
+        }
+        const uint64_t got = vz.voxelizeInto(lo, hi, off, a);
+        if (got != expect) ++bad;
+        if (a.stats().voxelCount != b.stats().voxelCount) ++bad;
+        for (int32_t z = 0; z < 64; z += 4)
+            for (int32_t y = 0; y < 64; y += 4)
+                for (int32_t x = 0; x < 64; x += 4) {
+                    std::vector<VoxelAttr> aa, ba;
+                    const uint64_t am = a.readBrick(ivec3(x, y, z), &aa), bm = b.readBrick(ivec3(x, y, z), &ba);
+                    if (am != bm || aa != ba) ++bad;
+                }
+    }
+    TV_CHECK_EQ(bad, 0);
+}

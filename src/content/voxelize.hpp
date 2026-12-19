@@ -192,6 +192,15 @@ public:
     // The same written into `tree` at tree voxel = voxel + offset (voxels outside the tree are
     // skipped); returns the number of voxels written.
     uint64_t voxelizeInto(ivec3 wMin, ivec3 wMax, ivec3 offset, voxel::VoxelTree& tree) const;
+    // Cheap emptiness test (M13d): false only if [wMin, wMax) certainly holds no voxel. With
+    // Fill::Shell, or Fill::Solid and shellDepth > 0, a voxel needs a non-degenerate triangle
+    // within d = ceil(shellDepth) + 2 voxels (a surface voxel holds a sample of one; a kept
+    // interior voxel has a crossing within shellDepth along an axis), so the answer is false
+    // when no such triangle overlaps the window grown by d on every side (a conservative
+    // triangle/box overlap test). With Fill::Solid and shellDepth 0 (deep interiors), false
+    // only when the window misses [boundsMin, boundsMax). Thread-safe; cost ~ the triangles
+    // near the window (the existing grid index), no sampling.
+    bool mayHaveVoxels(ivec3 wMin, ivec3 wMax) const;
 
 private:
     const TriangleSoup& m_soup;

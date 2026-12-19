@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -903,4 +904,121 @@ TV_TEST(model_scene_full_world_and_row_outside_the_world_fails) {
     std::string error2;
     TV_CHECK(tv::content::modelScene(files, 65536, huge, table2, nullptr, &error2) == nullptr);
     TV_CHECK(!error2.empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// M13d: the model source's content queries use the Voxelizer's emptiness test
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct SceneChunks {
+    size_t aabb = 0;  // chunks the bounds-only rule (ground box or an instance's box) would visit
+    size_t may = 0;   // chunks with mayHaveContent
+    size_t ranged = 0; // chunks inside their column's contentRange and with mayHaveContent
+};
+
+// The ground box of modelScene: y [29996, 30000), x/z the scene's bounds.
+bool bboxMeets(ivec3 lo, ivec3 hi, ivec3 cMin) {
+    const ivec3 cMax = cMin + ivec3(256);
+    return cMin.x < hi.x && cMax.x > lo.x && cMin.y < hi.y && cMax.y > lo.y && cMin.z < hi.z && cMax.z > lo.z;
+}
+
+SceneChunks countChunks(const ModelSceneSource& scene) {
+    SceneChunks r;
+    const ivec3 bmin = scene.boundsMin(), bmax = scene.boundsMax();
+    for (int32_t z = (bmin.z / 256) * 256; z < bmax.z; z += 256)
+        for (int32_t x = (bmin.x / 256) * 256; x < bmax.x; x += 256) {
+            int32_t yMin = 0, yMax = 0;
+            const bool haveRange = scene.contentRange(x, z, yMin, yMax);
+            for (int32_t y = (bmin.y / 256) * 256; y < bmax.y; y += 256) {
+                const ivec3 c(x, y, z);
+                bool aabb = bboxMeets(ivec3(bmin.x, 29996, bmin.z), ivec3(bmax.x, 30000, bmax.z), c);
+                for (size_t i = 0; i < scene.instanceCount(); ++i) {
+                    ivec3 a, b;
+                    scene.instanceBounds(i, a, b);
+                    aabb = aabb || bboxMeets(a, b, c);
+                }
+                const bool may = scene.mayHaveContent(c);
+                r.aabb += aabb ? 1 : 0;
+                r.may += may ? 1 : 0;
+                if (may && haveRange && y < yMax && y + 256 > yMin) ++r.ranged;
+            }
+        }
+    return r;
+}
+
+std::shared_ptr<ModelSceneSource> twoModelScene(double vpm) {
+    static MaterialTable table(kFirstImportedMaterial);
+    ModelSettings settings = lowSettings();
+    settings.voxelsPerMetre = vpm;
+    settings.paletteVoxelsPerMetre = 4.0;
+    std::string error;
+    return tv::content::modelScene({dataPath("tree_oak.glb"), dataPath("street_light.glb")}, 2048, settings,
+                                   table, nullptr, &error);
+}
+
+} // namespace
+
+TV_TEST(model_scene_content_queries_cover_every_generated_chunk) {
+    auto scene = twoModelScene(32.0);
+    TV_REQUIRE(scene != nullptr);
+    const ivec3 bmin = scene->boundsMin(), bmax = scene->boundsMax();
+    size_t withContent = 0, bad = 0;
+    for (int32_t z = (bmin.z / 256) * 256; z < bmax.z; z += 256)
+        for (int32_t x = (bmin.x / 256) * 256; x < bmax.x; x += 256) {
+            int32_t yMin = 0, yMax = 0;
+            const bool haveRange = scene->contentRange(x, z, yMin, yMax);
+            for (int32_t y = (bmin.y / 256) * 256; y < bmax.y; y += 256) {
+                const ivec3 c(x, y, z);
+                VoxelTree chunk(tv::voxel::kChunkLevel);
+                scene->generate(c, ivec3(0), ivec3(256), chunk);
+                if (chunk.stats().voxelCount == 0) continue;
+                ++withContent;
+                if (!scene->mayHaveContent(c)) ++bad;
+                // Every solid voxel's y lies in the column's range.
+                std::vector<VoxelAttr> attrs;
+                for (int32_t bz = 0; bz < 256; bz += 4)
+                    for (int32_t by = 0; by < 256; by += 4)
+                        for (int32_t bx = 0; bx < 256; bx += 4) {
+                            attrs.clear();
+                            if (chunk.readBrick(ivec3(bx, by, bz), &attrs) == 0) continue;
+                            if (!haveRange || y + by + 3 < yMin || y + by >= yMax) ++bad;
+                        }
+            }
+        }
+    TV_CHECK(withContent > 4);
+    TV_CHECK_EQ(bad, size_t(0));
+}
+
+TV_TEST(model_scene_content_queries_visit_fewer_chunks_than_the_boxes) {
+    // At 128 voxels/m the oak's crown holds chunks inside its box that the surface never reaches.
+    auto scene = twoModelScene(128.0);
+    TV_REQUIRE(scene != nullptr);
+    const SceneChunks r = countChunks(*scene);
+    TV_CHECK(r.may <= r.aabb);
+    TV_CHECK(r.ranged == r.may); // contentRange never hides a chunk mayHaveContent reports
+    TV_CHECK(r.may < r.aabb);
+    // Results are unchanged: a chunk that mayHaveContent says is empty generates nothing.
+    const ivec3 bmin = scene->boundsMin(), bmax = scene->boundsMax();
+    size_t checkedEmpty = 0, bad = 0;
+    for (int32_t z = (bmin.z / 256) * 256; z < bmax.z && checkedEmpty < 6; z += 256)
+        for (int32_t x = (bmin.x / 256) * 256; x < bmax.x && checkedEmpty < 6; x += 256)
+            for (int32_t y = (bmin.y / 256) * 256; y < bmax.y && checkedEmpty < 6; y += 256) {
+                const ivec3 c(x, y, z);
+                if (scene->mayHaveContent(c)) continue;
+                bool inBox = false;
+                for (size_t i = 0; i < scene->instanceCount(); ++i) {
+                    ivec3 a, b;
+                    scene->instanceBounds(i, a, b);
+                    inBox = inBox || bboxMeets(a, b, c);
+                }
+                if (!inBox) continue;
+                VoxelTree chunk(tv::voxel::kChunkLevel);
+                scene->generate(c, ivec3(0), ivec3(256), chunk);
+                if (chunk.stats().voxelCount != 0) ++bad;
+                ++checkedEmpty;
+            }
+    TV_CHECK(checkedEmpty > 0);
+    TV_CHECK_EQ(bad, size_t(0));
 }

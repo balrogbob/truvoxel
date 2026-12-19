@@ -2,6 +2,7 @@
 // ChunkSource, retained content, edits to Full chunks only, LOD across tier borders, budgets and
 // priorities, and the truncated view against the fully resident world.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <iterator>
@@ -890,5 +891,56 @@ TV_TEST(WorldStreamRandomEditsAndTiersMatchModel) {
         for (const ivec3& p : applied)
             TV_CHECK(w.get(p) == expect.get(p));
         // validate() already compares the LOD with a fresh build of the view (no second fromTree).
+    }
+}
+
+// M13d: a source that says every chunk may have content and generates nothing. Each job then
+// generates only its own (empty) chunk: the border faces of an empty chunk are not generated
+// (before M13d the 16 jobs also asked the source for the 64 neighbour faces: 80 calls).
+namespace {
+class EmptyHeavySource final : public ChunkSource {
+public:
+    ivec3 boundsMin() const override { return {0, 0, 0}; }
+    ivec3 boundsMax() const override { return {kExtent, kExtent, kExtent}; }
+    bool mayHaveContent(ivec3) const override { return true; }
+    void generate(ivec3, ivec3, ivec3, VoxelTree&) const override { calls.fetch_add(1); }
+    mutable std::atomic<uint64_t> calls{0};
+};
+} // namespace
+
+TV_TEST(WorldStreamEmptySourcedChunksSkipFaces) {
+    auto src = std::make_shared<EmptyHeavySource>();
+    const std::vector<LodMaterial> mats = testMaterials();
+    World w(kRoot, mats, 2);
+    w.setSource(src);
+    requestAll(w, ChunkTier::Full);
+    CommitOptions opt;
+    opt.wait = true;
+    const CommitResult r = w.commit(opt);
+    TV_CHECK(!w.dirty());
+    TV_CHECK(w.validate());
+    TV_CHECK_EQ(w.voxelCount(), 0u);
+    TV_CHECK_EQ(w.chunkCount(), 0u);
+    TV_CHECK_EQ(r.chunksStreamed, 16u); // the 4 x 4 chunks of layer 0 (requestAll)
+    TV_CHECK_EQ(w.streamStats().generated, 16u);
+    TV_CHECK_EQ(src->calls.load(), 16u); // one call per chunk: no face generated for an empty chunk
+}
+
+// Settled streamed worlds equal the resident build whatever the number of workers (the wait
+// commit's calling thread runs jobs too): committed nodes, LOD and records are the same.
+TV_TEST(WorldStreamWaitWorkerCountsMatchFromTree) {
+    auto src = std::make_shared<TestTerrain>();
+    const std::vector<LodMaterial> mats = testMaterials();
+    const World ref = World::fromTree(fullTerrain(*src), mats, 2);
+    for (uint32_t threads : {1u, 4u}) {
+        World w(kRoot, mats, threads);
+        w.setSource(src);
+        requestAll(w, ChunkTier::Full);
+        CommitOptions opt;
+        opt.wait = true;
+        w.commit(opt);
+        TV_CHECK(!w.dirty());
+        TV_CHECK(w.validate());
+        TV_CHECK(sameWorld(w, ref));
     }
 }

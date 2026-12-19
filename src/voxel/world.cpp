@@ -245,6 +245,15 @@ void fillFace(Snapshot& s, int a, int side, const ChunkSource& src, ivec3 nbOrig
 
 // Generates the job's content and border faces that the source provides (on the worker).
 void buildJobInputs(Job& j) {
+    // M13d: the chunk's own content first. An empty chunk commits nothing (processJob returns
+    // at once), so its border (faces of the neighbours, generated or not) is never read: skip it.
+    if (j.generate) {
+        j.source->generate(j.origin, ivec3{0, 0, 0}, ivec3{kChunkSize, kChunkSize, kChunkSize}, j.tree);
+        if (j.generated)
+            j.generated->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (j.tree.nodes()[0].mask() == 0)
+        return;
     if (j.hasBorder) {
         auto out = std::make_shared<Snapshot>(6 * kSnapSize, 0);
         for (size_t i = 0; i < j.ownFace.size(); ++i)
@@ -253,11 +262,6 @@ void buildJobInputs(Job& j) {
         j.ownData.clear();
         j.ownData.shrink_to_fit();
         j.border = std::move(out);
-    }
-    if (j.generate) {
-        j.source->generate(j.origin, ivec3{0, 0, 0}, ivec3{kChunkSize, kChunkSize, kChunkSize}, j.tree);
-        if (j.generated)
-            j.generated->fetch_add(1, std::memory_order_relaxed);
     }
     for (int f = 0; f < 6; ++f)
         if ((j.genFaces >> f) & 1u)
@@ -398,10 +402,39 @@ public:
         m_cvJobs.notify_one();
     }
     // Finished results; with block, waits until every submitted job has finished.
+    // With block, the calling thread runs queued jobs (M13d) until every submitted job has
+    // finished; the results are the same as the workers', and the caller sorts them by sequence.
     std::vector<JobResult> take(bool block) {
         std::unique_lock<std::mutex> lk(m_mutex);
-        if (block)
-            m_cvDone.wait(lk, [this] { return m_done.size() == m_outstanding; });
+        if (block) {
+            for (;;) {
+                if (m_done.size() == m_outstanding)
+                    break;
+                if (m_jobs.empty()) {
+                    m_cvDone.wait(lk, [this] {
+                        return m_done.size() == m_outstanding || !m_jobs.empty();
+                    });
+                    continue;
+                }
+                JobResult result;
+                {
+                    Job job = std::move(m_jobs.front());
+                    m_jobs.pop_front();
+                    lk.unlock();
+                    try {
+                        result = runJob(job);
+                    } catch (...) {
+                        // Keep the pool consistent (the job is gone) before propagating.
+                        lk.lock();
+                        --m_outstanding;
+                        throw;
+                    }
+                } // the job's buffers are freed before the lock is taken again
+                lk.lock();
+                m_done.push_back(std::move(result));
+                m_cvDone.notify_all();
+            }
+        }
         std::vector<JobResult> out;
         out.swap(m_done);
         m_outstanding -= uint32_t(out.size());

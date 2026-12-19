@@ -67,6 +67,12 @@
 //     a chunk that is dirty while its job runs is submitted again after that job's result is
 //     integrated. An unbounded submission (wait) takes the candidates grouped by chunk column,
 //     so a source that caches the terrain heights of a few columns builds each once.
+//     While a wait commit blocks for its results, the calling thread runs queued jobs too
+//     (M13d), so all cores work during a settle; results are integrated in the same order as
+//     without it (the committed world is identical).
+//   - Sourced chunks (M13d): the worker generates the chunk's own content first; if it is
+//     empty, the job ends there (no border faces are generated for it, the same result as
+//     before: an empty chunk commits nothing).
 //   - Worker: packs the copy into a local block (nodes in compact order with chunk-local
 //     childBase: node indices relative to the block, attribute indices relative to the
 //     attribute block), builds the LOD of the copy with LodBuilder::subtree(copy, root 0,

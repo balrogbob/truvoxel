@@ -43,6 +43,9 @@ struct Impl {
     std::vector<std::pair<uint64_t, uint32_t>> grid;
     // (2D cell over the (u, v) plane of axis a, triangle) for closed triangles, sorted.
     std::vector<std::pair<uint64_t, uint32_t>> bins[3];
+    // Per triangle (non-degenerate ones): its vertex bounds rounded outward to floats, so window
+    // queries can reject the entries of a 64-voxel cell without touching the 150-byte triangle.
+    std::vector<std::array<float, 6>> bb;
     std::vector<std::vector<Rgb8>> palette; // per group
     std::vector<GroupCtx> gctx;             // per group: base colour lookup
     uint64_t serial = 0;                    // unique per Voxelizer (keys the per-thread caches)
@@ -665,25 +668,47 @@ uint64_t key2(int64_t u, int64_t v) {
     return (uint64_t(u + bias) << 32) | uint64_t(uint32_t(v + bias));
 }
 
-void gatherKey(const std::vector<Entry>& idx, uint64_t key, std::vector<uint32_t>& out) {
-    auto it = std::lower_bound(idx.begin(), idx.end(), key,
-                               [](const Entry& e, uint64_t k) { return e.first < k; });
-    for (; it != idx.end() && it->first == key; ++it) out.push_back(it->second);
-}
-
-// Triangles of the 3D cells covering the voxel box [x0, x1] x [y0, y1] x [z0, z1] (inclusive).
-void gather3(const std::vector<Entry>& idx, int64_t x0, int64_t x1, int64_t y0, int64_t y1,
-             int64_t z0, int64_t z1, std::vector<uint32_t>& out) {
+// Triangles of the 3D cells covering the voxel box [x0, x1] x [y0, y1] x [z0, z1] (inclusive) whose
+// bounds meet the box [lo, hi] (doubles).
+void gather3Box(const Impl& I, int64_t x0, int64_t x1, int64_t y0, int64_t y1, int64_t z0, int64_t z1,
+                const double lo[3], const double hi[3], std::vector<uint32_t>& out) {
+    const float flo[3] = {std::nextafter(float(lo[0]), -INFINITY), std::nextafter(float(lo[1]), -INFINITY),
+                          std::nextafter(float(lo[2]), -INFINITY)};
+    const float fhi[3] = {std::nextafter(float(hi[0]), INFINITY), std::nextafter(float(hi[1]), INFINITY),
+                          std::nextafter(float(hi[2]), INFINITY)};
     for (int64_t cz = floorDiv(z0, kBlock); cz <= floorDiv(z1, kBlock); ++cz)
         for (int64_t cy = floorDiv(y0, kBlock); cy <= floorDiv(y1, kBlock); ++cy)
-            for (int64_t cx = floorDiv(x0, kBlock); cx <= floorDiv(x1, kBlock); ++cx)
-                gatherKey(idx, key3(cx, cy, cz), out);
+            for (int64_t cx = floorDiv(x0, kBlock); cx <= floorDiv(x1, kBlock); ++cx) {
+                const uint64_t key = key3(cx, cy, cz);
+                auto it = std::lower_bound(I.grid.begin(), I.grid.end(), key,
+                                           [](const Entry& e, uint64_t k) { return e.first < k; });
+                for (; it != I.grid.end() && it->first == key; ++it) {
+                    const std::array<float, 6>& b = I.bb[it->second];
+                    if (b[3] < flo[0] || b[0] > fhi[0] || b[4] < flo[1] || b[1] > fhi[1] ||
+                        b[5] < flo[2] || b[2] > fhi[2])
+                        continue;
+                    out.push_back(it->second);
+                }
+            }
 }
-void gather2(const std::vector<Entry>& idx, int64_t u0, int64_t u1, int64_t v0, int64_t v1,
-             std::vector<uint32_t>& out) {
+// The same for the 2D bins of axis a: triangles whose (u, v) bounds meet [ulo, uhi] x [vlo, vhi].
+void gather2Box(const Impl& I, int a, int64_t u0, int64_t u1, int64_t v0, int64_t v1, double ulo,
+                double uhi, double vlo, double vhi, std::vector<uint32_t>& out) {
+    const int u = (a + 1) % 3, v = (a + 2) % 3;
+    const float fulo = std::nextafter(float(ulo), -INFINITY), fuhi = std::nextafter(float(uhi), INFINITY);
+    const float fvlo = std::nextafter(float(vlo), -INFINITY), fvhi = std::nextafter(float(vhi), INFINITY);
+    const std::vector<Entry>& idx = I.bins[a];
     for (int64_t cv = floorDiv(v0, kBlock); cv <= floorDiv(v1, kBlock); ++cv)
-        for (int64_t cu = floorDiv(u0, kBlock); cu <= floorDiv(u1, kBlock); ++cu)
-            gatherKey(idx, key2(cu, cv), out);
+        for (int64_t cu = floorDiv(u0, kBlock); cu <= floorDiv(u1, kBlock); ++cu) {
+            const uint64_t key = key2(cu, cv);
+            auto it = std::lower_bound(idx.begin(), idx.end(), key,
+                                       [](const Entry& e, uint64_t k) { return e.first < k; });
+            for (; it != idx.end() && it->first == key; ++it) {
+                const std::array<float, 6>& b = I.bb[it->second];
+                if (b[u + 3] < fulo || b[u] > fuhi || b[v + 3] < fvlo || b[v] > fvhi) continue;
+                out.push_back(it->second);
+            }
+        }
 }
 
 void sortUnique(std::vector<uint32_t>& v) {
@@ -723,6 +748,7 @@ bool triRectOverlap(const double P2[3][2], const double lo[2], const double hi[2
 // the padded rectangle's corners (a superset of the triangle's points in it). Closed triangles
 // are also registered per axis in the 2D cells of their projection (the line bins).
 void buildIndex(Impl& I, const TriangleSoup& soup) {
+    I.bb.assign(soup.triangles.size(), std::array<float, 6>{});
     for (uint32_t t = 0; t < soup.triangles.size(); ++t) {
         const SoupTriangle& T = soup.triangles[t];
         if (isDegenerate(T)) continue;
@@ -737,6 +763,10 @@ void buildIndex(Impl& I, const TriangleSoup& soup) {
                 mn[c] = std::min(mn[c], T.p[k][c]);
                 mx[c] = std::max(mx[c], T.p[k][c]);
             }
+        for (int c = 0; c < 3; ++c) {
+            I.bb[t][size_t(c)] = std::nextafter(float(mn[c]), -std::numeric_limits<float>::infinity());
+            I.bb[t][size_t(c) + 3] = std::nextafter(float(mx[c]), std::numeric_limits<float>::infinity());
+        }
         int64_t lo[3], hi[3];
         for (int c = 0; c < 3; ++c) {
             lo[c] = int64_t(std::floor(mn[c])) - 2;
@@ -907,6 +937,8 @@ struct Scratch {
     std::vector<uint32_t> checked;   // voxels marked kCheckedBit
     std::vector<Crossing> raw;
     std::vector<uint32_t> pos;
+    std::vector<uint64_t> need;      // x-lines wanted by the two-phase interior pass: 2 words per row
+    std::vector<uint32_t> cand;      // candidate interior voxels awaiting their winding number
     Lines lines[3];
 
     void prepare() {
@@ -948,6 +980,7 @@ struct SegCtx {
     double levelSign;
     int32_t R0[3];
     int32_t recLo[3], recHi[3];
+    int32_t samLo[3], samHi[3]; // region-local voxels whose samples are counted (inclusive)
     const GroupCtx* G;
     bool cutout, colConst, constBase, textured;
     float cf[4];
@@ -997,6 +1030,9 @@ TV_VEC_CLONES void genPositions(const SegCtx& S, double j0, int n, Batch& B) {
     const uint32_t rlo0 = uint32_t(S.recLo[0]), rlo1 = uint32_t(S.recLo[1]), rlo2 = uint32_t(S.recLo[2]);
     const uint32_t span0 = uint32_t(S.recHi[0]) - rlo0, span1 = uint32_t(S.recHi[1]) - rlo1,
                    span2 = uint32_t(S.recHi[2]) - rlo2;
+    const uint32_t slo0 = uint32_t(S.samLo[0]), slo1 = uint32_t(S.samLo[1]), slo2 = uint32_t(S.samLo[2]);
+    const uint32_t sspan0 = uint32_t(S.samHi[0]) - slo0, sspan1 = uint32_t(S.samHi[1]) - slo1,
+                   sspan2 = uint32_t(S.samHi[2]) - slo2;
     double* __restrict q0 = B.p0;
     double* __restrict q1 = B.p1;
     double* __restrict q2 = B.p2;
@@ -1033,8 +1069,8 @@ TV_VEC_CLONES void genPositions(const SegCtx& S, double j0, int n, Batch& B) {
         i1 -= (double(i1) > u1) ? 1 : 0;
         i2 -= (double(i2) > u2) ? 1 : 0;
         const int32_t l0 = i0 - r0, l1 = i1 - r1, l2 = i2 - r2;
-        const int inReg = int(uint32_t(l0) < uint32_t(kRegion)) & int(uint32_t(l1) < uint32_t(kRegion)) &
-                          int(uint32_t(l2) < uint32_t(kRegion));
+        const int inReg = int(uint32_t(l0) - slo0 <= sspan0) & int(uint32_t(l1) - slo1 <= sspan1) &
+                          int(uint32_t(l2) - slo2 <= sspan2);
         const int inRec = int(uint32_t(l0) - rlo0 <= span0) & int(uint32_t(l1) - rlo1 <= span1) &
                           int(uint32_t(l2) - rlo2 <= span2);
         ocls[k] = inReg + inRec;
@@ -1261,14 +1297,15 @@ void runSegment(const SegCtx& S, int64_t ja, int64_t jb) {
 // them into their voxel's slot and records the opaque ones of the voxels in [recLo, recHi]
 // (region-local, inclusive). The expressions are those of forEachSample, with the sums that do not
 // depend on the column hoisted out of the column loop.
-void sampleTriangleBlock(const Impl& I, uint32_t ti, const int64_t R0[3], const int64_t R1[3],
-                         const int64_t recLo[3], const int64_t recHi[3], Scratch& sc) {
+void sampleTriangleBlock(const Impl& I, uint32_t ti, const int64_t R0[3], const int64_t B0[3],
+                         const int64_t B1[3], const int64_t recLo[3], const int64_t recHi[3], const int64_t samLo[3],
+                         const int64_t samHi[3], Scratch& sc) {
     const SoupTriangle& T = I.soup->triangles[ti];
     TriPrep R;
     if (!prepTriangle(T, I.settings.sampleSpacing, R)) return;
     RowClip K;
     int64_t i0 = 0, i1 = R.nb;
-    if (!setupClip(R, R0, R1, K, i0, i1)) return;
+    if (!setupClip(R, B0, B1, K, i0, i1)) return;
 
     SegCtx S;
     S.A = R.A;
@@ -1293,6 +1330,8 @@ void sampleTriangleBlock(const Impl& I, uint32_t ti, const int64_t R0[3], const 
         S.R0[c] = int32_t(R0[c]);
         S.recLo[c] = int32_t(recLo[c]);
         S.recHi[c] = int32_t(recHi[c]);
+        S.samLo[c] = int32_t(samLo[c]);
+        S.samHi[c] = int32_t(samHi[c]);
     }
     S.G = &I.gctx[T.group];
     S.cutout = S.G->cutout;
@@ -1341,11 +1380,17 @@ void sampleTriangleBlock(const Impl& I, uint32_t ti, const int64_t R0[3], const 
 
 
 // Builds the sorted crossing list of axis a for the region's lines.
-void buildLines(const Impl& I, int a, const int64_t R0[3], Scratch& sc) {
+// With aLo <= aHi only the triangles whose extent along a meets [aLo, aHi] cross; with `need`
+// (two words per u row, bit v) only the lines whose bit is set are computed.
+void buildLines(const Impl& I, int a, const int64_t R0[3], const int64_t samLo[3],
+                const int64_t samHi[3], Scratch& sc, double aLo = 1.0, double aHi = 0.0,
+                const uint64_t* need = nullptr) {
     const TriangleSoup& soup = *I.soup;
     const int u = (a + 1) % 3, v = (a + 2) % 3;
     sc.tris.clear();
-    gather2(I.bins[a], R0[u] - 2, R0[u] + kRegion + 2, R0[v] - 2, R0[v] + kRegion + 2, sc.tris);
+    gather2Box(I, a, R0[u] + samLo[u] - 2, R0[u] + samHi[u] + 3, R0[v] + samLo[v] - 2,
+               R0[v] + samHi[v] + 3, double(R0[u] + samLo[u]) - 1.0, double(R0[u] + samHi[u]) + 2.0,
+               double(R0[v] + samLo[v]) - 1.0, double(R0[v] + samHi[v]) + 2.0, sc.tris);
     sortUnique(sc.tris);
     sc.raw.clear();
     for (uint32_t ti : sc.tris) {
@@ -1354,6 +1399,9 @@ void buildLines(const Impl& I, int a, const int64_t R0[3], Scratch& sc) {
         const V3 n = v3cross(v3sub(P[1], P[0]), v3sub(P[2], P[0]));
         const double na = n[a];
         if (na == 0.0) continue;
+        if (aLo <= aHi && (std::max({P[0][a], P[1][a], P[2][a]}) < aLo ||
+                           std::min({P[0][a], P[1][a], P[2][a]}) > aHi))
+            continue;
         const int o = na > 0.0 ? 1 : -1;
         double mnu = kInf, mxu = -kInf, mnv = kInf, mxv = -kInf;
         for (int k = 0; k < 3; ++k) {
@@ -1362,20 +1410,22 @@ void buildLines(const Impl& I, int a, const int64_t R0[3], Scratch& sc) {
             mnv = std::min(mnv, P[k][v]);
             mxv = std::max(mxv, P[k][v]);
         }
-        const int64_t ul = std::max<int64_t>(0, floorToInt(mnu - 0.5) - R0[u] - 1);
-        const int64_t uh = std::min<int64_t>(kRegion - 1, floorToInt(mxu - 0.5) - R0[u] + 1);
-        const int64_t vl = std::max<int64_t>(0, floorToInt(mnv - 0.5) - R0[v] - 1);
-        const int64_t vh = std::min<int64_t>(kRegion - 1, floorToInt(mxv - 0.5) - R0[v] + 1);
+        const int64_t ul = std::max<int64_t>(samLo[u], floorToInt(mnu - 0.5) - R0[u] - 1);
+        const int64_t uh = std::min<int64_t>(samHi[u], floorToInt(mxu - 0.5) - R0[u] + 1);
+        const int64_t vl = std::max<int64_t>(samLo[v], floorToInt(mnv - 0.5) - R0[v] - 1);
+        const int64_t vh = std::min<int64_t>(samHi[v], floorToInt(mxv - 0.5) - R0[v] + 1);
         ProjEdge ed[3];
         projEdges(P, a, double(o), ed);
         const double od = double(o);
         for (int64_t uu = ul; uu <= uh; ++uu) {
+            if (need != nullptr && need[2 * uu] == 0 && need[2 * uu + 1] == 0) continue;
             const double cu = double(R0[u] + uu) + 0.5;
             // The parts of the tests and of the crossing position that only depend on the column.
             const double t2[3] = {ed[0].dV * (cu - ed[0].lu), ed[1].dV * (cu - ed[1].lu),
                                   ed[2].dV * (cu - ed[2].lu)};
             const double nu = n[u] * (cu - P[0][u]);
             for (int64_t vv = vl; vv <= vh; ++vv) {
+                if (need != nullptr && !((need[2 * uu + vv / 64] >> (vv % 64)) & 1)) continue;
                 const double cv = double(R0[v] + vv) + 0.5;
                 if (!insideColumn(ed, t2, od, cv)) continue;
                 const double x = P[0][a] - (nu + n[v] * (cv - P[0][v])) / na;
@@ -1439,7 +1489,6 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
                       Scratch& sc, std::vector<VoxelOut>& out, std::vector<uint32_t>& rows) {
     const TriangleSoup& soup = *I.soup;
     const VoxelizeSettings& S = I.settings;
-    const int64_t R1[3] = {R0[0] + kRegion, R0[1] + kRegion, R0[2] + kRegion};
     // Region-local voxels whose attributes are wanted: the block's voxels inside the window.
     int64_t recLo[3], recHi[3];
     for (int c = 0; c < 3; ++c) {
@@ -1447,11 +1496,33 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
         recHi[c] = std::min<int64_t>(kBlock, W1[c] - 1 - R0[c]);
     }
 
-    // 1. Samples landing in the region.
+    // What a window voxel's result depends on: its own samples (counts, records), its six
+    // neighbours' solidity (their sample counts, and whether they are kept interior voxels:
+    // the lines through them), and the lines through itself. So samples and lines are only
+    // needed in the window grown by one voxel (clipped to the region), the sample box.
+    int64_t samLo[3], samHi[3], S1[3], S0[3];
+    for (int c = 0; c < 3; ++c) {
+        samLo[c] = std::max<int64_t>(0, recLo[c] - 1);
+        samHi[c] = std::min<int64_t>(kRegion - 1, recHi[c] + 1);
+        S0[c] = R0[c] + samLo[c];
+        S1[c] = R0[c] + samHi[c] + 1;
+    }
+
+    // 1. Samples landing in the sample box.
     sc.tris.clear();
-    gather3(I.grid, R0[0] - 1, R1[0] + 1, R0[1] - 1, R1[1] + 1, R0[2] - 1, R1[2] + 1, sc.tris);
+    {
+        // Triangles whose bounds meet the sample box (setupClip's test, with the same padding and
+        // slack for the float bounds).
+        double blo[3], bhi[3];
+        for (int c = 0; c < 3; ++c) {
+            blo[c] = double(S0[c]) - kClipPad;
+            bhi[c] = double(S1[c]) + kClipPad;
+        }
+        gather3Box(I, S0[0] - 1, S1[0] + 1, S0[1] - 1, S1[1] + 1, S0[2] - 1, S1[2] + 1, blo, bhi,
+                   sc.tris);
+    }
     sortUnique(sc.tris);
-    for (uint32_t ti : sc.tris) sampleTriangleBlock(I, ti, R0, R1, recLo, recHi, sc);
+    for (uint32_t ti : sc.tris) sampleTriangleBlock(I, ti, R0, S0, S1, recLo, recHi, samLo, samHi, sc);
 
     // 2. Surface voxels: opaque >= 1 and opaque >= cutoutCoverage * total.
     const size_t nslots = sc.slots.size();
@@ -1482,11 +1553,22 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
 
     // 3. Line crossings: only the axes the interior test reads (none for Fill::Shell; the x line
     //    alone for shellDepth 0).
+    // A thin window (a slab) uses the two-phase interior pass: the crossings near the window give
+    // the candidate voxels (a voxel is kept only within shellDepth of a crossing on one of its axis
+    // lines), and only the x-lines through candidates are then built from every triangle (the
+    // winding number needs the whole line).
+    int64_t samVol = 1;
+    for (int c = 0; c < 3; ++c) samVol *= samHi[c] - samLo[c] + 1;
+    const bool twoPhase = S.fill == Fill::Solid && S.shellDepth > 0.0 && samVol * 5 < int64_t(kRegionVol) * 2;
     bool any = nslots > 0;
     if (S.fill == Fill::Solid) {
         for (int a = 0; a < 3; ++a) {
             if (a != 0 && S.shellDepth <= 0.0) continue;
-            buildLines(I, a, R0, sc);
+            if (twoPhase)
+                buildLines(I, a, R0, samLo, samHi, sc, double(R0[a] + samLo[a]) - S.shellDepth - 2.0,
+                           double(R0[a] + samHi[a]) + S.shellDepth + 3.0);
+            else
+                buildLines(I, a, R0, samLo, samHi, sc);
             any = any || !sc.lines[a].cr.empty();
         }
     }
@@ -1500,7 +1582,9 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
     uint8_t* const vstate = sc.vstate.data();
     if (S.fill == Fill::Solid && S.shellDepth <= 0.0) {
         // Every inside voxel: spans (x_m, x_{m+1}] of each x-line with W != 0.
-        for (uint32_t l = 0; l < uint32_t(kRegionArea); ++l) {
+        for (int64_t ly = samLo[1]; ly <= samHi[1]; ++ly)
+          for (int64_t lz = samLo[2]; lz <= samHi[2]; ++lz) {
+            const uint32_t l = uint32_t(ly * kRegion + lz);
             const uint32_t s = X0.start[l], e = X0.start[l + 1];
             for (uint32_t m = s; m < e; ++m) {
                 const int32_t W = X0.pref[m + 1] - X0.pref[s];
@@ -1508,12 +1592,12 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
                 const double xm = X0.cr[m].x;
                 const double xn = m + 1 < e ? X0.cr[m + 1].x : kInf;
                 const double base = double(R0[0]) + 0.5;
-                const int64_t k0 = clampLocal(floorD(xm - base) - 1);
-                const int64_t k1 = xn < kInf ? clampLocal(ceilD(xn - base) + 1) : kRegion - 1;
+                const int64_t k0 = std::max(samLo[0], clampLocal(floorD(xm - base) - 1));
+                const int64_t k1 = std::min(samHi[0], xn < kInf ? clampLocal(ceilD(xn - base) + 1) : kRegion - 1);
                 for (int64_t k = k0; k <= k1; ++k) {
                     const double c = base + double(k);
                     if (!(c > xm && c <= xn)) continue;
-                    const uint32_t key = keyOf(k, l / kRegion, l % kRegion);
+                    const uint32_t key = keyOf(k, ly, lz);
                     if (vstate[key] & kInteriorBit) continue;
                     vstate[key] |= kInteriorBit;
                     sc.interior.push_back(key);
@@ -1522,13 +1606,18 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
         }
     } else if (S.fill == Fill::Solid) {
         const double depth = S.shellDepth;
+        if (twoPhase) {
+            sc.need.assign(size_t(2 * kRegion), 0);
+            sc.cand.clear();
+        }
         for (int a = 0; a < 3; ++a) {
             const int u = (a + 1) % 3, v = (a + 2) % 3;
             const Lines& X = sc.lines[a];
-            for (uint32_t l = 0; l < uint32_t(kRegionArea); ++l) {
+            for (int64_t lu = samLo[u]; lu <= samHi[u]; ++lu)
+              for (int64_t lv = samLo[v]; lv <= samHi[v]; ++lv) {
+                const uint32_t l = uint32_t(lu * kRegion + lv);
                 const uint32_t s = X.start[l], e = X.start[l + 1];
                 if (s == e) continue;
-                const int64_t lu = l / kRegion, lv = l % kRegion;
                 for (uint32_t m = s; m < e; ++m) {
                     const double x = X.cr[m].x;
                     const double base = x - double(R0[a]) - 0.5;
@@ -1536,8 +1625,8 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
                     const double kLo = floorD(base - depth) - 1.0;
                     const double kHi = ceilD(base + depth) + 1.0;
                     if (kHi < 0.0 || kLo > double(kRegion - 1)) continue;
-                    const int64_t k0 = clampLocal(kLo);
-                    const int64_t k1 = clampLocal(kHi);
+                    const int64_t k0 = std::max(samLo[a], clampLocal(kLo));
+                    const int64_t k1 = std::min(samHi[a], clampLocal(kHi));
                     for (int64_t k = k0; k <= k1; ++k) {
                         // The exact header test for this axis: |x_a - c_a| <= shellDepth.
                         const double c = double(R0[a] + k) + 0.5;
@@ -1552,14 +1641,33 @@ void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], c
                         vstate[key] = uint8_t(st | kCheckedBit);
                         sc.checked.push_back(key);
                         if (st & kSurfaceBit) continue; // surface voxel
-                        const double c0 = double(R0[0] + L[0]) + 0.5;
                         const uint32_t l0 = lineOf(0, L);
+                        if (twoPhase) {
+                            sc.cand.push_back(key);
+                            sc.need[size_t(2 * L[1] + L[2] / 64)] |= uint64_t(1) << (L[2] % 64);
+                            continue;
+                        }
+                        const double c0 = double(R0[0] + L[0]) + 0.5;
                         if (windingAt(X0, X0.start[l0], X0.start[l0 + 1], c0) == 0) continue;
                         vstate[key] |= kInteriorBit;
                         sc.interior.push_back(key);
                     }
                 }
             }
+        }
+    }
+
+    if (twoPhase && !sc.cand.empty()) {
+        // Phase two: the x-lines through the candidates, from every triangle.
+        buildLines(I, 0, R0, samLo, samHi, sc, 1.0, 0.0, sc.need.data());
+        for (uint32_t key : sc.cand) {
+            const uint32_t kr = uint32_t(kRegion);
+            const uint32_t lx = key % kr, ly = (key / kr) % kr, lz = key / (kr * kr);
+            const uint32_t l0 = ly * uint32_t(kRegion) + lz;
+            const double c0 = double(R0[0] + lx) + 0.5;
+            if (windingAt(X0, X0.start[l0], X0.start[l0 + 1], c0) == 0) continue;
+            vstate[key] |= kInteriorBit;
+            sc.interior.push_back(key);
         }
     }
 
@@ -1943,17 +2051,23 @@ Voxelizer::Voxelizer(const TriangleSoup& soup, const VoxelizeSettings& settings)
     m_accel = acc;
 }
 
+// The calling thread's scratch, reset for I's nearest cache when it last served another Voxelizer.
+static Scratch& threadScratch(const Impl& I) {
+    thread_local Scratch sc;
+    if (sc.owner != I.serial) {
+        sc.owner = I.serial;
+        sc.near = NearestCache{};
+    }
+    return sc;
+}
+
 // Every voxel of the window [lo, hi) (inside the bounds), appended to out in (z, y, x) order.
 // One scratch per thread, reused across calls. The blocks of a row of blocks (same z and y block
 // index) are computed one by one, each in (z, y, x) order; their rows are then interleaved.
 void voxelizeWindow(const Impl& I, ivec3 lo, ivec3 hi, std::vector<VoxelOut>& out) {
     const int64_t W0[3] = {lo.x, lo.y, lo.z};
     const int64_t W1[3] = {hi.x, hi.y, hi.z};
-    thread_local Scratch sc;
-    if (sc.owner != I.serial) {
-        sc.owner = I.serial;
-        sc.near = NearestCache{};
-    }
+    Scratch& sc = threadScratch(I);
     const int64_t bx0 = floorDiv(W0[0], kBlock), bx1 = floorDiv(W1[0] - 1, kBlock);
     const int64_t by0 = floorDiv(W0[1], kBlock), by1 = floorDiv(W1[1] - 1, kBlock);
     const size_t nbx = size_t(bx1 - bx0 + 1), nby = size_t(by1 - by0 + 1);
@@ -2042,17 +2156,197 @@ void Voxelizer::voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out, uin
     for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
 }
 
-uint64_t Voxelizer::voxelizeInto(ivec3 wMin, ivec3 wMax, ivec3 offset, voxel::VoxelTree& tree) const {
-    std::vector<VoxelOut> tmp;
-    voxelize(wMin, wMax, tmp);
-    uint64_t written = 0;
-    for (const VoxelOut& v : tmp) {
-        const ivec3 q = v.p + offset;
-        if (!tree.contains(q)) continue;
-        tree.set(q, v.attr);
-        ++written;
+namespace {
+
+// Writes the voxels of one block (voxel + offset in tree coordinates) into the tree a brick at a
+// time: bucket the voxels by 4x4x4 brick (counting sort over the at most 17^3 bricks a block
+// spans), then merge each brick with what the tree holds there (voxels not produced stay) and
+// write it with one descent. The result equals one tree.set per voxel.
+struct BrickWriter {
+    static constexpr int kSpan = 17; // bricks a 64-voxel run can touch per axis
+    std::vector<uint32_t> cnt = std::vector<uint32_t>(size_t(kSpan) * kSpan * kSpan + 1);
+    std::vector<uint32_t> ord;
+    std::vector<voxel::VoxelAttr> old;
+
+    void write(const std::vector<VoxelOut>& vox, ivec3 offset, voxel::VoxelTree& tree) {
+        if (vox.empty()) return;
+        // Brick index range of the block: from its first voxel's brick (every voxel of a block lies
+        // within 64 voxels of any other along each axis).
+        int32_t mn[3] = {INT32_MAX, INT32_MAX, INT32_MAX};
+        for (const VoxelOut& v : vox) {
+            mn[0] = std::min(mn[0], v.p.x + offset.x);
+            mn[1] = std::min(mn[1], v.p.y + offset.y);
+            mn[2] = std::min(mn[2], v.p.z + offset.z);
+        }
+        const int32_t b0[3] = {mn[0] >> 2, mn[1] >> 2, mn[2] >> 2};
+        std::fill(cnt.begin(), cnt.end(), 0u);
+        ord.resize(vox.size());
+        auto idOf = [&](const VoxelOut& v) {
+            const int32_t qx = (v.p.x + offset.x) >> 2, qy = (v.p.y + offset.y) >> 2,
+                          qz = (v.p.z + offset.z) >> 2;
+            return uint32_t(((qz - b0[2]) * kSpan + (qy - b0[1])) * kSpan + (qx - b0[0]));
+        };
+        for (const VoxelOut& v : vox) ++cnt[idOf(v) + 1];
+        for (size_t i = 0; i + 1 < cnt.size(); ++i) cnt[i + 1] += cnt[i];
+        // cnt[id] = start of brick id; fill through a moving cursor (restored by the scan below).
+        std::vector<uint32_t>& cur = cnt;
+        for (uint32_t i = 0; i < vox.size(); ++i) ord[cur[idOf(vox[i])]++] = i;
+        // After the fill cur[id] = end of brick id (= start of id + 1).
+        uint32_t start = 0;
+        std::array<voxel::VoxelAttr, 64> slots;
+        std::array<voxel::VoxelAttr, 64> packed;
+        for (size_t id = 0; id + 1 < cnt.size(); ++id) {
+            const uint32_t end = cnt[id];
+            if (end == start) continue;
+            const int32_t bz = int32_t(id / (kSpan * kSpan)), by = int32_t((id / kSpan) % kSpan),
+                          bx = int32_t(id % kSpan);
+            const ivec3 origin(int32_t(b0[0] + bx) * 4, int32_t(b0[1] + by) * 4, int32_t(b0[2] + bz) * 4);
+            uint64_t mask = 0;
+            for (uint32_t k = start; k < end; ++k) {
+                const VoxelOut& v = vox[ord[k]];
+                const uint32_t li = uint32_t(((v.p.x + offset.x) & 3) + 4 * ((v.p.y + offset.y) & 3) +
+                                             16 * ((v.p.z + offset.z) & 3));
+                slots[li] = v.attr;
+                mask |= uint64_t(1) << li;
+            }
+            old.clear();
+            const uint64_t oldMask = tree.readBrick(origin, &old);
+            if (oldMask != 0) {
+                size_t j = 0;
+                for (uint64_t m = oldMask; m != 0; m &= m - 1) {
+                    const uint32_t li = uint32_t(std::countr_zero(m));
+                    if (!(mask >> li & 1)) slots[li] = old[j];
+                    ++j;
+                }
+                mask |= oldMask;
+            }
+            uint32_t n = 0;
+            for (uint64_t m = mask; m != 0; m &= m - 1) packed[n++] = slots[size_t(std::countr_zero(m))];
+            tree.writeBrick(origin, mask, packed.data());
+            start = end;
+        }
     }
+};
+
+} // namespace
+
+uint64_t Voxelizer::voxelizeInto(ivec3 wMin, ivec3 wMax, ivec3 offset, voxel::VoxelTree& tree) const {
+    if (m_empty) return 0;
+    // The window clipped to the bounds and to the tree (tree voxel = voxel + offset), once.
+    const int64_t ext = tree.extent();
+    int64_t lo[3] = {std::max<int64_t>(wMin.x, m_min.x), std::max<int64_t>(wMin.y, m_min.y),
+                     std::max<int64_t>(wMin.z, m_min.z)};
+    int64_t hi[3] = {std::min<int64_t>(wMax.x, m_max.x), std::min<int64_t>(wMax.y, m_max.y),
+                     std::min<int64_t>(wMax.z, m_max.z)};
+    const int64_t off[3] = {offset.x, offset.y, offset.z};
+    for (int c = 0; c < 3; ++c) {
+        lo[c] = std::max<int64_t>(lo[c], -off[c]);
+        hi[c] = std::min<int64_t>(hi[c], ext - off[c]);
+        if (lo[c] >= hi[c]) return 0;
+    }
+    const Impl& I = *m_accel;
+    Scratch& sc = threadScratch(I);
+    thread_local BrickWriter bw;
+    if (sc.bout.empty()) {
+        sc.bout.resize(1);
+        sc.brow.resize(1);
+    }
+    uint64_t written = 0;
+    for (int64_t bz = floorDiv(lo[2], kBlock); bz <= floorDiv(hi[2] - 1, kBlock); ++bz)
+        for (int64_t by = floorDiv(lo[1], kBlock); by <= floorDiv(hi[1] - 1, kBlock); ++by)
+            for (int64_t bx = floorDiv(lo[0], kBlock); bx <= floorDiv(hi[0] - 1, kBlock); ++bx) {
+                const int64_t R0[3] = {bx * kBlock - 1, by * kBlock - 1, bz * kBlock - 1};
+                sc.bout[0].clear();
+                computeBlock(I, R0, lo, hi, sc, sc.bout[0], sc.brow[0]);
+                written += sc.bout[0].size();
+                bw.write(sc.bout[0], offset, tree);
+            }
     return written;
+}
+
+namespace {
+
+// Does the triangle meet the closed box [lo, hi]? (Separating axis test: box axes, plane, nine
+// edge cross products; the slack is the caller's.)
+bool triBoxOverlap(const V3 P[3], const double lo[3], const double hi[3]) {
+    double c[3], h[3];
+    for (int k = 0; k < 3; ++k) {
+        c[k] = 0.5 * (lo[k] + hi[k]);
+        h[k] = 0.5 * (hi[k] - lo[k]);
+    }
+    V3 v[3];
+    for (int i = 0; i < 3; ++i) v[i] = {P[i][0] - c[0], P[i][1] - c[1], P[i][2] - c[2]};
+    for (int k = 0; k < 3; ++k) {
+        const double mn = std::min({v[0][size_t(k)], v[1][size_t(k)], v[2][size_t(k)]});
+        const double mx = std::max({v[0][size_t(k)], v[1][size_t(k)], v[2][size_t(k)]});
+        if (mn > h[k] || mx < -h[k]) return false;
+    }
+    const V3 e[3] = {v3sub(v[1], v[0]), v3sub(v[2], v[1]), v3sub(v[0], v[2])};
+    const V3 n = v3cross(e[0], e[1]);
+    {
+        const double r = h[0] * std::fabs(n[0]) + h[1] * std::fabs(n[1]) + h[2] * std::fabs(n[2]);
+        const double d = v3dot(n, v[0]);
+        if (std::fabs(d) > r) return false;
+    }
+    for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k) {
+            V3 ax = {0, 0, 0};
+            ax[size_t(k)] = 1.0;
+            const V3 a = v3cross(e[i], ax);
+            const double p0 = v3dot(a, v[0]), p1 = v3dot(a, v[1]), p2 = v3dot(a, v[2]);
+            const double r = h[0] * std::fabs(a[0]) + h[1] * std::fabs(a[1]) + h[2] * std::fabs(a[2]);
+            if (std::min({p0, p1, p2}) > r || std::max({p0, p1, p2}) < -r) return false;
+        }
+    return true;
+}
+
+} // namespace
+
+bool Voxelizer::mayHaveVoxels(ivec3 wMin, ivec3 wMax) const {
+    if (m_empty) return false;
+    if (wMin.x >= wMax.x || wMin.y >= wMax.y || wMin.z >= wMax.z) return false;
+    if (wMin.x >= m_max.x || wMin.y >= m_max.y || wMin.z >= m_max.z || wMax.x <= m_min.x ||
+        wMax.y <= m_min.y || wMax.z <= m_min.z)
+        return false;
+    if (m_settings.fill == Fill::Solid && !(m_settings.shellDepth > 0.0)) return true;
+    // A surface voxel holds a sample of a triangle (within 1e-3 of the voxel); a kept interior
+    // voxel has a crossing within shellDepth of its centre along an axis. Slack: kClipPad.
+    const double d = m_settings.fill == Fill::Solid ? std::ceil(m_settings.shellDepth) + 2.0 : 2.0;
+    if (!(d <= 4096.0)) return true; // absurd or non-finite depth: no cheap answer
+    const int64_t extent[3] = {int64_t(wMax.x) - wMin.x, int64_t(wMax.y) - wMin.y, int64_t(wMax.z) - wMin.z};
+    for (int64_t e : extent)
+        if (e > int64_t(kBlock) * 64) return true; // a huge window: not worth the walk
+    double lo[3] = {double(wMin.x) - d, double(wMin.y) - d, double(wMin.z) - d};
+    double hi[3] = {double(wMax.x) + d, double(wMax.y) + d, double(wMax.z) + d};
+    int64_t c0[3], c1[3];
+    int64_t cells = 1;
+    for (int k = 0; k < 3; ++k) {
+        c0[k] = floorDiv(int64_t(std::floor(lo[k])), kBlock);
+        c1[k] = floorDiv(int64_t(std::floor(hi[k])), kBlock);
+        cells *= c1[k] - c0[k] + 1;
+        lo[k] -= kClipPad;
+        hi[k] += kClipPad;
+    }
+    if (cells > 4096) return true; // a huge window: not worth the walk
+    const Impl& I = *m_accel;
+    const TriangleSoup& soup = *I.soup;
+    for (int64_t cz = c0[2]; cz <= c1[2]; ++cz)
+        for (int64_t cy = c0[1]; cy <= c1[1]; ++cy)
+            for (int64_t cx = c0[0]; cx <= c1[0]; ++cx) {
+                const uint64_t key = key3(cx, cy, cz);
+                auto it = std::lower_bound(I.grid.begin(), I.grid.end(), key,
+                                           [](const Entry& e, uint64_t k) { return e.first < k; });
+                for (; it != I.grid.end() && it->first == key; ++it) {
+                    const std::array<float, 6>& b = I.bb[it->second];
+                    if (double(b[3]) < lo[0] || double(b[0]) > hi[0] || double(b[4]) < lo[1] ||
+                        double(b[1]) > hi[1] || double(b[5]) < lo[2] || double(b[2]) > hi[2])
+                        continue;
+                    const SoupTriangle& T = soup.triangles[it->second];
+                    const V3 P[3] = {corner(T, 0), corner(T, 1), corner(T, 2)};
+                    if (triBoxOverlap(P, lo, hi)) return true;
+                }
+            }
+    return false;
 }
 
 namespace voxelize_detail {

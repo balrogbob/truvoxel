@@ -157,6 +157,8 @@ private:
 class ModelSceneSource : public voxel::ChunkSource {
 public:
     ModelSceneSource(std::shared_ptr<const voxel::ChunkSource> ground, std::vector<ModelInstance> instances);
+    // mayHaveContent / contentRange / generate skip a model in a chunk when its Voxelizer's
+    // mayHaveVoxels says the chunk is certainly empty of it (M13d; results unchanged).
     ivec3 boundsMin() const override;
     ivec3 boundsMax() const override;
     bool mayHaveContent(ivec3 chunkMin) const override;
