@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -320,20 +321,70 @@ TV_TEST(StreamUpdateViewDistanceAndContent) {
         if (r.size() == 1)
             TV_CHECK(r[0].tier == ChunkTier::Absent);
     }
-    // A chunk without content is never requested while absent ...
+    // A chunk without content is never requested, resident or not: a resident one is an
+    // edited chunk (no source content) that the World keeps, so it is not made Absent.
     {
         FakeSource empty(chunk, chunk + ivec3(kChunk));
         empty.setEmpty(chunk);
         TierMap none;
         TV_CHECK(StreamPolicy::update(empty, vec3(1100.0f, 50.0f, 50.0f), 1.0f, StreamSettings{}, none).empty());
-        // ... and a resident one that lost its content becomes Absent.
         TierMap resident;
         resident.set(chunk, ChunkTier::Full);
-        const auto r = StreamPolicy::update(empty, vec3(1100.0f, 50.0f, 50.0f), 1.0f, StreamSettings{}, resident);
-        TV_CHECK_EQ(r.size(), size_t(1));
-        if (r.size() == 1)
-            TV_CHECK(r[0].tier == ChunkTier::Absent);
+        TV_CHECK(StreamPolicy::update(empty, vec3(1100.0f, 50.0f, 50.0f), 1.0f, StreamSettings{}, resident).empty());
+        TV_CHECK(StreamPolicy::update(empty, vec3(1100.0f + 5000.0f, 50.0f, 50.0f), 1.0f, s, resident).empty());
     }
+}
+
+// Only the rows of a column inside its content range are visited (mayHaveContent is called for
+// them and no others), so an edited chunk above the terrain is left alone however far away.
+namespace {
+class RangeSource final : public ChunkSource {
+public:
+    RangeSource(ivec3 lo, ivec3 hi, int32_t yLo, int32_t yHi) : m_lo(lo), m_hi(hi), m_yLo(yLo), m_yHi(yHi) {}
+    ivec3 boundsMin() const override { return m_lo; }
+    ivec3 boundsMax() const override { return m_hi; }
+    bool contentRange(int32_t, int32_t, int32_t& yMin, int32_t& yMax) const override {
+        yMin = m_yLo;
+        yMax = m_yHi;
+        return m_yLo < m_yHi;
+    }
+    bool mayHaveContent(ivec3 chunkMin) const override {
+        ++calls;
+        return chunkMin.y < m_yHi && chunkMin.y + kChunk > m_yLo;
+    }
+    void generate(ivec3, ivec3, ivec3, VoxelTree&) const override {}
+    mutable int calls = 0;
+
+private:
+    ivec3 m_lo;
+    ivec3 m_hi;
+    int32_t m_yLo;
+    int32_t m_yHi;
+};
+} // namespace
+
+TV_TEST(StreamUpdateVisitsContentRowsOnly) {
+    // Eight-chunk-high bounds; content in the bottom chunk row only.
+    RangeSource source(ivec3(0, 0, 0), ivec3(kChunk, 8 * kChunk, kChunk), 0, kChunk);
+    TierMap tiers;
+    tiers.set(ivec3(0, 5 * kChunk, 0), ChunkTier::Full); // edited, above the content
+    const auto r = StreamPolicy::update(source, vec3(10.0f, 10.0f, 10.0f), 1.0f, StreamSettings{}, tiers);
+    // Only the row y = 0 is visited, and it is wanted Full: one request, none for the edit.
+    TV_CHECK_EQ(source.calls, 1);
+    TV_CHECK_EQ(r.size(), size_t(1));
+    if (r.size() == 1) {
+        TV_CHECK(r[0].chunkMin == ivec3(0, 0, 0));
+        TV_CHECK(r[0].tier == ChunkTier::Full);
+    }
+}
+
+// The content-range bounds: a column whose content lies inside [yLo, yHi) gets requests only there.
+TV_TEST(StreamUpdateRangeSkipsEmptyColumns) {
+    RangeSource source(ivec3(0, 0, 0), ivec3(2 * kChunk, 4 * kChunk, 2 * kChunk), 0, 0);
+    TierMap none;
+    const auto r = StreamPolicy::update(source, vec3(10.0f, 10.0f, 10.0f), 1.0f, StreamSettings{}, none);
+    TV_CHECK(r.empty());
+    TV_CHECK_EQ(source.calls, 0);
 }
 
 TV_TEST(StreamUpdateSortedByDistance) {
@@ -596,4 +647,126 @@ TV_TEST(TerrainDescOriginShiftsTree) {
     TV_CHECK(moved.stats().voxelCount > 0);
     TV_CHECK(sameBricks(moved, big, ivec3(0), ivec3(kChunk), ivec3(256, 0, 256)));
     TV_CHECK(moved.stats().voxelCount == solidIn(big, ivec3(256, 0, 256), ivec3(512, 256, 512)));
+}
+
+// ---- Terrain content bounds (cheap, conservative) and the height cache ------------------------
+
+namespace {
+
+// A terrain like buildScene's (size columns per side), watertight as given.
+tv::world::TerrainDesc sceneLikeDesc(uint32_t size, bool watertight) {
+    const int32_t half = static_cast<int32_t>(size / 2);
+    const int32_t s = static_cast<int32_t>(size);
+    const float fs = static_cast<float>(size);
+    const ivec3 minCorner(32768 - half, 30000, 32768 - half);
+    tv::world::TerrainDesc d;
+    d.minCorner = minCorner;
+    d.maxExclusive = minCorner + ivec3(s, s / 2, s);
+    d.baseHeight = fs / 8.0f;
+    d.amplitude = fs / 6.0f;
+    d.wavelength = fs / 2.0f;
+    d.octaves = 6;
+    d.seed = 1;
+    d.shell = 3;
+    d.sandLine = d.baseHeight - d.amplitude * 0.25f;
+    d.snowLine = d.baseHeight + d.amplitude * 0.25f;
+    d.watertight = watertight;
+    return d;
+}
+
+// Checks the bound of every chunk column the description's region touches (and of the 64-wide
+// boxes shifted off the chunk grid): it contains the exact range; returns the largest slack
+// (voxels) of the bound beyond the exact range over the exact-positive columns.
+int32_t checkBoundContainsExact(const tv::world::TerrainDesc& d, int32_t maxSlack) {
+    int32_t worst = 0;
+    const ivec3 lo = d.minCorner;
+    const ivec3 hi = d.maxExclusive;
+    for (int32_t z = lo.z - lo.z % kChunk; z < hi.z; z += kChunk) {
+        for (int32_t x = lo.x - lo.x % kChunk; x < hi.x; x += kChunk) {
+            for (int32_t shift : {0, 64}) {
+                const int32_t bx = x + shift;
+                const int32_t bz = z + shift;
+                int32_t eLo = 0, eHi = 0, cLo = 0, cHi = 0;
+                const bool exact = tv::world::terrainStoredRange(d, bx, bz, bx + kChunk, bz + kChunk, eLo, eHi);
+                const bool cheap = tv::world::terrainContentBound(d, bx, bz, bx + kChunk, bz + kChunk, cLo, cHi);
+                if (!exact)
+                    continue;
+                TV_CHECK(cheap);
+                TV_CHECK(cLo <= eLo);
+                TV_CHECK(cHi >= eHi);
+                if (cLo > eLo || cHi < eHi)
+                    std::printf("    bound misses at (%d,%d) shift %d: exact [%d,%d] cheap [%d,%d]\n", bx, bz, shift, eLo, eHi, cLo, cHi);
+                worst = std::max({worst, eLo - cLo, cHi - eHi});
+            }
+        }
+    }
+    TV_CHECK(worst <= maxSlack);
+    return worst;
+}
+
+} // namespace
+
+// The cheap bound never misses the exact stored range, for several sizes, seeds, octaves, shells
+// and watertight settings (steep terrains included), and it is tight: within a few chunks.
+TV_TEST(TerrainContentBoundContainsExactRange) {
+    // Sizes whose exact range is cheap enough for Debug builds; NDEBUG adds the larger ones.
+    std::vector<tv::world::TerrainDesc> descs;
+    for (bool watertight : {false, true})
+        descs.push_back(sceneLikeDesc(256, watertight));
+#ifdef NDEBUG
+    for (bool watertight : {false, true})
+        descs.push_back(sceneLikeDesc(512, watertight));
+#endif
+    for (uint32_t seed : {1u, 2u, 7u}) {
+        for (uint32_t octaves : {1u, 3u, 6u}) {
+            tv::world::TerrainDesc d = steepDesc(seed % 2 == 0);
+            d.seed = seed;
+            d.octaves = octaves;
+            d.shell = octaves == 1 ? 1 : 3;
+            descs.push_back(d);
+        }
+    }
+    {
+        tv::world::TerrainDesc d = steepDesc(true);
+        d.shell = 0; // no shell: the stored range is the whole column down to 0
+        descs.push_back(d);
+    }
+    {
+        // Heights far outside the region (region at the bottom of the height range).
+        tv::world::TerrainDesc d = sceneLikeDesc(256, true);
+        d.baseHeight = -300.0f;
+        d.amplitude = 900.0f;
+        descs.push_back(d);
+    }
+    int32_t worst = 0;
+    for (const auto& d : descs)
+        worst = std::max(worst, checkBoundContainsExact(d, 4 * kChunk));
+    std::printf("    largest bound slack %d voxels over %zu descriptors\n", worst, descs.size());
+
+#ifdef NDEBUG
+    worst = std::max(worst, checkBoundContainsExact(sceneLikeDesc(2048, true), 4 * kChunk));
+    std::printf("    largest bound slack with 2048 terrain %d voxels\n", worst);
+#endif
+}
+
+// The per-column heights make a chunk's voxels bit-identical to the uncached generation, and a
+// column's cache entry serves every y-chunk of it.
+TV_TEST(TerrainHeightsCacheIdentical) {
+    const tv::world::TerrainDesc d = steepDesc(true);
+    for (int32_t y : {0, 256}) {
+        for (int32_t z : {0, 256}) {
+            for (int32_t x : {0, 256}) {
+                tv::world::TerrainDesc chunked = d;
+                chunked.origin = ivec3(x, y, z);
+                VoxelTree plain(kChunkLevel);
+                tv::world::generateTerrainWindow(plain, chunked, ivec3(x, y, z), ivec3(x + kChunk, y + kChunk, z + kChunk));
+                // One field for the whole column (border included), shared by its chunks.
+                const tv::world::TerrainHeights field(d, x, z, x + kChunk, z + kChunk);
+                TV_CHECK(field.covers(x, z, x + kChunk, z + kChunk));
+                VoxelTree cached(kChunkLevel);
+                tv::world::generateTerrainWindow(cached, chunked, ivec3(x, y, z), ivec3(x + kChunk, y + kChunk, z + kChunk), &field);
+                TV_CHECK(sameArrays(plain, cached));
+            }
+        }
+    }
 }

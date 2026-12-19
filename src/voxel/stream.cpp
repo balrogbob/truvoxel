@@ -84,18 +84,27 @@ std::vector<StreamRequest> StreamPolicy::update(const ChunkSource& source, vec3 
     const ivec3 first(floorChunk(lo.x), floorChunk(lo.y), floorChunk(lo.z));
     const float hysteresis = kStreamHysteresis;
 
+    // Columns of chunks, then only the rows inside the column's content range: the chunks outside
+    // it have no source content, so the policy never requests them (they may hold edits, which
+    // the World keeps). A column without content is skipped without visiting its rows.
     for (int32_t z = first.z; z < hi.z; z += kChunkExtent) {
-        for (int32_t y = first.y; y < hi.y; y += kChunkExtent) {
-            for (int32_t x = first.x; x < hi.x; x += kChunkExtent) {
+        for (int32_t x = first.x; x < hi.x; x += kChunkExtent) {
+            int32_t yLo = 0;
+            int32_t yHi = 0;
+            if (!source.contentRange(x, z, yLo, yHi))
+                continue;
+            const int32_t yStart = floorChunk(std::max(yLo, lo.y));
+            const int32_t yEnd = std::min(yHi, hi.y);
+            for (int32_t y = yStart; y < yEnd; y += kChunkExtent) {
                 const ivec3 chunk(x, y, z);
+                if (!source.mayHaveContent(chunk))
+                    continue;
                 const ChunkTier cur = current(chunk);
                 const float d = effectiveDistance(chunk, camera, s.prefetch);
 
                 ChunkTier target = cur;
                 if (s.viewDistance > 0.0f && d > s.viewDistance * hysteresis) {
                     // Absent under both d and d / hysteresis.
-                    target = ChunkTier::Absent;
-                } else if (!source.mayHaveContent(chunk)) {
                     target = ChunkTier::Absent;
                 } else {
                     const ChunkTier want = policyTier(d, scale, s);

@@ -4,8 +4,9 @@
 // VoxelRenderer; exists only when the Context has ray tracing enabled.
 //
 // Contents (voxel/hw_boxes.hpp has the box rules):
-//   One BLAS per non-empty chunk: its fine boxes (hwFineBoxes), AABB = the box inflated by
+//   One BLAS per chunk with fine boxes: its fine boxes (hwFineBoxes), AABB = the box inflated by
 //     kHwBoxInflate on every side (the HW box test only culls; the shader computes exact hits).
+//     A truncated chunk (L3/L4) has coarse boxes only: no fine BLAS, no instance for it.
 //   One coarse BLAS over the coarse input: every chunk's coarse boxes (hwChunkCoarseBoxes, in
 //     chunk order), then the top coarse boxes (hwTopCoarseBoxes), each inflated the same way.
 //     None when there are no coarse boxes.

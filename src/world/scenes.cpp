@@ -4,12 +4,15 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "core/log.hpp"
 #include "voxel/stream.hpp"
@@ -66,8 +69,12 @@ std::string terrainDescription(uint32_t size) {
 
 // Terrain as a streamed source: each chunk is generated from the descriptor with origin = the
 // chunk's min corner, so it holds exactly the voxels the whole-region generation writes there.
-// The y range of a chunk column (256 x 256 columns) is computed once and cached; the cache is
-// shared by the World's worker threads and guarded by a mutex.
+// Two caches, both per chunk column (256 x 256 columns) and guarded by mutexes (the World calls
+// generate() on its worker threads):
+//  - the content range (terrainContentBound, cheap) for contentRange / mayHaveContent, computed
+//    once per column;
+//  - the heights of recent columns (TerrainHeights, an LRU of kHeightCapacity columns), so the
+//    y-chunks of one column do not each recompute its heights.
 class TerrainSource final : public voxel::ChunkSource {
 public:
     explicit TerrainSource(const TerrainDesc& desc) : m_desc(desc) {}
@@ -75,32 +82,46 @@ public:
     ivec3 boundsMin() const override { return m_desc.minCorner; }
     ivec3 boundsMax() const override { return m_desc.maxExclusive; }
 
-    bool mayHaveContent(ivec3 chunkMin) const override {
-        const Extent e = columnExtent(chunkMin.x, chunkMin.z);
+    bool contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const override {
+        const Extent e = columnExtent(x, z);
         if (!e.any)
             return false;
-        return chunkMin.y <= e.high && chunkMin.y + kChunk > e.low;
+        yMin = e.low;
+        yMax = e.high + 1;
+        return true;
+    }
+
+    bool mayHaveContent(ivec3 chunkMin) const override {
+        int32_t yMin = 0;
+        int32_t yMax = 0;
+        if (!contentRange(chunkMin.x, chunkMin.z, yMin, yMax))
+            return false;
+        return chunkMin.y < yMax && chunkMin.y + kChunk > yMin;
     }
 
     void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const override {
         TerrainDesc desc = m_desc;
         desc.origin = chunkMin;
-        generateTerrainWindow(chunk, desc, chunkMin + localMin, chunkMin + localMax);
+        const std::shared_ptr<const TerrainHeights> heights = heightsOf(chunkMin.x, chunkMin.z);
+        generateTerrainWindow(chunk, desc, chunkMin + localMin, chunkMin + localMax, heights.get());
     }
 
 private:
     static constexpr int32_t kChunk = 256;
+    static constexpr std::size_t kHeightCapacity = 64;
 
     struct Extent {
         bool any = false;
-        int32_t low = 0;  // world y of the lowest stored voxel of any column in the chunk column
-        int32_t high = 0; // world y of the highest stored voxel
+        int32_t low = 0;  // world y of the lowest possibly stored voxel of the chunk column
+        int32_t high = 0; // world y of the highest possibly stored voxel (inclusive)
     };
 
-    // Chunk column containing (x, z) (chunk mins are multiples of kChunk).
+    // Chunk-column min corner containing (x, z) (multiples of kChunk).
+    static int32_t alignDown(int32_t v) { return v - (((v % kChunk) + kChunk) % kChunk); }
+
     Extent columnExtent(int32_t x, int32_t z) const {
-        const int32_t bx = x - (((x % kChunk) + kChunk) % kChunk);
-        const int32_t bz = z - (((z % kChunk) + kChunk) % kChunk);
+        const int32_t bx = alignDown(x);
+        const int32_t bz = alignDown(z);
         const uint64_t key = (uint64_t{static_cast<uint32_t>(bx)} << 32) | static_cast<uint32_t>(bz);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -111,7 +132,7 @@ private:
         Extent e;
         int32_t low = 0;
         int32_t high = 0;
-        e.any = terrainStoredRange(m_desc, bx, bz, bx + kChunk, bz + kChunk, low, high);
+        e.any = terrainContentBound(m_desc, bx, bz, bx + kChunk, bz + kChunk, low, high);
         e.low = low;
         e.high = high;
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -119,9 +140,43 @@ private:
         return e;
     }
 
+    // Heights of the chunk column at (bx, bz): from the LRU, or built (outside the lock; two
+    // threads may build the same column once, with identical results).
+    std::shared_ptr<const TerrainHeights> heightsOf(int32_t bx, int32_t bz) const {
+        bx = alignDown(bx);
+        bz = alignDown(bz);
+        const uint64_t key = (uint64_t{static_cast<uint32_t>(bx)} << 32) | static_cast<uint32_t>(bz);
+        {
+            std::lock_guard<std::mutex> lock(m_heightMutex);
+            const auto it = m_heightIndex.find(key);
+            if (it != m_heightIndex.end()) {
+                m_heightLru.splice(m_heightLru.begin(), m_heightLru, it->second);
+                return it->second->second;
+            }
+        }
+        auto built = std::make_shared<const TerrainHeights>(m_desc, bx, bz, bx + kChunk, bz + kChunk);
+        std::lock_guard<std::mutex> lock(m_heightMutex);
+        const auto it = m_heightIndex.find(key);
+        if (it != m_heightIndex.end()) {
+            m_heightLru.splice(m_heightLru.begin(), m_heightLru, it->second);
+            return it->second->second;
+        }
+        m_heightLru.emplace_front(key, built);
+        m_heightIndex[key] = m_heightLru.begin();
+        if (m_heightLru.size() > kHeightCapacity) {
+            m_heightIndex.erase(m_heightLru.back().first);
+            m_heightLru.pop_back();
+        }
+        return built;
+    }
+
     TerrainDesc m_desc;
     mutable std::mutex m_mutex;
     mutable std::unordered_map<uint64_t, Extent> m_cache;
+    mutable std::mutex m_heightMutex;
+    using HeightEntry = std::pair<uint64_t, std::shared_ptr<const TerrainHeights>>;
+    mutable std::list<HeightEntry> m_heightLru; // most recently used first
+    mutable std::unordered_map<uint64_t, std::list<HeightEntry>::iterator> m_heightIndex;
 };
 
 // Writes `material` (no stored normal) over [minCorner, maxExclusive).

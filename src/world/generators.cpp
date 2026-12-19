@@ -23,6 +23,16 @@ using voxel::VoxelTree;
 // coordinates, so interior tile edges are also brick aligned.
 constexpr int32_t kTileColumns = 256;
 constexpr float kHeightLimit = 1073741824.0f; // 2^30
+// fbm2 parameters of the terrain (the noise.hpp defaults, passed explicitly so the bound below
+// uses the same numbers).
+constexpr float kFbmLacunarity = 2.0f;
+constexpr float kFbmGain = 0.5f;
+// Bound on the Euclidean gradient of one octave of gradientNoise2 (noise.cpp): per axis
+// kGradScale2 * (2 * max|fade'| * sqrt(2) + 1) = 1.4142 * (2 * 1.875 * 1.4142 + 1) = 8.92,
+// so sqrt(2) * 8.92 = 12.6 < 13.
+constexpr float kNoiseGradientBound = 13.0f;
+// Spacing of the height samples that bound a column box (terrainContentBound).
+constexpr int32_t kBoundStep = 16;
 
 uint16_t materialId(Material m) {
     return static_cast<uint16_t>(m);
@@ -103,35 +113,49 @@ void buildBoxed(VoxelTree& tree, const Box& worldBox, ivec3 origin, VoxelFn&& fn
 float terrainHeight(const TerrainDesc& desc, int32_t x, int32_t z) {
     const float inv = 1.0f / desc.wavelength;
     const vec2 p = vec2(static_cast<float>(x), static_cast<float>(z)) * inv;
-    return desc.baseHeight + desc.amplitude * fbm2(p, desc.octaves, desc.seed);
+    return desc.baseHeight + desc.amplitude * fbm2(p, desc.octaves, desc.seed, kFbmLacunarity, kFbmGain);
 }
 
-// Heights of the columns [x0, x1) x [z0, z1) plus a one-column border, so that normals and
-// the watertight neighbour rule can use the columns next to the edges.
-class Heightfield {
-public:
-    Heightfield(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1)
-        : m_x0(x0 - 1), m_z0(z0 - 1), m_width(x1 - x0 + 2),
-          m_heights(static_cast<std::size_t>(x1 - x0 + 2) * static_cast<std::size_t>(z1 - z0 + 2)) {
-        const int32_t rows = z1 - z0 + 2;
-        for (int32_t dz = 0; dz < rows; ++dz) {
-            for (int32_t dx = 0; dx < m_width; ++dx)
-                m_heights[index(dx, dz)] = terrainHeight(desc, m_x0 + dx, m_z0 + dz);
-        }
+// Lipschitz constant of fbm2 (per unit of its argument, Euclidean): octave i contributes
+// gain^i * lacunarity^i * kNoiseGradientBound, normalised by the sum of gain^i (fbm2's norm).
+float fbmLipschitz(uint32_t octaves) {
+    float num = 0.0f;
+    float den = 0.0f;
+    float amplitude = 1.0f;
+    float frequency = 1.0f;
+    for (uint32_t i = 0; i < octaves; ++i) {
+        num += amplitude * frequency;
+        den += amplitude;
+        amplitude *= kFbmGain;
+        frequency *= kFbmLacunarity;
     }
+    return den > 0.0f ? kNoiseGradientBound * num / den : 0.0f;
+}
 
-    float at(int32_t x, int32_t z) const { return m_heights[index(x - m_x0, z - m_z0)]; }
+} // namespace
 
-private:
-    std::size_t index(int32_t dx, int32_t dz) const {
-        return static_cast<std::size_t>(dx) + static_cast<std::size_t>(dz) * static_cast<std::size_t>(m_width);
+TerrainHeights::TerrainHeights(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1)
+    : m_x0(x0 - 1), m_z0(z0 - 1), m_x1(x1 + 1), m_z1(z1 + 1),
+      m_heights(static_cast<std::size_t>(x1 - x0 + 2) * static_cast<std::size_t>(z1 - z0 + 2)) {
+    const int32_t width = m_x1 - m_x0;
+    const int32_t rows = m_z1 - m_z0;
+    for (int32_t dz = 0; dz < rows; ++dz) {
+        for (int32_t dx = 0; dx < width; ++dx)
+            m_heights[static_cast<std::size_t>(dx) + static_cast<std::size_t>(dz) * static_cast<std::size_t>(width)] =
+                terrainHeight(desc, m_x0 + dx, m_z0 + dz);
     }
+}
 
-    int32_t m_x0;
-    int32_t m_z0;
-    int32_t m_width;
-    std::vector<float> m_heights;
-};
+bool TerrainHeights::covers(int32_t x0, int32_t z0, int32_t x1, int32_t z1) const {
+    return x0 - 1 >= m_x0 && z0 - 1 >= m_z0 && x1 + 1 <= m_x1 && z1 + 1 <= m_z1;
+}
+
+float TerrainHeights::at(int32_t x, int32_t z) const {
+    const int32_t width = m_x1 - m_x0;
+    return m_heights[static_cast<std::size_t>(x - m_x0) + static_cast<std::size_t>(z - m_z0) * static_cast<std::size_t>(width)];
+}
+
+namespace {
 
 // Material band of a column, from its height relative to TerrainDesc::snowLine / sandLine.
 enum class Band : uint8_t { Grass, Sand, Snow };
@@ -152,7 +176,7 @@ struct Column {
 
 // `region` is the whole terrain region (TerrainDesc::minCorner/maxExclusive), which decides
 // which neighbours count for the watertight rule, whatever window is being written.
-Column describeColumn(const TerrainDesc& desc, const Heightfield& field, int32_t x, int32_t z,
+Column describeColumn(const TerrainDesc& desc, const TerrainHeights& field, int32_t x, int32_t z,
                       const Box& region) {
     const float h = field.at(x, z);
     const int32_t regionTop = region.hi.y - region.lo.y - 1;
@@ -210,8 +234,7 @@ int32_t nextTileEdge(int32_t c, int32_t limit) {
 // voxels, already intersected with the region). Voxels of the window outside the stored band
 // of each column are erased; the rest is written.
 void generateTile(VoxelTree& tree, const TerrainDesc& desc, const Box& region, const Box& win,
-                  int32_t x0, int32_t z0, int32_t x1, int32_t z1) {
-    const Heightfield field(desc, x0, z0, x1, z1);
+                  const TerrainHeights& field, int32_t x0, int32_t z0, int32_t x1, int32_t z1) {
     const int32_t spanX = x1 - x0;
     const int32_t spanZ = z1 - z0;
     std::vector<Column> columns(static_cast<std::size_t>(spanX) * static_cast<std::size_t>(spanZ));
@@ -292,7 +315,7 @@ private:
 } // namespace
 
 void generateTerrainWindow(VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
-                           ivec3 windowMax) {
+                           ivec3 windowMax, const TerrainHeights* heights) {
     const Box region{desc.minCorner, desc.maxExclusive};
     const Box win = intersect(region, Box{windowMin, windowMax});
     if (win.empty())
@@ -301,7 +324,12 @@ void generateTerrainWindow(VoxelTree& tree, const TerrainDesc& desc, ivec3 windo
         const int32_t x1 = nextTileEdge(x0, win.hi.x);
         for (int32_t z0 = win.lo.z; z0 < win.hi.z;) {
             const int32_t z1 = nextTileEdge(z0, win.hi.z);
-            generateTile(tree, desc, region, win, x0, z0, x1, z1);
+            if (heights != nullptr && heights->covers(x0, z0, x1, z1)) {
+                generateTile(tree, desc, region, win, *heights, x0, z0, x1, z1);
+            } else {
+                const TerrainHeights own(desc, x0, z0, x1, z1);
+                generateTile(tree, desc, region, win, own, x0, z0, x1, z1);
+            }
             z0 = z1;
         }
         x0 = x1;
@@ -316,18 +344,80 @@ bool terrainStoredRange(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t
     const Box cols = intersect(region, Box{ivec3(x0, region.lo.y, z0), ivec3(x1, region.hi.y, z1)});
     if (cols.lo.x >= cols.hi.x || cols.lo.z >= cols.hi.z)
         return false;
-    const Heightfield field(desc, cols.lo.x, cols.lo.z, cols.hi.x, cols.hi.z);
+    const TerrainHeights field(desc, cols.lo.x, cols.lo.z, cols.hi.x, cols.hi.z);
     int32_t low = std::numeric_limits<int32_t>::max();
     int32_t high = std::numeric_limits<int32_t>::min();
+    bool any = false;
     for (int32_t z = cols.lo.z; z < cols.hi.z; ++z) {
         for (int32_t x = cols.lo.x; x < cols.hi.x; ++x) {
             const Column c = describeColumn(desc, field, x, z, region);
+            if (c.top < c.low)
+                continue; // stores nothing
+            any = true;
             low = std::min(low, region.lo.y + c.low);
             high = std::max(high, region.lo.y + c.top);
         }
     }
+    if (!any)
+        return false;
     lowY = low;
     highY = high;
+    return true;
+}
+
+bool terrainContentBound(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+                         int32_t& lowY, int32_t& highY) {
+    const Box region{desc.minCorner, desc.maxExclusive};
+    if (region.empty())
+        return false;
+    const int32_t cx0 = std::max(x0, region.lo.x);
+    const int32_t cx1 = std::min(x1, region.hi.x);
+    const int32_t cz0 = std::max(z0, region.lo.z);
+    const int32_t cz1 = std::min(z1, region.hi.z);
+    if (cx0 >= cx1 || cz0 >= cz1)
+        return false;
+    const int32_t regionTop = region.hi.y - region.lo.y - 1;
+    if (!(desc.wavelength > 0.0f)) { // no usable bound: the whole region
+        lowY = region.lo.y;
+        highY = region.hi.y - 1;
+        return true;
+    }
+
+    // Heights are sampled on a grid of step kBoundStep over the box grown by one column (the
+    // watertight neighbours). Every column of the box lies within kBoundStep / sqrt(2) of a
+    // sample, so the true clamped height is within Lipschitz * kBoundStep / sqrt(2) of the
+    // nearest sample. The +1 voxel covers float rounding of the evaluation.
+    const float lipschitz = std::fabs(desc.amplitude) * fbmLipschitz(desc.octaves) / desc.wavelength;
+    const int32_t ax = cx0 - 1;
+    const int32_t az = cz0 - 1;
+    const int32_t nx = (cx1 + 1 - ax + kBoundStep - 1) / kBoundStep + 1;
+    const int32_t nz = (cz1 + 1 - az + kBoundStep - 1) / kBoundStep + 1;
+    float minSample = std::numeric_limits<float>::max();
+    float maxSample = std::numeric_limits<float>::lowest();
+    for (int32_t iz = 0; iz < nz; ++iz) {
+        for (int32_t ix = 0; ix < nx; ++ix) {
+            const float h = clampHeight(terrainHeight(desc, ax + ix * kBoundStep, az + iz * kBoundStep));
+            minSample = std::min(minSample, h);
+            maxSample = std::max(maxSample, h);
+        }
+    }
+    const float margin = lipschitz * (static_cast<float>(kBoundStep) * 0.70710678f) + 1.0f;
+    const float hLow = minSample - margin;
+    const float hHigh = maxSample + margin;
+
+    // Stored voxels lie at or below the top, and at or above the lowest column's shell bottom
+    // (or 0; see describeColumn). Both bounds are monotone in the heights, so the box's
+    // lowest / highest heights give conservative ends.
+    const int32_t topBound = std::min(surfaceOf(hHigh), regionTop);
+    if (topBound < 0)
+        return false;
+    int32_t lowBound = 0;
+    if (desc.shell != 0) {
+        const int32_t shell = static_cast<int32_t>(desc.shell);
+        lowBound = std::max(0, std::min(surfaceOf(hLow), regionTop) + 1 - shell);
+    }
+    lowY = region.lo.y + std::min(lowBound, topBound);
+    highY = region.lo.y + topBound;
     return true;
 }
 

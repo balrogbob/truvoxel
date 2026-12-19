@@ -327,12 +327,15 @@ struct AppOptions {
     //      streamed one: CPU primary rays on a 160x90 grid from the camera, LOD on at the same scale;
     //      hit, t, voxel, lodLevel, normal and the record content must match, except at most 0.1 %
     //      of the rays (grazing); at least 1 % of the rays must hit (a non-vacuous comparison: the LOD
-    //      bias thins distant terrain, so a large --stream-bias gives sparse default views);
+    //      bias thins distant terrain, so a large --stream-bias gives sparse default views). The hits
+    //      are bucketed by the committed tier of their chunk: every tier with hits needs >= 50 of them;
     //  (c) frames 1..40: the camera moves 0.4 * size voxels along +x with non-waiting commits (budget
     //      --stream-budget); frame 41: the policy is settled again at the final camera (commits wait,
-    //      the GPU copy is uploaded whole), then the traversal check and (a)'s checks, where the
-    //      hysteresis (kStreamHysteresis) may keep a chunk finer than desiredTier, and no chunk may be
-    //      coarser than desiredTier at scale * kStreamHysteresis.
+    //      the GPU copy is uploaded whole), then the traversal check, (b) again, and (a)'s tier checks
+    //      in the hysteresis band: rank(desiredTier at scale / kStreamHysteresis) <= rank(committed)
+    //      <= rank(desiredTier at scale).
+    // --stream-check and --stream-wait are mutually exclusive; --stream --verify implies --stream-wait
+    // (the verified frame runs on a settled world; the end drain settles too).
     // Logs tier counts, content voxels, GPU MiB, generated chunks and the settle times. Exit 1 on failure.
     bool streamCheck = false;
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it

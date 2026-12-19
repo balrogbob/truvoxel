@@ -73,6 +73,7 @@ constexpr double kStreamDistanceMax = 1000.0;   // --stream-distance M
 constexpr uint32_t kStreamBudgetMax = 65536;    // --stream-budget N
 constexpr float kStreamPolicyMoveVoxels = 32.0f; // the policy reruns after 1/8 chunk of motion
 constexpr uint32_t kStreamPolicyFrames = 30;     // ... and at least every this many frames
+constexpr uint32_t kStreamTiersFrames = 4;       // ... a tier change reruns it at most every this many
 constexpr uint32_t kStreamSettleRounds = 8;      // policy + wait commit rounds to settle
 constexpr uint32_t kStreamSettleFrame = 0;       // --stream-check: settled from empty, verified
 constexpr uint32_t kStreamFinalFrame = 41;       // --stream-check: the fly's end, settled again
@@ -83,6 +84,7 @@ constexpr uint32_t kStreamRaysY = 90;
 constexpr uint32_t kStreamExactMaxSize = 2048;   // (b) builds the full world up to this size
 constexpr uint32_t kStreamValidateMaxSize = 1024; // World::validate() at the settle points up to this
 constexpr double kStreamExactLimit = 0.001;      // (b) grazing rays: at most 0.1 %
+constexpr uint64_t kStreamTierHits = 50;         // (b) a tier with hits in view: at least this many
 constexpr uint32_t kVerifyFrames = 3;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRadToDeg = 180.0 / kPi;
@@ -1016,9 +1018,9 @@ std::optional<voxel::LodView> pickTruncatedView(const voxel::World& target, vec3
 
 // M12 --stream-check (a): the committed tier of every chunk with content against the policy at
 // (camera, scale), and of every chunk without content against Absent. strict: the tier must be
-// StreamPolicy::desiredTier (a policy settled from empty). Otherwise (after camera motion) the
-// hysteresis band: a chunk may be finer than desiredTier, but not coarser than desiredTier at
-// scale * kStreamHysteresis. Also: no tier request pending and nothing dirty. Logs the counts.
+// StreamPolicy::desiredTier (a policy settled from empty). Otherwise (after a settle at a moved
+// camera) the hysteresis band: rank(desired at scale / kStreamHysteresis) <= rank(committed) <=
+// rank(desired at scale). Also: no tier request pending and nothing dirty. Logs the counts.
 bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& source,
                       const voxel::StreamSettings& settings, vec3 camera, float scale, bool strict,
                       const char* label) {
@@ -1027,7 +1029,9 @@ bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& sour
     uint64_t mismatches = 0;
     uint64_t absentWrong = 0;
     uint64_t finer = 0;
+    uint64_t tooFine = 0; // non-strict: finer than desired at scale / kStreamHysteresis
     std::string first;
+    std::string firstFine;
     auto describe = [](ivec3 c, voxel::ChunkTier committed, voxel::ChunkTier want) {
         char text[160];
         std::snprintf(text, sizeof text, "chunk (%d, %d, %d): committed tier %d, policy %d", c.x, c.y, c.z,
@@ -1049,10 +1053,14 @@ bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& sour
             if (committed != desired && ++mismatches == 1) first = describe(c, committed, desired);
             return;
         }
-        const voxel::ChunkTier coarsest =
-            voxel::StreamPolicy::desiredTier(c, camera, scale * voxel::kStreamHysteresis, settings, true);
-        if (tierRank(committed) > tierRank(coarsest) && ++mismatches == 1)
-            first = describe(c, committed, coarsest);
+        // The band: never coarser than desired at scale, never finer than desired at scale / H.
+        const voxel::ChunkTier finest =
+            voxel::StreamPolicy::desiredTier(c, camera, scale / voxel::kStreamHysteresis, settings, true);
+        if (tierRank(committed) > tierRank(desired)) {
+            if (++mismatches == 1) first = describe(c, committed, desired);
+        } else if (tierRank(committed) < tierRank(finest)) {
+            if (++tooFine == 1) firstFine = describe(c, committed, finest);
+        }
         if (tierRank(committed) < tierRank(desired)) ++finer;
     });
     const voxel::World::StreamStats stats = target.streamStats();
@@ -1066,7 +1074,12 @@ bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& sour
     bool passed = true;
     if (mismatches != 0) {
         TV_LOG_ERROR("%s: %llu chunks %s the policy; first: %s", label, static_cast<unsigned long long>(mismatches),
-                     strict ? "differ from" : "are coarser than the band allows of", first.c_str());
+                     strict ? "differ from" : "are coarser than desired at the scale of", first.c_str());
+        passed = false;
+    }
+    if (tooFine != 0) {
+        TV_LOG_ERROR("%s: %llu chunks are finer than desired at scale / kStreamHysteresis; first: %s", label,
+                     static_cast<unsigned long long>(tooFine), firstFine.c_str());
         passed = false;
     }
     if (absentWrong != 0) {
@@ -1086,6 +1099,9 @@ bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& sour
 // streamed world against the resident world of the same scene (fullTree, World::fromTree), LOD on at
 // `scale`. Hit, t, voxel, lodLevel, normal and the record content (or the attribute for a voxel)
 // must match; up to kStreamExactLimit of the rays may differ (grazing); at least 1 % must hit.
+// The hits are bucketed by the committed tier of the chunk containing the hit: every tier with a hit
+// must have at least kStreamTierHits of them, so the Full, L2, L3 and L4 chunks in view are each
+// compared, not only the most common one.
 bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& fullTree,
                       std::span<const voxel::LodMaterial> lodMats, const Camera& camera, float scale,
                       uint32_t workers) {
@@ -1102,6 +1118,7 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
     uint64_t rays = 0;
     uint64_t hitsFull = 0;
     uint64_t mismatches = 0;
+    uint64_t hitsByTier[5] = {}; // resident hits by the streamed chunk's tier (index = ChunkTier)
     std::string first;
     for (uint32_t y = 0; y < kStreamRaysY; ++y) {
         for (uint32_t x = 0; x < kStreamRaysX; ++x) {
@@ -1111,7 +1128,13 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
             const voxel::RayHit a = voxel::raycast(fullView, ray, inf, &fullLod);
             const voxel::RayHit b = voxel::raycast(streamView, ray, inf, &streamLod);
             ++rays;
-            if (a.hit) ++hitsFull;
+            if (a.hit) {
+                ++hitsFull;
+                // The chunk containing the hit (chunks are 256-aligned; a hit cell lies in one chunk).
+                const ivec3 chunk{a.voxel.x & ~(voxel::kChunkSize - 1), a.voxel.y & ~(voxel::kChunkSize - 1),
+                                  a.voxel.z & ~(voxel::kChunkSize - 1)};
+                ++hitsByTier[static_cast<size_t>(streamed.chunkTier(chunk))];
+            }
             bool same = a.hit == b.hit;
             if (same && a.hit) {
                 const float tol = 1e-4f * std::max(1.0f, a.t);
@@ -1135,9 +1158,21 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
         }
     }
     const double fraction = static_cast<double>(mismatches) / static_cast<double>(rays);
-    TV_LOG_INFO("stream-check (b): %llu primary rays, %llu hit the resident world, %llu differ (%.4f %%)",
+    TV_LOG_INFO("stream-check (b): %llu primary rays, %llu hit the resident world, %llu differ (%.4f %%); "
+                "hits Full %llu, L2 %llu, L3 %llu, L4 %llu",
                 static_cast<unsigned long long>(rays), static_cast<unsigned long long>(hitsFull),
-                static_cast<unsigned long long>(mismatches), 100.0 * fraction);
+                static_cast<unsigned long long>(mismatches), 100.0 * fraction,
+                static_cast<unsigned long long>(hitsByTier[1]), static_cast<unsigned long long>(hitsByTier[2]),
+                static_cast<unsigned long long>(hitsByTier[3]), static_cast<unsigned long long>(hitsByTier[4]));
+    // Every tier present in the view (a hit in it) needs enough hits for its comparison to mean something.
+    bool tiersCovered = true;
+    for (size_t tier = 1; tier <= 4; ++tier) {
+        if (hitsByTier[tier] == 0 || hitsByTier[tier] >= kStreamTierHits) continue;
+        TV_LOG_ERROR("stream-check (b): tier %zu has only %llu hits (at least %llu needed)", tier,
+                     static_cast<unsigned long long>(hitsByTier[tier]),
+                     static_cast<unsigned long long>(kStreamTierHits));
+        tiersCovered = false;
+    }
     // The comparison must not be vacuous: at least 1 % of the rays hit (the LOD bias thins distant
     // terrain, so the default views are not dense at large biases).
     const bool enoughHits = hitsFull * 100 >= rays;
@@ -1146,7 +1181,7 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
                      static_cast<unsigned long long>(hitsFull), static_cast<unsigned long long>(rays));
     if (fraction > kStreamExactLimit)
         TV_LOG_ERROR("stream-check (b): the streamed image differs from the resident one; first: %s", first.c_str());
-    return enoughHits && fraction <= kStreamExactLimit;
+    return enoughHits && tiersCovered && fraction <= kStreamExactLimit;
 }
 
 // M11 --backend-check. The compute and hardware frames' visibility (VisibilityTexel) is compared
@@ -3068,6 +3103,8 @@ AppOptions parseOptions(int argc, char** argv) {
     if (opts.streamCheck) opts.stream = true;
     if (!opts.stream && streamOptionGiven)
         usageError("--stream-bias, --stream-distance, --stream-budget and --stream-wait need --stream");
+    if (opts.streamWait && opts.streamCheck)
+        usageError("--stream-wait cannot be combined with --stream-check (it settles at its own frames)");
     if (opts.stream) {
         if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain))
             usageError("--stream needs --scene terrain (the other scenes are not streamed)");
@@ -3099,6 +3136,8 @@ AppOptions parseOptions(int argc, char** argv) {
             usageError("--stream allows only --verify and --stream-check among the check modes");
         if (opts.verify && !opts.lod)
             usageError("--stream --verify needs --lod on (the CPU check traverses the truncated nodes with LOD)");
+        // --verify is checked on a settled world: the startup settle runs first (as --stream-wait).
+        if (opts.verify) opts.streamWait = true;
     }
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
@@ -3980,8 +4019,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             // The edit buttons only act while the mouse is captured (a capturing click is consumed).
             const bool captured = window.mouseCaptured();
             // M12: a streamed world's coarse chunks are picked through their LOD view (at the stream scale).
-            const float pickScale = voxel::lodScale(options.streamBias, std::tan(0.5f * camera.verticalFov),
-                                                    streamRenderHeight(options, swapchain.extent()));
+            // The truncated groups are leaves at the LOD scale when LOD is on; with LOD off the view has
+            // scale 0 (no LOD leaves) and the truncated nodes still stop the walk.
+            const float pickScale = lodOn ? voxel::lodScale(options.lodBias, std::tan(0.5f * camera.verticalFov),
+                                                            streamRenderHeight(options, swapchain.extent()))
+                                          : 0.0f;
             const std::optional<voxel::LodView> pick = pickTruncatedView(voxelWorld, camera.position, pickScale);
             const voxel::LodView* pickLod = pick ? &*pick : nullptr;
             if (!captured || !window.mouseDown(MouseButton::Left)) nextEraseAt = 0.0;
@@ -4120,7 +4162,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             } else {
                 const bool moved = !streamPolicyRun ||
                                    length(camera.position - streamPolicyCamera) > kStreamPolicyMoveVoxels;
-                if (moved || streamTiersChanged || frameNumber >= streamPolicyFrame + kStreamPolicyFrames) {
+                // A tier change (loading) reruns the policy at most every kStreamTiersFrames frames.
+                const bool tiersDue = streamTiersChanged && frameNumber >= streamPolicyFrame + kStreamTiersFrames;
+                if (moved || tiersDue || frameNumber >= streamPolicyFrame + kStreamPolicyFrames) {
                     requestStreamTiers(camera, renderHeight);
                     streamPolicyRun = true;
                     streamPolicyCamera = camera.position;
@@ -4152,9 +4196,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             const auto updateStart = std::chrono::steady_clock::now();
             CommitRecord record;
             // Growth counts too: a grown array is uploaded whole even when no range was written
-            // (World::CommitResult: changed() ignores the grown flags).
-            record.valid = commit.changed() || commit.lightsChanged || commit.nodesGrown ||
-                           commit.attrsGrown || commit.lodRecordsGrown;
+            // (World::CommitResult::needsUpload: changed() or a grown array).
+            record.valid = commit.needsUpload() || commit.lightsChanged;
             record.chunksRebuilt = commit.chunksRebuilt;
             record.chunksPending = commit.chunksPending;
             record.commitMs = std::chrono::duration<double, std::milli>(updateStart - commitStart).count();
@@ -4633,7 +4676,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         } else if (!drained.chunksChanged.empty()) {
             hwSceneStale = true;
         }
-        if (drained.changed() || drained.lightsChanged) {
+        if (drained.needsUpload() || drained.lightsChanged) {
             TV_LOG_ERROR("edit-check: the drain integrated changes after the last frame (not uploaded)");
             runFailed = true;
         }
@@ -4652,6 +4695,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             if (options.sceneSize <= kStreamValidateMaxSize && !voxelWorld.validate()) {
                 TV_LOG_ERROR("stream-check (c): World::validate failed at the last frame");
                 passed = false;
+            }
+            // (b) again at the fly's end, against the resident world at the final camera.
+            if (options.sceneSize <= kStreamExactMaxSize) {
+                voxel::VoxelTree full(8);
+                world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
+                const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
+                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
             }
             const voxel::LodData worldLod = worldLodData(voxelWorld);
             if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options, lastFrameCounted, &worldLod,
@@ -4677,11 +4727,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 // comparing the world with itself (--edit-check validates in runEditCheck).
                 // A streamed world has tier requests pending after the last frame: drain them (the GPU
                 // copy is not used after this) before the validation.
-                if (verifying && streaming) {
-                    voxel::CommitOptions drain;
-                    drain.wait = true;
-                    voxelWorld.commit(drain);
-                }
+                if (verifying && streaming) settleStream(camera, streamRenderHeight(options, swapchain.extent()));
                 if (verifying && !voxelWorld.validate()) runFailed = true;
             }
             if (screenshotting) {
@@ -4720,8 +4766,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             TV_LOG_ERROR("hw: the last frame was traced with the compute backend (hardware backend requested)");
             runFailed = true;
         }
-        if (hw.chunkBlases == 0) {
-            TV_LOG_ERROR("hw: no chunk BLASes in the hardware scene");
+        // A streamed view may hold only coarse (truncated) chunks: no fine BLAS, but coarse boxes.
+        if (hw.chunkBlases == 0 && hw.coarseBoxes == 0) {
+            TV_LOG_ERROR("hw: no chunk BLASes and no coarse boxes in the hardware scene");
             runFailed = true;
         }
         HwCoverage coverage;

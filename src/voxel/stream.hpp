@@ -47,8 +47,18 @@ public:
     virtual ivec3 boundsMin() const = 0;
     virtual ivec3 boundsMax() const = 0;
     // False only if the chunk at chunkMin (a multiple of 256) certainly has no solid voxel.
-    // Cheap after the first call for a chunk column (implementations may cache).
+    // Main thread; must be cheap (well under 1 ms per chunk column even the first time).
     virtual bool mayHaveContent(ivec3 chunkMin) const = 0;
+    // y range [yMin, yMax) (voxels) holding all content of the column of chunks at (x, z)
+    // (chunk-column min corner, multiples of 256), or false if it has none. Conservative;
+    // StreamPolicy::update visits only the chunks of that range. Called on the main thread;
+    // must be cheap (well under 1 ms per column even the first time). Default: the bounds.
+    virtual bool contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const {
+        (void)x; (void)z;
+        yMin = boundsMin().y;
+        yMax = boundsMax().y;
+        return true;
+    }
     // Writes the chunk's voxels inside the chunk-local box [localMin, localMax) (within
     // [0, 256)^3) into `chunk` (a VoxelTree of level kChunkLevel in chunk-local coordinates,
     // world voxel = chunkMin + local). Voxels of `chunk` outside the box are left alone.
@@ -75,10 +85,13 @@ public:
                                  bool hasContent);
     // Requests for every chunk of the source's bounds whose tier should change from
     // `current` (a function chunkMin -> committed or requested tier), applying the hysteresis
-    // rule, sorted by distance (ties z, y, x). Chunks the source says have no content are
-    // never requested (except to make a resident one Absent).
-    // Cost: one desiredTier per chunk of the bounds within viewDistance (+ hysteresis);
-    // callers run it when the camera has moved or tiers changed, not necessarily every frame.
+    // rule, sorted by distance (ties z, y, x). Only the chunks inside each column's
+    // contentRange are visited, and of those only the ones with mayHaveContent: a chunk without
+    // source content is never requested, neither Absent nor coarse, so edited chunks above the
+    // terrain survive (the World decides when to release them). Chunks with content beyond
+    // viewDistance (+ hysteresis) are requested Absent as usual.
+    // Cost: one contentRange per chunk column of the bounds (the source caches it), then one
+    // desiredTier per visited chunk; callers run it when the camera has moved or tiers changed.
     static std::vector<StreamRequest> update(const ChunkSource& source, vec3 camera, float scale,
                                              const StreamSettings& s,
                                              const std::function<ChunkTier(ivec3)>& current);

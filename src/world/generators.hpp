@@ -4,6 +4,7 @@
 // through VoxelTree::buildRegion / writeBrick / fillSphere. Regions are clipped to the tree;
 // voxels outside the requested region (but inside a boundary brick) keep their contents.
 #include <cstdint>
+#include <vector>
 
 #include "core/math.hpp"
 #include "voxel/format.hpp"
@@ -58,15 +59,44 @@ struct TerrainDesc {
 // a tile that lie entirely above the tile's maximum height (or below its minimum - shell) are
 // skipped without evaluating voxels.
 void generateTerrain(voxel::VoxelTree& tree, const TerrainDesc& desc);
+// M12: the surface heights of the columns [x0, x1) x [z0, z1) and of their one-column border
+// (what generateTerrainWindow reads for those columns). Heights depend only on baseHeight,
+// amplitude, wavelength, octaves and seed, so one field serves every y-chunk of a column. Built
+// once, never changed: safe to share between threads.
+class TerrainHeights {
+public:
+    TerrainHeights(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1);
+    // True if the columns [x0, x1) x [z0, z1) and their border are inside this field.
+    bool covers(int32_t x0, int32_t z0, int32_t x1, int32_t z1) const;
+    // Height of column (x, z), which must lie inside the field (border included).
+    float at(int32_t x, int32_t z) const;
+
+private:
+    int32_t m_x0;
+    int32_t m_z0;
+    int32_t m_x1; // exclusive
+    int32_t m_z1; // exclusive
+    std::vector<float> m_heights;
+};
+
 // M12 (streaming): generateTerrain restricted to writing the world voxels inside
 // [windowMin, windowMax) (world coordinates; the region, watertight neighbours and heights are
 // still the whole desc's, so windows of a region together write what one generateTerrain does).
+// `heights` (optional) supplies the heights of the window's columns, which must be covered by
+// it; the output is the same with or without it.
 void generateTerrainWindow(voxel::VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
-                           ivec3 windowMax);
-// M12: the y range [lowY, highY] (world voxels) of every voxel the columns x in [x0, x1),
-// z in [z0, z1) of the region can store; false if those columns store nothing.
+                           ivec3 windowMax, const TerrainHeights* heights = nullptr);
+// M12: the y range [lowY, highY] (world voxels, inclusive) of every voxel the columns x in
+// [x0, x1), z in [z0, z1) of the region store; false if those columns store nothing. Exact but
+// costs a height per column (and normals): not for the main thread.
 bool terrainStoredRange(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
                         int32_t& lowY, int32_t& highY);
+// M12: a cheap superset of terrainStoredRange for the columns [x0, x1) x [z0, z1): heights on a
+// coarse grid plus an analytic Lipschitz margin (noise.cpp: |grad| of each octave <= 13). Never
+// narrower than the exact range; false only if the columns certainly store nothing. Cost: about
+// 20 x 20 heights per 256-column box, independent of the terrain's size.
+bool terrainContentBound(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+                         int32_t& lowY, int32_t& highY);
 
 // `count` solid spheres with radii in [minRadius, maxRadius], centres uniformly inside the
 // region; materials cycle through kStone, kDirt, kSand. Spheres are written with fillSphere

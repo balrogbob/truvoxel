@@ -318,7 +318,7 @@ RayHit traverse(TreeView tree, const Ray& ray, float tMax, const LodView* lod, i
 
             // Truncation (M12): a truncated node has no stored children, so its groups are the
             // cells whatever the camera (lod.hpp, "Truncation").
-            if (isTruncated(n)) {
+            if (level >= 2 && isTruncated(n)) {
                 TV_ASSERT(useNodes, "truncated node %u reached without LOD nodes", node);
                 const int32_t gSize = 2 * sc;
                 st.cellMin = ivec3{v.x & ~(gSize - 1), v.y & ~(gSize - 1), v.z & ~(gSize - 1)};

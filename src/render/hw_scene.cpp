@@ -99,6 +99,9 @@ void collectChunks(voxel::TreeView tree, uint32_t rootLevel, std::vector<ivec3>&
         const Item item = stack.back();
         stack.pop_back();
         const voxel::Node& n = tree.nodes[item.node];
+        // A truncated node's children are not stored (its groups are coarse boxes): no chunks
+        // below it, and its childBase is not a child position.
+        if (voxel::isTruncated(n)) continue;
         const uint64_t mask = n.mask();
         const uint32_t childLevel = item.level - 1;
         const int32_t childSize = voxel::levelSize(childLevel);
@@ -237,14 +240,15 @@ void recordTlasBuild(VkCommandBuffer cmd, const Context& context, SlotTlas& slot
     slot.tlas.address = vkGetAccelerationStructureDeviceAddressKHR(context.device(), &addressInfo);
 }
 
-// Sets one chunk's boxes now. No fine boxes removes the chunk (its structures are retired by
-// the next buildFrame). Otherwise a changed fine set marks the chunk's BLAS dirty, and the
-// coarse boxes are cached (refreshCoarse concatenates them).
+// Sets one chunk's boxes now. A chunk with neither fine nor coarse boxes is removed (its
+// structures are retired by the next buildFrame). Otherwise a changed fine set marks the
+// chunk's BLAS dirty (a chunk with no fine boxes has no BLAS: a truncated L3/L4 chunk is
+// coarse boxes only), and the coarse boxes are cached (refreshCoarse concatenates them).
 void setChunk(std::map<ChunkKey, ChunkBlas>& chunks, std::vector<AccelStructure>& retiredAccels,
               std::vector<Buffer>& retiredBuffers, bool& primsDirty, ChunkKey key,
               std::vector<voxel::HwBox>&& fine, std::vector<voxel::HwBox>&& coarse) {
     auto it = chunks.find(key);
-    if (fine.empty()) {
+    if (fine.empty() && coarse.empty()) {
         if (it == chunks.end()) return;
         // The structures may still be read by frames in flight: retired by buildFrame.
         if (it->second.blas) retiredAccels.push_back(it->second.blas);
@@ -257,14 +261,21 @@ void setChunk(std::map<ChunkKey, ChunkBlas>& chunks, std::vector<AccelStructure>
         ChunkBlas& chunk = chunks[key];
         chunk.boxes = std::move(fine);
         chunk.coarse = std::move(coarse);
-        chunk.dirty = true;
+        chunk.dirty = !chunk.boxes.empty();
         primsDirty = true;
         return;
     }
     ChunkBlas& chunk = it->second;
     if (chunk.boxes != fine) {
+        if (fine.empty() && chunk.blas) {
+            // Went coarse-only: the fine BLAS goes (frames in flight may still read it).
+            retiredAccels.push_back(chunk.blas);
+            retiredBuffers.push_back(chunk.aabbs);
+            chunk.blas = AccelStructure{};
+            chunk.aabbs = Buffer{};
+        }
         chunk.boxes = std::move(fine);
-        chunk.dirty = true;
+        chunk.dirty = !chunk.boxes.empty();
         primsDirty = true;
     }
     chunk.coarse = std::move(coarse);
@@ -427,8 +438,9 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
         if (!chunk.dirty) continue;
         retireAccel(deletions, frame, context, allocator, chunk.blas);
         retireBuffer(deletions, frame, context, allocator, chunk.aabbs);
+        chunk.dirty = false;
+        if (chunk.boxes.empty()) continue; // coarse-only chunk (truncated): no fine BLAS
         const uint32_t count = static_cast<uint32_t>(chunk.boxes.size());
-        TV_ASSERT(count >= 1, "HwScene: chunk without boxes is in the scene");
         chunk.aabbs = createUpload(context, allocator, count * sizeof(VkAabbPositionsKHR),
                                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
                                    "hw chunk aabbs");
@@ -437,7 +449,6 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
         chunk.blas = buildBlasAabbs(context, allocator, cmd, chunk.aabbs.address, count, scratch,
                                     "hw chunk blas");
         retireBuffer(deletions, frame, context, allocator, scratch);
-        chunk.dirty = false;
         ++built;
     }
 
@@ -495,6 +506,7 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
     uint32_t fineBoxes = 0;
     uint32_t chunkBlases = 0;
     for (auto& [key, chunk] : im.chunks) {
+        if (chunk.boxes.empty()) continue; // coarse-only chunk: its boxes are in the coarse BLAS
         VkAccelerationStructureInstanceKHR inst = identityInstance();
         inst.instanceCustomIndex = chunk.offset & 0xFFFFFFu; // < 2^24 (asserted when offsets are assigned)
         inst.mask = kHwMaskFine;

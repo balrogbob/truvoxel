@@ -246,8 +246,12 @@ if(BUILD_TESTING)
     target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics tv_water)
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
-    add_test(NAME unit COMMAND tv_tests)
-    set_tests_properties(unit PROPERTIES LABELS cpu TIMEOUT 180)
+    # Four shards (tests by registration index mod 4) so each process stays well inside the
+    # CI timeout in MSVC Debug (the whole suite alone took ~170 s there by M11).
+    foreach(shard RANGE 3)
+        add_test(NAME unit_${shard} COMMAND tv_tests --shard ${shard}/4)
+        set_tests_properties(unit_${shard} PROPERTIES LABELS cpu TIMEOUT 180)
+    endforeach()
 
     # Tree build / ray throughput (not a test; run by hand, Release only).
     add_executable(voxel_bench tools/voxel_bench.cpp)
@@ -441,6 +445,15 @@ if(BUILD_TESTING)
              --stream-check --backend hw --render-size 96x54 --validation)
     add_test(NAME gpu_stream_bias COMMAND truvoxel --scene terrain --scene-size 2048 --stream
              --stream-bias 4 --stream-check --render-size 96x54 --validation)
-    set_tests_properties(gpu_stream_check gpu_stream_bias PROPERTIES LABELS gpu TIMEOUT 300)
-    set_tests_properties(gpu_stream_check_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_test(NAME gpu_stream_bias_hw COMMAND truvoxel --scene terrain --scene-size 2048 --stream
+             --stream-bias 4 --stream-check --backend hw --render-size 96x54 --validation)
+    # Near ground (--camera): the start camera sits just above the terrain, so the view holds Full and
+    # L2 chunks (the fly then moves along +x). The check requires every tier with hits to have >= 50.
+    add_test(NAME gpu_stream_near COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --stream-check --camera 32768,30250,32768,0,-10 --render-size 96x54 --validation)
+    add_test(NAME gpu_stream_near_hw COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --stream-check --camera 32768,30250,32768,0,-10 --backend hw --render-size 96x54 --validation)
+    set_tests_properties(gpu_stream_check gpu_stream_bias gpu_stream_near PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_stream_check_hw gpu_stream_bias_hw gpu_stream_near_hw
+                         PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
