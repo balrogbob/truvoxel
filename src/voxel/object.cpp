@@ -39,6 +39,11 @@ void rotationFromQuat(quat q, double r[3][3]) {
     r[2][2] = 1.0 - 2.0 * (x * x + y * y);
 }
 
+// M13c: the scale k of a transform (1, 2, 4 or 8; any other value is treated as 1), in double.
+double scaleOf(float s) {
+    return (s == 2.0f || s == 4.0f || s == 8.0f) ? static_cast<double>(s) : 1.0;
+}
+
 Mat3x4 makeMat(const double r[3][3], const double t[3]) {
     Mat3x4 m{};
     for (int i = 0; i < 3; ++i) {
@@ -148,6 +153,24 @@ struct BvhBuilder {
 
 } // namespace
 
+float objectInvScale(const Mat3x4& o2w) {
+    // The 3x3 part is k R and each column of R is unit, so the first column's length is k up to
+    // the rounding of R; k is a power of two, so its exponent is the rounded log2 of that
+    // length (exact; far from a rounding boundary). 1 for k = 1.
+    const float a = o2w.m[0][0];
+    const float b = o2w.m[1][0];
+    const float c = o2w.m[2][0];
+    const float len = std::sqrt(a * a + b * b + c * c);
+    if (!(len > 0.0f && len < 1.0e30f))
+        return 1.0f; // not a scaled rigid matrix (e.g. an all-zero record): k = 1
+    const int e = static_cast<int>(std::lround(std::log2(len)));
+    return std::ldexp(1.0f, -e);
+}
+
+vec3 objectNormalToWorld(const Mat3x4& objectToWorld, vec3 n) {
+    return transformVector(objectToWorld, n) * objectInvScale(objectToWorld);
+}
+
 quat quatFromAxisAngle(vec3 axis, float radians) {
     const double ax = axis.x, ay = axis.y, az = axis.z;
     const double len = std::sqrt(ax * ax + ay * ay + az * az);
@@ -177,6 +200,10 @@ quat quatMultiply(quat a, quat b) {
 Mat3x4 objectToWorld(const RigidTransform& t) {
     double r[3][3];
     rotationFromQuat(t.rotation, r);
+    const double k = scaleOf(t.scale);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            r[i][j] *= k; // k R: exact (k is a power of two; k = 1 leaves R as it is)
     const double pos[3] = {t.position.x, t.position.y, t.position.z};
     const double piv[3] = {t.pivot.x, t.pivot.y, t.pivot.z};
     double d[3];
@@ -194,11 +221,12 @@ Mat3x4 worldToObject(const RigidTransform& t) {
     rotationFromQuat(t.rotation, r);
     const double pos[3] = {t.position.x, t.position.y, t.position.z};
     const double piv[3] = {t.pivot.x, t.pivot.y, t.pivot.z};
-    // Transposed rotation: row i of R^T is column i of R.
+    const double inv = 1.0 / scaleOf(t.scale); // exact
+    // Transposed rotation over k: row i of R^T / k is column i of R, divided by k.
     double rt[3][3];
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
-            rt[i][j] = r[j][i];
+            rt[i][j] = r[j][i] * inv;
     double d[3];
     for (int i = 0; i < 3; ++i) {
         double rp = 0.0;
@@ -362,7 +390,7 @@ SceneHit raycastScene(TreeView world, const LodView* lod, std::span<const Object
         if (better) {
             result.hit = h;
             result.instance = inst;
-            result.worldNormal = transformVector(o.objectToWorld, vec3(h.normal));
+            result.worldNormal = objectNormalToWorld(o.objectToWorld, vec3(h.normal));
             result.localOrigin = objOrigin;
             result.localDir = objDir;
         }

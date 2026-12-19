@@ -43,6 +43,7 @@ voxel::LodView lodView(const voxel::LodData* lod, const FrameUniforms& frame) {
     voxel::LodView view;
     view.camera = frame.cameraPosition;
     view.scale = frame.lodScale;
+    view.minCell = frame.lodMinCell;
     if (lod != nullptr) {
         view.nodes = lod->nodes;
         view.records = lod->records;
@@ -156,8 +157,8 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 o = pt::offsetFromFace(x, ng, pL, s);
             } else {
                 const voxel::Mat3x4& toWorld = objects[instance - 1].objectToWorld;
-                ns = voxel::transformVector(toWorld, pt::shadingNormal(S.storedNormal, ng));
-                ngf = voxel::transformVector(toWorld, vec3(ng));
+                ns = voxel::objectNormalToWorld(toWorld, pt::shadingNormal(S.storedNormal, ng));
+                ngf = voxel::objectNormalToWorld(toWorld, vec3(ng));
                 o = voxel::transformPoint(toWorld, pt::offsetFromFace(x, ng, pL, 1));
             }
 
@@ -198,12 +199,22 @@ vec3 traceUnchecked(voxel::TreeView tree,
                         const float pdfLight =
                             pt::luminance(Le) / lights.totalPower * pdfArea * dist2 / cosL;
                         // A water surface between the surface and the light blocks it (M10).
+                        // Visible when the world's first hit's cell contains v (pt_common.hpp,
+                        // "Emissive NEE"): v itself at level 0; under the detail floor a collapsed
+                        // cell containing v too. Identical to the GPU rule (pt_path.glsl).
                         const voxel::SceneHit toLight =
                             sceneTrace(tree, view, objects, water, {o, d}, kLightRayTMax);
-                        if (toLight.instance == 0 && toLight.hit.hit && toLight.hit.lodLevel == 0 &&
-                            toLight.hit.voxel == v) {
-                            vec3 Ls = beta * albedo / pt::kPi * Le * (cosS / pdfLight) *
-                                      pt::misPower(pdfLight, cosS / pt::kPi);
+                        const bool floorOn = view.minCell > 1;
+                        if (toLight.instance == 0 && toLight.hit.hit &&
+                            (toLight.hit.lodLevel == 0 || floorOn) &&
+                            insideCell(toLight.hit.voxel, int32_t(1) << toLight.hit.lodLevel, v)) {
+                            // Level 0: power-heuristic MIS against the bounce. A collapsed cell
+                            // under the floor is reached by NEE alone: weight 1 (the bounce gives
+                            // it weight 0 below).
+                            const float wMis = toLight.hit.lodLevel == 0
+                                                   ? pt::misPower(pdfLight, cosS / pt::kPi)
+                                                   : 1.0f;
+                            vec3 Ls = beta * albedo / pt::kPi * Le * (cosS / pdfLight) * wMis;
                             if (hasWater)
                                 Ls = Ls * pt::waterTransmit(water, o, l, std::sqrt(dist2));
                             L = L + Ls;
@@ -266,8 +277,11 @@ vec3 traceUnchecked(voxel::TreeView tree,
                     lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
                 L = L + beta * Le2 * pt::misPower(dot(wd, ns) / pt::kPi, pdfLight);
             }
+        } else if (view.minCell > 1 && !specular && lightCount > 0) {
+            // Under the detail floor a collapsed emissive cell is reached by NEE (pt_common.hpp,
+            // "Emissive NEE"): the bounce takes it with weight 0.
         } else {
-            // A collapsed cell or a specular hit: NEE never counts it, so weight 1.
+            // A collapsed cell (no floor) or a specular hit: NEE never counts it, so weight 1.
             if (lumLe > 0.0f && -dot(wd, ny) > 0.0f)
                 L = L + beta * Le2;
         }

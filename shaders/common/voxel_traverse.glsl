@@ -23,20 +23,27 @@ struct TvHit {
 };
 
 // LOD state of one frame (lod.hpp, LodView). scale <= 0 = distance LOD off: no distance leaves.
-// No node data (nodes == 0) = LOD off and the tree has no truncated nodes. With node data the
-// traversal reads the NodeLod of a truncated node (M12) even when scale <= 0.
+// minCell = the detail floor (lod.hpp, LodView::minCell; <= 1 = none). No node data (nodes == 0)
+// = LOD off and the tree has no truncated nodes. With node data the traversal reads the NodeLod
+// of a truncated node (M12) even when scale <= 0.
 struct TvLod {
     TvNodeLodRef nodes;  // NodeLod[node count], parallel to the nodes
     vec3 camera;         // tree space (FrameUniforms::cameraPosition)
     float scale;         // FrameUniforms::lodScale
+    int minCell;         // FrameUniforms::lodMinCell (detail floor)
+    bool enabled;        // LodView::enabled(): nodes != 0 && (scale > 0 || minCell > 1)
 };
 
-// LodView of this frame: enabled iff lodNodes != 0 and lodScale > 0 (lod.hpp, LodView::enabled).
+// LodView of this frame (lod.hpp, LodView::enabled): enabled iff lodNodes != 0 and
+// (lodScale > 0 or lodMinCell > 1).
 TvLod tvLodFromFrame(TvFrameUniforms f) {
     TvLod lod;
-    lod.scale = f.lodNodes == uint64_t(0) ? 0.0 : f.lodScale;
+    const bool haveNodes = f.lodNodes != uint64_t(0);
+    lod.scale = haveNodes ? f.lodScale : 0.0;
+    lod.minCell = haveNodes ? int(f.lodMinCell) : 0;
     lod.nodes = TvNodeLodRef(f.lodNodes);
     lod.camera = f.cameraPosition;
+    lod.enabled = haveNodes && (lod.scale > 0.0 || lod.minCell > 1);
     return lod;
 }
 
@@ -44,16 +51,26 @@ TvLod tvLodFromFrame(TvFrameUniforms f) {
 TvLod tvLodOff() {
     TvLod lod;
     lod.scale = 0.0;
+    lod.minCell = 0;
     lod.nodes = TvNodeLodRef(uint64_t(0));
     lod.camera = vec3(0.0);
+    lod.enabled = false;
     return lod;
 }
 
-// Leaf rule (lod.hpp, lodIsLeaf): the cell (cellMin, size) is a leaf if
+// Leaf rule (lod.hpp, lodIsLeaf), false unless lod.enabled. A cell of at most minCell voxels
+// (minCell > 1) is a leaf whatever the distance (integer test, first). Otherwise the cell
+// (cellMin, size) is a leaf if
 //   dist2 * (scale * scale) >= float(size) * float(size),
 // dist2 from the cell centre c = float(cellMin[a]) + 0.5 * float(size) to the camera, in that
-// float order. scale <= 0 never makes a leaf.
+// float order. scale <= 0 never makes a leaf by distance.
 bool tvLodIsLeaf(TvLod lod, ivec3 cellMin, int size) {
+    if (!lod.enabled) {
+        return false;
+    }
+    if (lod.minCell > 1 && size <= lod.minCell) {
+        return true;
+    }
     if (!(lod.scale > 0.0)) {
         return false;
     }
@@ -207,8 +224,9 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
     ivec3 v = vox;
     precise float t = tStart;
 
-    // LOD on iff the frame has node data and lodScale > 0 (tvLodFromFrame; scale <= 0 = off).
-    const bool lodOn = lod.scale > 0.0;
+    // LOD on iff the frame has node data and (lodScale > 0 or lodMinCell > 1) (tvLodFromFrame,
+    // LodView::enabled).
+    const bool lodOn = lod.enabled;
     for (uint it = 0u; it < cap; ++it) {
         r.steps = it + 1u;
 

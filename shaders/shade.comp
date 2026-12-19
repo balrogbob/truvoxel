@@ -136,21 +136,6 @@ vec3 skyColor(vec3 dir, vec3 sun) {
     return sky;
 }
 
-// Object-local vector to world space for an object hit (the tvXformVector order of
-// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
-vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
-    if (inst == 0u)
-        return v;
-    TvInstanceRef ir = TvInstanceRef(instances);
-    vec3 r;
-    for (int k = 0; k < 3; ++k) {
-        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
-        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
-        r[k] = x;
-    }
-    return r;
-}
-
 // Hash of a voxel coordinate (and, for object hits, the instance id; instance 0 adds nothing)
 // to a bright, varied colour (VoxelId view).
 vec3 voxelColor(ivec3 v, uint inst) {
@@ -202,9 +187,12 @@ void main() {
             break;
         }
         const uint stored = S.storedNormal;
-        // Object hits: the local normal rotated to world space (identity for world pixels).
-        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
-                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
+        // Object hits: the local normal to a unit world normal (tvObjectNormal: objectToWorld
+        // then / k; identity for world pixels).
+        const uint inst = tvVisInstance(vis);
+        const vec3 nLocal = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
+        const vec3 n = inst == 0u ? nLocal
+                                  : tvObjectNormal(TvInstanceRef(f.instances).i[inst - 1u].objectToWorld, nLocal);
         const float ndl = max(dot(n, f.sunDirection), 0.0);
         const vec3 lit = kSunColor * ndl + kSkyAmbient * (0.5 + 0.5 * n.y);
         colour = S.albedo * lit + S.emission;
@@ -215,8 +203,10 @@ void main() {
             break;
         const uint stored = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w).storedNormal;
-        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
-                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
+        const uint inst = tvVisInstance(vis);
+        const vec3 nLocal = stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis));
+        const vec3 n = inst == 0u ? nLocal
+                                  : tvObjectNormal(TvInstanceRef(f.instances).i[inst - 1u].objectToWorld, nLocal);
         colour = n * 0.5 + 0.5;
         break;
     }

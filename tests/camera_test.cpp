@@ -1181,7 +1181,7 @@ TV_TEST(TraversalCheckWithLodSpan) {
     frame.lodScale = tv::voxel::lodScale(4.0f, frame.tanHalfFovY, frame.height);
     TV_REQUIRE(frame.lodScale > 0.0f);
     const tv::voxel::LodData lod = tv::voxel::buildLod(tree);
-    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, lod.records};
+    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, 0, lod.records};
 
     std::vector<VisibilityTexel> texels(static_cast<size_t>(frame.width) * frame.height);
     uint64_t lodTexels = 0;

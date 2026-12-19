@@ -4,11 +4,13 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <exception>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -19,6 +21,20 @@ namespace tv::content {
 
 namespace voxelize_detail {
 
+// A group's base colour lookup: the texture, and the products table: lf[c][b] = srgbToLinear(b) *
+// baseColorFactor[c], at[b] = float(b) / 255 * baseColorFactor[3] (the first factors of the
+// header's base and alpha, which the per-sample factors then multiply in the same order).
+struct GroupCtx {
+    const uint8_t* data = nullptr; // null: white
+    int64_t w = 0, h = 0;
+    bool huge = false;             // more than 2^31 texel bytes: offsets need 64 bits
+    GltfWrap ws = GltfWrap::Repeat, wt = GltfWrap::Repeat;
+    bool cutout = false;
+    float cutoff = 0.5f;
+    float lf[3][256];
+    float at[256];
+};
+
 // Per-soup acceleration: spatial indices over the triangles, plus palettes.
 struct Impl {
     const TriangleSoup* soup = nullptr;
@@ -28,6 +44,7 @@ struct Impl {
     // (2D cell over the (u, v) plane of axis a, triangle) for closed triangles, sorted.
     std::vector<std::pair<uint64_t, uint32_t>> bins[3];
     std::vector<std::vector<Rgb8>> palette; // per group
+    std::vector<GroupCtx> gctx;             // per group: base colour lookup
     uint64_t serial = 0;                    // unique per Voxelizer (keys the per-thread caches)
 };
 
@@ -35,6 +52,7 @@ struct Impl {
 
 namespace {
 
+using voxelize_detail::GroupCtx;
 using voxelize_detail::Impl;
 using Entry = std::pair<uint64_t, uint32_t>;
 using V3 = std::array<double, 3>;
@@ -76,15 +94,6 @@ bool isDegenerate(const SoupTriangle& t) {
     return !(v3len(v3cross(v3sub(p1, p0), v3sub(p2, p0))) > kDegenerate); // also NaN
 }
 
-const std::array<float, 256>& srgbTable() {
-    static const std::array<float, 256> table = [] {
-        std::array<float, 256> t{};
-        for (int i = 0; i < 256; ++i) t[size_t(i)] = srgbToLinear(uint8_t(i));
-        return t;
-    }();
-    return table;
-}
-
 // Direct-mapped cache of nearestColour results, keyed by (group, packed sRGB). Valid for one
 // Impl (its serial); a miss is the exact search.
 struct NearestCache {
@@ -95,31 +104,57 @@ struct NearestCache {
     std::array<Slot, 4096> slot{};
 };
 
+// Lookup tables of the sRGB conversions: lin = srgbToLinear of every byte; thr[k-1] = the least
+// float whose linearToSrgb8 is >= k (k in [1, 255]); start[b] for the bucket b of float bit
+// patterns (see linearToSrgb8Fast).
+struct SrgbTables {
+    static constexpr uint32_t kShift = 12;              // bucket = bits >> kShift
+    static constexpr uint32_t kOne = 0x3f800000u;       // bit pattern of 1.0f
+    std::array<float, 256> lin{};
+    std::array<float, 255> thr{};
+    std::array<uint8_t, (kOne >> kShift) + 1> start{};  // thresholds <= the bucket's first float
+};
+
 // linearToSrgb8 (content/materials.cpp) by search. The function is non-decreasing in x, so its
 // value at x > 0 is the number of k in [1, 255] with x >= thr[k], where thr[k] is the least float
 // whose value is >= k (found once, by bisection on the float bit patterns in [0, 1]). NaN and
 // x <= 0 give 0, as in the original. Identical to linearToSrgb8 for every float (tests check).
-const std::array<float, 255>& srgbThresholds() {
-    static const std::array<float, 255> thr = [] {
-        std::array<float, 255> t{};
-        for (int k = 1; k <= 255; ++k) {
-            uint32_t lo = 0, hi = std::bit_cast<uint32_t>(1.0f); // value(lo) < k <= value(hi)
-            while (lo < hi) {
-                const uint32_t mid = lo + (hi - lo) / 2;
-                if (linearToSrgb8(std::bit_cast<float>(mid)) >= k) hi = mid;
-                else lo = mid + 1;
-            }
-            t[size_t(k - 1)] = std::bit_cast<float>(lo);
+__attribute__((noinline)) SrgbTables buildSrgbTables() {
+    SrgbTables t;
+    for (int i = 0; i < 256; ++i) t.lin[size_t(i)] = srgbToLinear(uint8_t(i));
+    for (int k = 1; k <= 255; ++k) {
+        uint32_t lo = 0, hi = std::bit_cast<uint32_t>(1.0f); // value(lo) < k <= value(hi)
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            if (linearToSrgb8(std::bit_cast<float>(mid)) >= k) hi = mid;
+            else lo = mid + 1;
         }
-        return t;
-    }();
-    return thr;
+        t.thr[size_t(k - 1)] = std::bit_cast<float>(lo);
+    }
+    for (size_t k = 0; k < t.start.size(); ++k) {
+        const float first = std::bit_cast<float>(uint32_t(k) << SrgbTables::kShift);
+        t.start[k] = uint8_t(std::upper_bound(t.thr.begin(), t.thr.end(), first) - t.thr.begin());
+    }
+    return t;
 }
 
+const SrgbTables& srgbTables() {
+    static const SrgbTables tables = buildSrgbTables();
+    return tables;
+}
+
+// linearToSrgb8 of x: the count of thresholds <= x, found from the bucket of x's bit pattern
+// (start[] counts the thresholds below the bucket; the bucket holds at most a step or two, as the
+// thresholds are sparser than 2^-11 relative spacing). Identical to linearToSrgb8 (tests check).
 uint8_t linearToSrgb8Fast(float x) {
     if (!(x > 0.0f)) return 0;
-    const auto& thr = srgbThresholds();
-    return uint8_t(std::upper_bound(thr.begin(), thr.end(), x) - thr.begin());
+    const SrgbTables& T = srgbTables();
+    const uint32_t bits = std::bit_cast<uint32_t>(x);
+    if (bits >= SrgbTables::kOne) // x >= 1 (only from factors above one)
+        return uint8_t(std::upper_bound(T.thr.begin(), T.thr.end(), x) - T.thr.begin());
+    size_t k = T.start[bits >> SrgbTables::kShift];
+    while (k < T.thr.size() && T.thr[k] <= x) ++k; // thr is sorted: the same count as upper_bound
+    return uint8_t(k);
 }
 
 // The nearest palette entry of group g to c, through the per-thread cache.
@@ -132,20 +167,43 @@ uint32_t nearestCached(NearestCache& cache, const Impl& I, uint32_t g, Rgb8 c) {
     return s.idx;
 }
 
-// Texture coordinate wrapping (glTF sampler modes), NaN-safe.
-double wrapUv(double x, GltfWrap mode) {
+// Exact floor of a finite double (the casts are exact for |x| < 2^62), as an integer.
+inline int64_t floorToInt(double x) {
+    const int64_t i = int64_t(x);
+    return i - int64_t(double(i) > x);
+}
+// std::floor / std::ceil without the libm call for the usual range (identical values; the sign of
+// a zero result is not preserved, which no caller reads).
+inline double floorD(double x) {
+    if (!(std::fabs(x) < 4503599627370496.0)) return std::floor(x); // also NaN and infinity
+    const double d = double(int64_t(x));
+    return d > x ? d - 1.0 : d;
+}
+inline double ceilD(double x) {
+    if (!(std::fabs(x) < 4503599627370496.0)) return std::ceil(x);
+    const double d = double(int64_t(x));
+    return d < x ? d + 1.0 : d;
+}
+
+inline double wrapRepeat(double x) {
+    const double f = x - floorD(x);
+    return (f >= 0.0 && f < 1.0) ? f : 0.0;
+}
+
+// Texture coordinate wrapping (glTF sampler modes), NaN-safe. The result is in [0, 1].
+inline double wrapUv(double x, GltfWrap mode) {
     switch (mode) {
     case GltfWrap::Clamp:
         if (!(x > 0.0)) return 0.0;
         return x > 1.0 ? 1.0 : x;
     case GltfWrap::Mirror: {
-        const double f = x - 2.0 * std::floor(x / 2.0);
+        const double f = x - 2.0 * floorD(x / 2.0);
         if (!(f >= 0.0)) return 0.0;
         return f > 1.0 ? 2.0 - f : f;
     }
     case GltfWrap::Repeat:
     default: {
-        const double f = x - std::floor(x);
+        const double f = x - floorD(x);
         return (f >= 0.0 && f < 1.0) ? f : 0.0;
     }
     }
@@ -159,23 +217,56 @@ void texelAt(const Image* img, GltfWrap ws, GltfWrap wt, double u, double v, uin
     }
     const double uu = wrapUv(u, ws), vv = wrapUv(v, wt);
     const int64_t w = img->width, h = img->height;
-    int64_t x = int64_t(std::floor(uu * double(w)));
-    int64_t y = int64_t(std::floor(vv * double(h)));
+    int64_t x = int64_t(uu * double(w)); // uu * w >= 0: the cast is the floor
+    int64_t y = int64_t(vv * double(h));
     x = std::clamp<int64_t>(x, 0, w - 1);
     y = std::clamp<int64_t>(y, 0, h - 1);
     std::memcpy(out, img->texel(uint32_t(x), uint32_t(y)), 4);
 }
 
+void makeGroupCtx(const SoupGroup& g, GroupCtx& c) {
+    const SrgbTables& T = srgbTables();
+    if (g.baseColor != nullptr && !g.baseColor->empty()) {
+        c.data = g.baseColor->rgba.data();
+        c.w = g.baseColor->width;
+        c.h = g.baseColor->height;
+        c.huge = c.w * c.h * 4 > INT32_MAX;
+    }
+    c.ws = g.wrapS;
+    c.wt = g.wrapT;
+    c.cutout = g.cutout;
+    c.cutoff = g.alphaCutoff;
+    for (int k = 0; k < 256; ++k) {
+        for (int q = 0; q < 3; ++q) c.lf[q][k] = T.lin[size_t(k)] * g.baseColorFactor[q];
+        c.at[k] = float(k) / 255.0f * g.baseColorFactor[3];
+    }
+}
+
 // Linear base colour and alpha of a point with texture coordinates (u, v) and linear vertex
-// colour col: base = srgbToLinear(texel.rgb) * baseColorFactor.rgb * col.rgb.
-void baseColour(const SoupGroup& g, double u, double v, const double col[4], float base[3],
-                float& alpha) {
-    uint8_t t[4];
-    texelAt(g.baseColor, g.wrapS, g.wrapT, u, v, t);
-    const auto& lin = srgbTable();
-    for (int c = 0; c < 3; ++c)
-        base[c] = lin[t[c]] * g.baseColorFactor[c] * float(col[c]);
-    alpha = float(t[3]) / 255.0f * g.baseColorFactor[3] * float(col[3]);
+// colour cf (as floats): base = srgbToLinear(texel.rgb) * baseColorFactor.rgb * col.rgb.
+inline void shadeAt(const GroupCtx& g, double u, double v, const float cf[4], float base[3],
+                    float& alpha) {
+    const uint8_t* t;
+    static const uint8_t white[4] = {255, 255, 255, 255};
+    if (g.data == nullptr) {
+        t = white;
+    } else {
+        const double uu = g.ws == GltfWrap::Repeat ? wrapRepeat(u) : wrapUv(u, g.ws);
+        const double vv = g.wt == GltfWrap::Repeat ? wrapRepeat(v) : wrapUv(v, g.wt);
+        int64_t x = int64_t(uu * double(g.w)); // uu * w >= 0: the cast is the floor
+        int64_t y = int64_t(vv * double(g.h));
+        if (x > g.w - 1) x = g.w - 1;
+        if (y > g.h - 1) y = g.h - 1;
+        t = g.data + (size_t(y) * size_t(g.w) + size_t(x)) * 4;
+    }
+    for (int c = 0; c < 3; ++c) base[c] = g.lf[c][t[c]] * cf[c];
+    alpha = g.at[t[3]] * cf[3];
+}
+
+inline void shadeAtD(const GroupCtx& g, double u, double v, const double col[4], float base[3],
+                     float& alpha) {
+    const float cf[4] = {float(col[0]), float(col[1]), float(col[2]), float(col[3])};
+    shadeAt(g, u, v, cf, base, alpha);
 }
 
 // Linear emission of a sample: emissive texel (or 1) times the group's emissiveFactor.
@@ -184,7 +275,7 @@ void emissionAt(const SoupGroup& g, double u, double v, float out[3]) {
     if (g.emissive != nullptr) {
         uint8_t t[4];
         texelAt(g.emissive, g.emissiveWrapS, g.emissiveWrapT, u, v, t);
-        for (int c = 0; c < 3; ++c) lin[c] = srgbTable()[t[c]];
+        for (int c = 0; c < 3; ++c) lin[c] = srgbTables().lin[t[c]];
     }
     for (int c = 0; c < 3; ++c) out[c] = lin[c] * g.emissiveFactor[c];
 }
@@ -322,163 +413,229 @@ bool clipRows(const V3& A, const V3& B, const V3& C, const V3& nrm, int64_t nb, 
     return have;
 }
 
-// Calls fn(SampleInfo) for every sample of triangle ti (in (i, j) order), following the
-// sampling rules of the header; fn returns false to stop. With rmin/rmax (a voxel box
-// [rmin, rmax)) only samples whose voxel lies in the box are reported: rows that cannot reach
-// the box are skipped (clipRows), the columns of each row are bounded by clipping, and each
-// evaluated sample is still tested exactly.
-template <class Fn>
-void forEachSample(const TriangleSoup& soup, uint32_t ti, double h, const int64_t* rmin,
-                   const int64_t* rmax, Fn&& fn) {
-    const SoupTriangle& T = soup.triangles[ti];
-    const SoupGroup& G = soup.groups[T.group];
-    const V3 P[3] = {corner(T, 0), corner(T, 1), corner(T, 2)};
-    if (isDegenerate(T)) return;
+// The per-triangle sampling setup of the header: the rotation (A, B, C), the normal, the grid
+// size, the centroid, and the interpolation constants. Shared by every sampler, so they all
+// evaluate the same expressions.
+struct TriPrep {
+    V3 A, B, C;      // rotated vertices
+    V3 dB, dC;       // B - A, C - A
+    V3 nrm, n, nk, g; // unnormalised and unit normal, n * kNudge, centroid
+    double uvA[2], duvB[2], duvC[2];       // uv at A, and its differences to B and C
+    double colA[4], dcolB[4], dcolC[4];    // the same for the vertex colour
+    int64_t nb = 1, nc = 1;
+    int faceAxis = 0;
+    bool faceNeg = false;
+    int face = 0;
+    uint32_t group = 0;
+    bool colConst = false; // vertex colour equal at A, B and C (and finite)
+};
 
+// false for a degenerate triangle.
+bool prepTriangle(const SoupTriangle& T, double h, TriPrep& R) {
+    if (isDegenerate(T)) return false;
+    const V3 P[3] = {corner(T, 0), corner(T, 1), corner(T, 2)};
     double L[3];
     for (int i = 0; i < 3; ++i) L[i] = v3len(v3sub(P[(i + 1) % 3], P[(i + 2) % 3]));
     int k = 0;
     for (int i = 1; i < 3; ++i)
         if (L[i] < L[k]) k = i;
     const int ia = (k + 1) % 3, ib = (k + 2) % 3, ic = k;
-    const V3 A = P[ia], B = P[ib], C = P[ic];
-    double uvA[2] = {T.uv[ia][0], T.uv[ia][1]};
-    double uvB[2] = {T.uv[ib][0], T.uv[ib][1]};
-    double uvC[2] = {T.uv[ic][0], T.uv[ic][1]};
-    double colA[4], colB[4], colC[4];
-    for (int q = 0; q < 4; ++q) {
-        colA[q] = T.colour[ia][q];
-        colB[q] = T.colour[ib][q];
-        colC[q] = T.colour[ic][q];
+    R.A = P[ia];
+    R.B = P[ib];
+    R.C = P[ic];
+    R.dB = v3sub(R.B, R.A);
+    R.dC = v3sub(R.C, R.A);
+    for (int q = 0; q < 2; ++q) {
+        R.uvA[q] = T.uv[ia][q];
+        R.duvB[q] = double(T.uv[ib][q]) - double(T.uv[ia][q]);
+        R.duvC[q] = double(T.uv[ic][q]) - double(T.uv[ia][q]);
     }
-    const V3 nrm = v3cross(v3sub(B, A), v3sub(C, A));
-    const double nl = v3len(nrm);
-    const V3 n = {nrm[0] / nl, nrm[1] / nl, nrm[2] / nl};
-    const int64_t nb = std::max<int64_t>(1, int64_t(std::ceil(v3len(v3sub(B, A)) / h)));
-    const int64_t nc = std::max<int64_t>(1, int64_t(std::ceil(v3len(v3sub(C, A)) / h)));
-    const V3 g = {(A[0] + B[0] + C[0]) / 3.0, (A[1] + B[1] + C[1]) / 3.0,
-                  (A[2] + B[2] + C[2]) / 3.0};
+    R.colConst = true;
+    for (int q = 0; q < 4; ++q) {
+        R.colA[q] = T.colour[ia][q];
+        R.dcolB[q] = double(T.colour[ib][q]) - double(T.colour[ia][q]);
+        R.dcolC[q] = double(T.colour[ic][q]) - double(T.colour[ia][q]);
+        if (!(R.dcolB[q] == 0.0 && R.dcolC[q] == 0.0 && std::isfinite(R.colA[q])))
+            R.colConst = false;
+    }
+    R.nrm = v3cross(R.dB, R.dC);
+    const double nl = v3len(R.nrm);
+    R.n = {R.nrm[0] / nl, R.nrm[1] / nl, R.nrm[2] / nl};
+    R.nk = {R.n[0] * kNudge, R.n[1] * kNudge, R.n[2] * kNudge};
+    R.nb = std::max<int64_t>(1, int64_t(std::ceil(v3len(R.dB) / h)));
+    R.nc = std::max<int64_t>(1, int64_t(std::ceil(v3len(R.dC) / h)));
+    R.g = {(R.A[0] + R.B[0] + R.C[0]) / 3.0, (R.A[1] + R.B[1] + R.C[1]) / 3.0,
+           (R.A[2] + R.B[2] + R.C[2]) / 3.0};
+    R.faceAxis = 0;
+    for (int c = 1; c < 3; ++c)
+        if (std::fabs(R.n[c]) > std::fabs(R.n[R.faceAxis])) R.faceAxis = c;
+    R.faceNeg = R.n[R.faceAxis] < 0.0;
+    R.face = 2 * R.faceAxis + (R.faceNeg ? 1 : 0);
+    R.group = T.group;
+    return true;
+}
 
-    const bool clip = rmin != nullptr;
+// Row and column clipping against a voxel box [rmin, rmax) (padded): rows that cannot reach the
+// box are skipped (clipRows), the columns of each row are bounded by clipping. Every sample is
+// still tested exactly by its caller.
+struct RowClip {
+    bool clip = false;
     double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
-    int64_t i0 = 0, i1 = nb;
     double u0 = 0.0, u1 = 1.0; // BC inside the box: folded samples have u in [u0, u1]
     bool haveFold = true;
-    if (clip) {
-        for (int c = 0; c < 3; ++c) {
-            lo[c] = double(rmin[c]) - kClipPad;
-            hi[c] = double(rmax[c]) + kClipPad;
-            const double tmin = std::min({A[c], B[c], C[c]});
-            const double tmax = std::max({A[c], B[c], C[c]});
-            if (tmax < lo[c] || tmin > hi[c]) return;
-        }
-        haveFold = clipSegment(B, v3sub(C, B), lo, hi, u0, u1);
-        if (!clipRows(A, B, C, nrm, nb, lo, hi, haveFold, u0, u1, i0, i1)) return;
+};
+
+// Rows i0..i1 to visit; false when no sample can lie in the box. Without a box: every row.
+bool setupClip(const TriPrep& R, const int64_t* rmin, const int64_t* rmax, RowClip& K, int64_t& i0,
+               int64_t& i1) {
+    i0 = 0;
+    i1 = R.nb;
+    if (rmin == nullptr) return true;
+    K.clip = true;
+    for (int c = 0; c < 3; ++c) {
+        K.lo[c] = double(rmin[c]) - kClipPad;
+        K.hi[c] = double(rmax[c]) + kClipPad;
+        const double tmin = std::min({R.A[c], R.B[c], R.C[c]});
+        const double tmax = std::max({R.A[c], R.B[c], R.C[c]});
+        if (tmax < K.lo[c] || tmin > K.hi[c]) return false;
     }
-    const V3 D1 = v3sub(C, A); // part of a row with s + t <= 1 runs along D1
+    K.haveFold = clipSegment(R.B, v3sub(R.C, R.B), K.lo, K.hi, K.u0, K.u1);
+    return clipRows(R.A, R.B, R.C, R.nrm, R.nb, K.lo, K.hi, K.haveFold, K.u0, K.u1, i0, i1);
+}
+
+// Columns jlo..jhi of the row with s = i / nb; false when none can lie in the box.
+bool rowColumns(const TriPrep& R, const RowClip& K, double s, int64_t& jlo, int64_t& jhi) {
+    jlo = 0;
+    jhi = R.nc;
+    if (!K.clip) return true;
+    const V3 X0 = {R.A[0] + s * (R.B[0] - R.A[0]), R.A[1] + s * (R.B[1] - R.A[1]),
+                   R.A[2] + s * (R.B[2] - R.A[2])};
+    bool any = false;
+    int64_t loJ = 0, hiJ = -1;
+    double t0 = 0.0, t1 = 1.0 - s;
+    if (clipSegment(X0, R.dC, K.lo, K.hi, t0, t1)) {
+        any = true;
+        loJ = jFloor(t0 * double(R.nc), R.nc) - 1;
+        hiJ = jCeil(t1 * double(R.nc), R.nc) + 1;
+    }
+    // Folded samples need s > 0 (t <= 1 never folds at s = 0). With t = s tt / (1 - tt) for tt in
+    // [u0, u1], the row's folded columns are the t range of that interval.
+    if (K.haveFold && s > 0.0) {
+        const double tL = K.u0 < 1.0 ? s * K.u0 / (1.0 - K.u0) : kInf;
+        if (tL < kInf) {
+            const double tH = K.u1 < 1.0 ? s * K.u1 / (1.0 - K.u1) : kInf;
+            const int64_t a2 = jFloor(tL * double(R.nc), R.nc) - 1;
+            const int64_t b2 = tH < kInf ? jCeil(tH * double(R.nc), R.nc) + 1 : R.nc;
+            if (!any) {
+                loJ = a2;
+                hiJ = b2;
+            } else {
+                loJ = std::min(loJ, a2);
+                hiJ = std::max(hiJ, b2);
+            }
+            any = true;
+        }
+    }
+    if (!any) return false;
+    jlo = std::max<int64_t>(0, loJ);
+    jhi = std::min<int64_t>(R.nc, hiJ);
+    return jlo <= jhi;
+}
+
+// Calls fn(SampleInfo) for every sample of triangle ti (in (i, j) order), following the
+// sampling rules of the header; fn returns false to stop. With rmin/rmax (a voxel box
+// [rmin, rmax)) only samples whose voxel lies in the box are reported. This is the reference
+// order of the samples; the block sampler (sampleTriangleBlock) evaluates the same expressions.
+template <class Fn>
+void forEachSample(const TriangleSoup& soup, const GroupCtx* gctx, uint32_t ti, double h,
+                   const int64_t* rmin, const int64_t* rmax, Fn&& fn) {
+    const SoupTriangle& T = soup.triangles[ti];
+    TriPrep R;
+    if (!prepTriangle(T, h, R)) return;
+    const GroupCtx& G = gctx[T.group];
+    RowClip K;
+    int64_t i0 = 0, i1 = R.nb;
+    if (!setupClip(R, rmin, rmax, K, i0, i1)) return;
+    const bool clip = rmin != nullptr;
 
     for (int64_t i = i0; i <= i1; ++i) {
-        const double s = double(i) / double(nb);
-        int64_t jlo = 0, jhi = nc;
-        if (clip) {
-            const V3 X0 = {A[0] + s * (B[0] - A[0]), A[1] + s * (B[1] - A[1]),
-                           A[2] + s * (B[2] - A[2])};
-            bool any = false;
-            int64_t loJ = 0, hiJ = -1;
-            double t0 = 0.0, t1 = 1.0 - s;
-            if (clipSegment(X0, D1, lo, hi, t0, t1)) {
-                any = true;
-                loJ = jFloor(t0 * double(nc), nc) - 1;
-                hiJ = jCeil(t1 * double(nc), nc) + 1;
-            }
-            // Folded samples need s > 0 (t <= 1 never folds at s = 0). With t = s tt / (1 - tt)
-            // for tt in [u0, u1], the row's folded columns are the t range of that interval.
-            if (haveFold && s > 0.0) {
-                const double tL = u0 < 1.0 ? s * u0 / (1.0 - u0) : kInf;
-                if (tL < kInf) {
-                    const double tH = u1 < 1.0 ? s * u1 / (1.0 - u1) : kInf;
-                    const int64_t a2 = jFloor(tL * double(nc), nc) - 1;
-                    const int64_t b2 = tH < kInf ? jCeil(tH * double(nc), nc) + 1 : nc;
-                    if (!any) {
-                        loJ = a2;
-                        hiJ = b2;
-                    } else {
-                        loJ = std::min(loJ, a2);
-                        hiJ = std::max(hiJ, b2);
-                    }
-                    any = true;
-                }
-            }
-            if (!any) continue;
-            jlo = std::max<int64_t>(0, loJ);
-            jhi = std::min<int64_t>(nc, hiJ);
-            if (jlo > jhi) continue;
-        }
+        const double s = double(i) / double(R.nb);
+        int64_t jlo = 0, jhi = R.nc;
+        if (!rowColumns(R, K, s, jlo, jhi)) continue;
         for (int64_t j = jlo; j <= jhi; ++j) {
-            const double t = double(j) / double(nc);
+            const double t = double(j) / double(R.nc);
             double ss = s, tt = t;
             if (s + t > 1.0) {
                 const double sum = s + t;
                 ss = s / sum;
                 tt = t / sum;
             }
-            V3 p = {A[0] + ss * (B[0] - A[0]) + tt * (C[0] - A[0]),
-                    A[1] + ss * (B[1] - A[1]) + tt * (C[1] - A[1]),
-                    A[2] + ss * (B[2] - A[2]) + tt * (C[2] - A[2])};
-            const double uu = uvA[0] + ss * (uvB[0] - uvA[0]) + tt * (uvC[0] - uvA[0]);
-            const double vv = uvA[1] + ss * (uvB[1] - uvA[1]) + tt * (uvC[1] - uvA[1]);
-            double col[4];
-            for (int q = 0; q < 4; ++q)
-                col[q] = colA[q] + ss * (colB[q] - colA[q]) + tt * (colC[q] - colA[q]);
+            V3 p = {R.A[0] + ss * R.dB[0] + tt * R.dC[0], R.A[1] + ss * R.dB[1] + tt * R.dC[1],
+                    R.A[2] + ss * R.dB[2] + tt * R.dC[2]};
             // Nudge toward the centroid: at most kNudge, and never past it.
-            const V3 d = v3sub(g, p);
+            const V3 d = v3sub(R.g, p);
             const double l = v3len(d);
             const double f = std::min(l, kNudge) / std::max(l, 1e-9);
             for (int c = 0; c < 3; ++c) p[c] += d[c] * f;
 
             SampleInfo info;
-            for (int c = 0; c < 3; ++c) info.vox[c] = int64_t(std::floor(p[c] - n[c] * kNudge));
+            for (int c = 0; c < 3; ++c) info.vox[c] = floorToInt(p[c] - R.nk[c]);
             if (clip) {
                 bool inside = true;
                 for (int c = 0; c < 3; ++c)
                     if (info.vox[c] < rmin[c] || info.vox[c] >= rmax[c]) inside = false;
                 if (!inside) continue;
             }
-            int a = 0;
-            for (int c = 1; c < 3; ++c)
-                if (std::fabs(n[c]) > std::fabs(n[a])) a = c;
-            const bool neg = n[a] < 0.0;
-            info.n = n;
-            info.face = 2 * a + (neg ? 1 : 0);
-            info.level = neg ? -p[a] : p[a];
+            // Texture coordinates and colour: only for samples that are reported.
+            const double uu = R.uvA[0] + ss * R.duvB[0] + tt * R.duvC[0];
+            const double vv = R.uvA[1] + ss * R.duvB[1] + tt * R.duvC[1];
+            double col[4];
+            for (int q = 0; q < 4; ++q) col[q] = R.colA[q] + ss * R.dcolB[q] + tt * R.dcolC[q];
+            info.n = R.n;
+            info.face = R.face;
+            info.level = R.faceNeg ? -p[size_t(R.faceAxis)] : p[size_t(R.faceAxis)];
             info.uu = uu;
             info.vv = vv;
             info.group = T.group;
             float alpha = 1.0f;
-            baseColour(G, uu, vv, col, info.base, alpha);
-            info.opaque = !G.cutout || alpha >= G.alphaCutoff;
+            shadeAtD(G, uu, vv, col, info.base, alpha);
+            info.opaque = !G.cutout || alpha >= G.cutoff;
             if (!fn(info)) return;
         }
     }
 }
 
-// Inside test of the projection (u, v) of triangle P for the point (cu, cv), with the edge rule
-// of the header (o = sign of the normal's a component).
-bool insideTri(const V3* P, int a, double cu, double cv, int o) {
+// The edges of a triangle's projection (u, v) of axis a, with the constants of the inside test
+// (header): canonical low end (lu, lv), the extents dU, dV of the canonical edge, the direction
+// du, dv = (e1 - e0) * o, and whether e0 is the canonical low end.
+struct ProjEdge {
+    double lu, lv, dU, dV, du, dv;
+    bool first;
+    bool tie; // the rule for a point exactly on the edge: dv < 0 or (dv == 0 and du > 0)
+};
+
+void projEdges(const V3* P, int a, double od, ProjEdge out[3]) {
     const int u = (a + 1) % 3, v = (a + 2) % 3;
-    const double od = double(o);
     for (int k = 0; k < 3; ++k) {
         const V3& e0 = P[k];
         const V3& e1 = P[(k + 1) % 3];
         const bool e0First = e0[u] < e1[u] || (e0[u] == e1[u] && e0[v] <= e1[v]);
         const V3& lo = e0First ? e0 : e1;
         const V3& hi = e0First ? e1 : e0;
-        const double E = (hi[u] - lo[u]) * (cv - lo[v]) - (hi[v] - lo[v]) * (cu - lo[u]);
-        const double e = e0First ? E : -E;
-        const double du = (e1[u] - e0[u]) * od;
-        const double dv = (e1[v] - e0[v]) * od;
-        const bool ok = e * od > 0.0 || (e == 0.0 && (dv < 0.0 || (dv == 0.0 && du > 0.0)));
-        if (!ok) return false;
+        out[k] = ProjEdge{lo[u], lo[v], hi[u] - lo[u], hi[v] - lo[v],
+                          (e1[u] - e0[u]) * od, (e1[v] - e0[v]) * od, e0First, false};
+        out[k].tie = out[k].dv < 0.0 || (out[k].dv == 0.0 && out[k].du > 0.0);
+    }
+}
+
+// Inside test of the point (cu, cv) of the projection, with the edge rule of the header, for a
+// column cu whose products dV * (cu - lu) are t2: E = dU * (cv - lv) - t2 is the header's E.
+inline bool insideColumn(const ProjEdge* ed, const double* t2, double od, double cv) {
+    for (int k = 0; k < 3; ++k) {
+        const ProjEdge& q = ed[k];
+        const double E = q.dU * (cv - q.lv) - t2[k];
+        const double e = q.first ? E : -E;
+        if (!(e * od > 0.0 || (e == 0.0 && q.tie))) return false;
     }
     return true;
 }
@@ -630,15 +787,62 @@ void buildIndex(Impl& I, const TriangleSoup& soup) {
     for (auto& b : I.bins) std::sort(b.begin(), b.end(), cmp);
 }
 
-// One sample inside a block's region.
-struct SampleRec {
-    uint32_t key = 0;  // region-local voxel key
-    uint32_t group = 0;
-    uint8_t face = 0;
-    bool opaque = false;
-    float base[3] = {0, 0, 0};
-    V3 n = {0, 0, 0};
-    double level = 0;
+// A recorded sample: an opaque sample of a voxel whose attributes are wanted. Sorted by slot
+// (voxel) in sample order, these are all the surface attribute pass reads.
+struct Rec {
+    uint32_t slot;  // the voxel's slot in this block
+    uint32_t tri;   // block-local triangle index (n and group come from there)
+    double level;
+    float base[3];
+    uint32_t face;
+};
+
+// Growable array of Rec without value-initialisation.
+struct RecBuf {
+    std::unique_ptr<Rec[]> p;
+    size_t n = 0, cap = 0;
+    void ensureExtra(size_t extra) {
+        if (n + extra > cap) grow(n + extra);
+    }
+    void grow(size_t need) {
+        const size_t nc = std::max(need, cap * 2 + 1024);
+        std::unique_ptr<Rec[]> q(new Rec[nc]);
+        if (n != 0) std::memcpy(q.get(), p.get(), n * sizeof(Rec));
+        p = std::move(q);
+        cap = nc;
+    }
+};
+
+// A voxel of the region that holds samples. key is the region-local voxel key, with kRecFlag set
+// when its attributes are wanted (it lies in the block and the window); tot and opq count all
+// its samples and its opaque ones; rc counts its recorded samples.
+struct Slot {
+    uint32_t key;
+    uint32_t tot, opq, rc;
+};
+constexpr uint32_t kRecFlag = 0x80000000u;
+constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+
+// Per-block data of a triangle that has recorded samples.
+struct BlockTri {
+    V3 n;
+    uint32_t group;
+};
+
+// A group's accumulators over the chosen samples of one voxel.
+struct GroupAcc {
+    uint32_t group;
+    uint32_t count;
+    double csum[3];
+};
+
+// The consecutive records of one triangle in a voxel, and their highest level.
+struct Run {
+    const Rec* b;
+    const Rec* e;
+    uint32_t tri;
+    uint32_t face;
+    double maxLevel;
 };
 
 // A line crossing (closed triangle, along the axis of its Lines set).
@@ -656,39 +860,480 @@ struct Lines {
     std::vector<int32_t> pref;   // pref[k] = sum over cr[0..k) of -o
 };
 
-// A surface voxel of this block: its region key and its slot (see computeBlock).
-struct SurfRec {
-    uint32_t key;
-    uint32_t slot;
-};
-
 constexpr size_t kRegionVol = size_t(kRegion) * size_t(kRegion) * size_t(kRegion);
 
+constexpr uint8_t kSurfaceBit = 1, kInteriorBit = 2, kCheckedBit = 4;
+
+// Per-chunk column batches (see runSegment): phase 1 computes the position of every sample of a
+// chunk with plain array loops (the compiler vectorises them: the operations are the IEEE
+// operations of the header, lane by lane, so the results equal the scalar evaluation).
+constexpr int kChunk = 128;
+
+struct Batch {
+    int32_t key[kChunk];                        // region-local voxel key of every sample
+    int32_t cls[kChunk];                        // 0: outside the region, 1: in it, 2: also recorded
+    double p0[kChunk], p1[kChunk], p2[kChunk];  // nudged position
+    double ss[kChunk], tt[kChunk];              // grid coordinates after folding
+    double uu[kChunk], vv[kChunk];
+    int32_t tx[kChunk], ty[kChunk], tix[kChunk]; // texel column, row, and byte offset
+    float cf[4][kChunk];                        // vertex colour (when it varies)
+};
+
 // Reused across the blocks of one voxelize call and across calls on the same thread (see
-// Voxelizer::voxelize). The per-voxel arrays are stamped with the block number instead of being
-// cleared.
+// Voxelizer::voxelize). The per-voxel arrays are reset through the lists of the voxels a block
+// touched; `dirty` marks a block that did not finish (an exception), which forces a full reset.
 struct Scratch {
     uint64_t owner = 0; // serial of the Impl the nearest cache belongs to
     NearestCache near;
-    std::vector<VoxelOut> sortTmp;   // the sort's second buffer
-    std::vector<size_t> sortCount;   // its counting-sort buckets
-    uint32_t stamp = 0;
-    std::vector<uint32_t> stampSlot, slotOf;  // per region voxel: slot of this block
-    std::vector<uint32_t> stampS;             // surface voxel of this block when == stamp
-    std::vector<uint32_t> stampI;             // kept interior voxel of this block when == stamp
-    std::vector<uint32_t> stampC;             // shell candidate already checked when == stamp
+    std::vector<std::vector<VoxelOut>> bout; // per block of a block row: its voxels, row by row
+    std::vector<std::vector<uint32_t>> brow; // per block: where each (z, y) row starts in bout
+    bool dirty = true;
+    std::vector<uint32_t> slotOf;    // per region voxel: its slot in this block, or kNoSlot
+    std::vector<uint8_t> vstate;     // per region voxel: kSurfaceBit | kInteriorBit | kCheckedBit
     std::vector<uint32_t> tris;
-    std::vector<SampleRec> samples;
-    std::vector<uint32_t> sampleSlot;
-    std::vector<uint32_t> slotKey, slotTotal, slotOpq;
-    std::vector<double> slotTop;              // 6 per slot: top level per face
-    std::vector<uint32_t> slotOff, slotIdx, pos;
-    std::vector<SurfRec> surf;
+    RecBuf recs, sorted;
+    Batch batch;
+    std::vector<Slot> slots;
+    std::vector<uint32_t> slotOff;
+    std::vector<BlockTri> btris;
+    std::vector<GroupAcc> gacc;
+    std::vector<Run> runs;
     std::vector<uint32_t> interior;
+    std::vector<uint32_t> checked;   // voxels marked kCheckedBit
     std::vector<Crossing> raw;
-    std::vector<std::pair<uint32_t, uint32_t>> gcount;
+    std::vector<uint32_t> pos;
     Lines lines[3];
+
+    void prepare() {
+        if (dirty || slotOf.size() != kRegionVol) {
+            slotOf.assign(kRegionVol, kNoSlot);
+            vstate.assign(kRegionVol, 0);
+        }
+        dirty = true;
+        slots.clear();
+        btris.clear();
+        interior.clear();
+        checked.clear();
+        recs.n = 0;
+        sorted.n = 0;
+    }
+    void finish() {
+        for (const Slot& s : slots) {
+            const uint32_t key = s.key & ~kRecFlag;
+            slotOf[key] = kNoSlot;
+            vstate[key] = 0;
+        }
+        for (uint32_t k : interior) vstate[k] = 0;
+        for (uint32_t k : checked) vstate[k] = 0;
+        dirty = false;
+    }
 };
+
+inline uint32_t keyOf(int64_t l0, int64_t l1, int64_t l2) {
+    return uint32_t((l2 * kRegion + l1) * kRegion + l0);
+}
+
+// Constants of one triangle's samples in one block, and of the row being sampled.
+struct SegCtx {
+    V3 A, dB, dC, g, nk;
+    double uvA[2], duvB[2], duvC[2];
+    double colA[4], dcolB[4], dcolC[4];
+    double ncd;
+    int faceAxis;
+    double levelSign;
+    int32_t R0[3];
+    int32_t recLo[3], recHi[3];
+    const GroupCtx* G;
+    bool cutout, colConst, constBase, textured;
+    float cf[4];
+    float baseK[3];
+    float alphaK;
+    uint32_t ltri;
+    uint32_t face;
+    Scratch* sc;
+    // The row: s = i / nb, and the parts of the unfolded sums that do not depend on t.
+    double s;
+    double X0[3];
+    double U0, V0;
+    double C0[4];
+};
+
+// The batch loops below are plain array loops meant for the compiler's vectoriser. GCC only
+// if-converts the selects of floating-point compares when told that no floating-point exception is
+// observed (no-trapping-math: results are unchanged, only speculation of the compares is allowed).
+// On x86-64 Linux they are also built for AVX2 (no FMA, so the results are the same IEEE
+// operations) and picked at load time.
+#if defined(__GNUC__) && !defined(__clang__)
+#define TV_VEC_OPT __attribute__((optimize("no-trapping-math")))
+#else
+#define TV_VEC_OPT
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__) && !defined(TV_VOXELIZE_NO_CLONES)
+#define TV_VEC_CLONES TV_VEC_OPT __attribute__((target_clones("avx2", "default")))
+#else
+#define TV_VEC_CLONES TV_VEC_OPT
+#endif
+
+// Phase 1: the position, voxel and level source of samples j0 .. j0 + n - 1 of the row.
+// Unfolded: ss = s, tt = t. Folded: (ss, tt) = (s, t) / (s + t). The nudge toward the centroid and
+// the voxel floor(p - nk) are those of the header (floor as a truncation corrected downwards).
+template <bool Folded>
+TV_VEC_CLONES void genPositions(const SegCtx& S, double j0, int n, Batch& B) {
+    const double s = S.s, ncd = S.ncd;
+    const double x0 = S.X0[0], x1 = S.X0[1], x2 = S.X0[2];
+    const double a0 = S.A[0], a1 = S.A[1], a2 = S.A[2];
+    const double b0 = S.dB[0], b1 = S.dB[1], b2 = S.dB[2];
+    const double c0 = S.dC[0], c1 = S.dC[1], c2 = S.dC[2];
+    const double g0 = S.g[0], g1 = S.g[1], g2 = S.g[2];
+    const double nk0 = S.nk[0], nk1 = S.nk[1], nk2 = S.nk[2];
+    const int32_t r0 = S.R0[0], r1 = S.R0[1], r2 = S.R0[2];
+    int32_t* __restrict okey = B.key;
+    int32_t* __restrict ocls = B.cls;
+    const uint32_t rlo0 = uint32_t(S.recLo[0]), rlo1 = uint32_t(S.recLo[1]), rlo2 = uint32_t(S.recLo[2]);
+    const uint32_t span0 = uint32_t(S.recHi[0]) - rlo0, span1 = uint32_t(S.recHi[1]) - rlo1,
+                   span2 = uint32_t(S.recHi[2]) - rlo2;
+    double* __restrict q0 = B.p0;
+    double* __restrict q1 = B.p1;
+    double* __restrict q2 = B.p2;
+    double* __restrict os = B.ss;
+    double* __restrict ot = B.tt;
+    for (int k = 0; k < n; ++k) {
+        const double t = (j0 + double(k)) / ncd;
+        double ss = s, tt = t;
+        double p0, p1, p2;
+        if constexpr (Folded) {
+            const double sum = s + t;
+            ss = s / sum;
+            tt = t / sum;
+            p0 = a0 + ss * b0 + tt * c0;
+            p1 = a1 + ss * b1 + tt * c1;
+            p2 = a2 + ss * b2 + tt * c2;
+        } else {
+            p0 = x0 + t * c0;
+            p1 = x1 + t * c1;
+            p2 = x2 + t * c2;
+        }
+        // Nudge toward the centroid: at most kNudge, and never past it.
+        const double d0 = g0 - p0, d1 = g1 - p1, d2 = g2 - p2;
+        const double l = std::sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+        const double m = kNudge < l ? kNudge : l;  // std::min(l, kNudge)
+        const double M = l < 1e-9 ? 1e-9 : l;      // std::max(l, 1e-9)
+        const double f = m / M;
+        p0 += d0 * f;
+        p1 += d1 * f;
+        p2 += d2 * f;
+        const double u0 = p0 - nk0, u1 = p1 - nk1, u2 = p2 - nk2;
+        int32_t i0 = int32_t(u0), i1 = int32_t(u1), i2 = int32_t(u2);
+        i0 -= (double(i0) > u0) ? 1 : 0;
+        i1 -= (double(i1) > u1) ? 1 : 0;
+        i2 -= (double(i2) > u2) ? 1 : 0;
+        const int32_t l0 = i0 - r0, l1 = i1 - r1, l2 = i2 - r2;
+        const int inReg = int(uint32_t(l0) < uint32_t(kRegion)) & int(uint32_t(l1) < uint32_t(kRegion)) &
+                          int(uint32_t(l2) < uint32_t(kRegion));
+        const int inRec = int(uint32_t(l0) - rlo0 <= span0) & int(uint32_t(l1) - rlo1 <= span1) &
+                          int(uint32_t(l2) - rlo2 <= span2);
+        ocls[k] = inReg + inRec;
+        // key = (l2 * kRegion + l1) * kRegion + l0, with kRegion = 66 = 64 + 2 (only read when in the region)
+        const int32_t m2 = (l2 << 6) + (l2 << 1) + l1;
+        okey[k] = (m2 << 6) + (m2 << 1) + l0;
+        q0[k] = p0;
+        q1[k] = p1;
+        q2[k] = p2;
+        os[k] = ss;
+        ot[k] = tt;
+    }
+}
+
+// The texture coordinates of the chunk from its (ss, tt): the header's (uvA + ss duvB) + tt duvC;
+// for unfolded samples uvA + s duvB is the row constant U0 / V0 (the same sum).
+template <bool Folded>
+TV_VEC_CLONES void genUV(const SegCtx& S, int n, Batch& B) {
+    const double u0 = S.U0, v0 = S.V0;
+    const double ua = S.uvA[0], va = S.uvA[1];
+    const double ub = S.duvB[0], vb = S.duvB[1];
+    const double uc = S.duvC[0], vc = S.duvC[1];
+    const double* __restrict ss = B.ss;
+    const double* __restrict tt = B.tt;
+    double* __restrict ou = B.uu;
+    double* __restrict ov = B.vv;
+    for (int k = 0; k < n; ++k) {
+        if constexpr (Folded) {
+            ou[k] = ua + ss[k] * ub + tt[k] * uc;
+            ov[k] = va + ss[k] * vb + tt[k] * vc;
+        } else {
+            ou[k] = u0 + tt[k] * uc;
+            ov[k] = v0 + tt[k] * vc;
+        }
+    }
+}
+
+// The vertex colour of the chunk, as floats (the header's colour interpolation, then float()).
+template <bool Folded>
+TV_VEC_CLONES void genColour(const SegCtx& S, int n, Batch& B) {
+    const double* __restrict ss = B.ss;
+    const double* __restrict tt = B.tt;
+    for (int q = 0; q < 4; ++q) {
+        const double ca = S.colA[q], cb = S.dcolB[q], cc = S.dcolC[q], c0 = S.C0[q];
+        float* __restrict out = B.cf[q];
+        for (int k = 0; k < n; ++k) {
+            if constexpr (Folded) out[k] = float(ca + ss[k] * cb + tt[k] * cc);
+            else out[k] = float(c0 + tt[k] * cc);
+        }
+    }
+}
+
+// The texel index along one axis for the texture coordinates in[0 .. n): wrapUv, then
+// int(wrapped * extent) clamped to extent - 1. Returns false when a coordinate is out of the range
+// the vector loop handles (|x| > 2^29, or NaN); the caller then redoes the chunk with wrapUv.
+template <GltfWrap Mode>
+TV_VEC_CLONES bool wrapIndex(const double* __restrict in, int n, double extent, int32_t last,
+                             int32_t* __restrict out) {
+    int bad = 0;
+    for (int k = 0; k < n; ++k) {
+        const double x0 = in[k];
+        const int inRange = int(std::fabs(x0) < 536870912.0);
+        bad |= inRange ^ 1;
+        const double x = inRange ? x0 : 0.0;
+        double f;
+        if constexpr (Mode == GltfWrap::Clamp) {
+            const double c = x > 1.0 ? 1.0 : x;
+            f = x > 0.0 ? c : 0.0;
+        } else if constexpr (Mode == GltfWrap::Mirror) {
+            const double y = x / 2.0;
+            const int32_t iy = int32_t(y);
+            const double dy = double(iy);
+            const double fl = dy > y ? dy - 1.0 : dy;
+            const double r = x - 2.0 * fl;
+            const double m = r > 1.0 ? 2.0 - r : r;
+            f = r >= 0.0 ? m : 0.0;
+        } else {
+            const int32_t ix = int32_t(x);
+            const double dx = double(ix);
+            const double fl = dx > x ? dx - 1.0 : dx;
+            const double r = x - fl;
+            f = ((r >= 0.0) & (r < 1.0)) ? r : 0.0;
+        }
+        const int32_t i = int32_t(f * extent);
+        out[k] = i > last ? last : i;
+    }
+    return bad == 0;
+}
+
+void wrapIndexMode(GltfWrap mode, const double* in, int n, double extent, int32_t last,
+                   int32_t* out, bool& ok) {
+    switch (mode) {
+    case GltfWrap::Clamp: ok = wrapIndex<GltfWrap::Clamp>(in, n, extent, last, out) && ok; break;
+    case GltfWrap::Mirror: ok = wrapIndex<GltfWrap::Mirror>(in, n, extent, last, out) && ok; break;
+    case GltfWrap::Repeat:
+    default: ok = wrapIndex<GltfWrap::Repeat>(in, n, extent, last, out) && ok; break;
+    }
+}
+
+// The byte offset of the texel for (u, v), by the scalar wrap functions (exact for any input).
+inline int64_t texOffsetSlow(const GroupCtx& g, double u, double v) {
+    const double uu = wrapUv(u, g.ws), vv = wrapUv(v, g.wt);
+    int64_t x = int64_t(uu * double(g.w));
+    int64_t y = int64_t(vv * double(g.h));
+    if (x > g.w - 1) x = g.w - 1;
+    if (y > g.h - 1) y = g.h - 1;
+    return (y * g.w + x) * 4;
+}
+
+// Texel byte offsets of the chunk (phase 1b).
+TV_VEC_CLONES void texCombine(const int32_t* __restrict tx, const int32_t* __restrict ty, int n,
+                              int32_t w, int32_t* __restrict out) {
+    for (int k = 0; k < n; ++k) out[k] = (ty[k] * w + tx[k]) * 4;
+}
+
+// The samples of one grid row (s = i / nb) for columns ja..jb, all unfolded (Folded false: s + t <=
+// 1, so ss = s and tt = t) or all folded, in chunks. Per chunk: (1) positions, voxels (vector
+// loops); (2) when colours are needed, the texel offsets and vertex colours (vector loops); (3)
+// per sample, in order: classify its voxel (outside the region: dropped; in the recorded range:
+// counted and recorded; else counted only), shade, and update the voxel's slot.
+template <bool Folded>
+void runSegment(const SegCtx& S, int64_t ja, int64_t jb) {
+    if (ja > jb) return;
+    Scratch& sc = *S.sc;
+    sc.recs.ensureExtra(size_t(jb - ja + 1));
+    Rec* w = sc.recs.p.get() + sc.recs.n;
+    uint32_t* const slotOf = sc.slotOf.data();
+    const bool needShade = S.cutout;
+    const GroupCtx& G = *S.G;
+    // Locals: the stores below cannot be assumed not to alias the context.
+    const bool cutout = S.cutout, constBase = S.constBase, textured = S.textured, colConst = S.colConst;
+    const bool huge = G.huge;
+    const uint8_t* const data = G.data;
+    const float* const lf0 = G.lf[0];
+    const float* const lf1 = G.lf[1];
+    const float* const lf2 = G.lf[2];
+    const float* const at = G.at;
+    const float cutoff = G.cutoff;
+    const float cfK[4] = {S.cf[0], S.cf[1], S.cf[2], S.cf[3]};
+    const float baseK[3] = {S.baseK[0], S.baseK[1], S.baseK[2]};
+    const float alphaK = S.alphaK;
+    const uint32_t ltri = S.ltri;
+    const uint32_t face = S.face;
+    static const uint8_t white[4] = {255, 255, 255, 255};
+    const bool wantTex = S.textured && !S.constBase;
+    const bool wantCol = !S.colConst && !S.constBase;
+    Batch& B = sc.batch;
+    const double* const levelArr = S.faceAxis == 0 ? B.p0 : (S.faceAxis == 1 ? B.p1 : B.p2);
+    const double sgn = S.levelSign;
+    for (int64_t jc = ja; jc <= jb; jc += kChunk) {
+        const int n = int(std::min<int64_t>(kChunk, jb - jc + 1));
+        genPositions<Folded>(S, double(jc), n, B);
+        if (wantTex) {
+            genUV<Folded>(S, n, B);
+            bool ok = true;
+            wrapIndexMode(G.ws, B.uu, n, double(G.w), int32_t(G.w - 1), B.tx, ok);
+            wrapIndexMode(G.wt, B.vv, n, double(G.h), int32_t(G.h - 1), B.ty, ok);
+            if (ok && !G.huge) texCombine(B.tx, B.ty, n, int32_t(G.w), B.tix);
+            else if (!G.huge)
+                for (int k = 0; k < n; ++k) B.tix[k] = int32_t(texOffsetSlow(G, B.uu[k], B.vv[k]));
+        }
+        if (wantCol) genColour<Folded>(S, n, B);
+        for (int k = 0; k < n; ++k) {
+            const int32_t cls = B.cls[k];
+            if (cls == 0) continue;
+            const bool isRec = cls == 2;
+            float base[3] = {0, 0, 0};
+            bool opaque = true;
+            if (isRec || needShade) {
+                if (constBase) {
+                    base[0] = baseK[0];
+                    base[1] = baseK[1];
+                    base[2] = baseK[2];
+                    opaque = !cutout || alphaK >= cutoff;
+                } else {
+                    const uint8_t* tex = !textured ? white
+                                         : (huge ? data + texOffsetSlow(G, B.uu[k], B.vv[k])
+                                                 : data + B.tix[k]);
+                    float c0f, c1f, c2f, c3f;
+                    if (colConst) {
+                        c0f = cfK[0];
+                        c1f = cfK[1];
+                        c2f = cfK[2];
+                        c3f = cfK[3];
+                    } else {
+                        c0f = B.cf[0][k];
+                        c1f = B.cf[1][k];
+                        c2f = B.cf[2][k];
+                        c3f = B.cf[3][k];
+                    }
+                    base[0] = lf0[tex[0]] * c0f;
+                    base[1] = lf1[tex[1]] * c1f;
+                    base[2] = lf2[tex[2]] * c2f;
+                    opaque = !cutout || at[tex[3]] * c3f >= cutoff;
+                }
+            }
+            const uint32_t key = uint32_t(B.key[k]);
+            uint32_t sl = slotOf[key];
+            if (sl == kNoSlot) {
+                sl = uint32_t(sc.slots.size());
+                slotOf[key] = sl;
+                sc.slots.push_back(Slot{key | (isRec ? kRecFlag : 0u), 0, 0, 0});
+            }
+            Slot& sp = sc.slots[sl];
+            ++sp.tot;
+            if (!opaque) continue;
+            ++sp.opq;
+            if (!isRec) continue;
+            ++sp.rc;
+            w->slot = sl;
+            w->tri = ltri;
+            w->level = sgn * levelArr[k];
+            w->base[0] = base[0];
+            w->base[1] = base[1];
+            w->base[2] = base[2];
+            w->face = face;
+            ++w;
+        }
+    }
+    sc.recs.n = size_t(w - sc.recs.p.get());
+}
+
+// Evaluates every sample of triangle ti whose voxel lies in the region [R0, R0 + kRegion): counts
+// them into their voxel's slot and records the opaque ones of the voxels in [recLo, recHi]
+// (region-local, inclusive). The expressions are those of forEachSample, with the sums that do not
+// depend on the column hoisted out of the column loop.
+void sampleTriangleBlock(const Impl& I, uint32_t ti, const int64_t R0[3], const int64_t R1[3],
+                         const int64_t recLo[3], const int64_t recHi[3], Scratch& sc) {
+    const SoupTriangle& T = I.soup->triangles[ti];
+    TriPrep R;
+    if (!prepTriangle(T, I.settings.sampleSpacing, R)) return;
+    RowClip K;
+    int64_t i0 = 0, i1 = R.nb;
+    if (!setupClip(R, R0, R1, K, i0, i1)) return;
+
+    SegCtx S;
+    S.A = R.A;
+    S.dB = R.dB;
+    S.dC = R.dC;
+    S.g = R.g;
+    S.nk = R.nk;
+    for (int q = 0; q < 2; ++q) {
+        S.uvA[q] = R.uvA[q];
+        S.duvB[q] = R.duvB[q];
+        S.duvC[q] = R.duvC[q];
+    }
+    for (int q = 0; q < 4; ++q) {
+        S.colA[q] = R.colA[q];
+        S.dcolB[q] = R.dcolB[q];
+        S.dcolC[q] = R.dcolC[q];
+    }
+    S.ncd = double(R.nc);
+    S.faceAxis = R.faceAxis;
+    S.levelSign = R.faceNeg ? -1.0 : 1.0;
+    for (int c = 0; c < 3; ++c) {
+        S.R0[c] = int32_t(R0[c]);
+        S.recLo[c] = int32_t(recLo[c]);
+        S.recHi[c] = int32_t(recHi[c]);
+    }
+    S.G = &I.gctx[T.group];
+    S.cutout = S.G->cutout;
+    S.textured = S.G->data != nullptr;
+    // A vertex colour equal at all three corners interpolates to colA + 0 + 0 (ss and tt are
+    // finite and non-negative, the differences exactly 0), whatever the sample.
+    S.colConst = R.colConst;
+    for (int q = 0; q < 4; ++q) S.cf[q] = float((R.colA[q] + 0.0) + 0.0);
+    S.constBase = false;
+    S.baseK[0] = S.baseK[1] = S.baseK[2] = 0.0f;
+    S.alphaK = 1.0f;
+    if (S.colConst && !S.textured) {
+        // No texture: the colour is the same for every sample.
+        S.constBase = true;
+        for (int c = 0; c < 3; ++c) S.baseK[c] = S.G->lf[c][255] * S.cf[c];
+        S.alphaK = S.G->at[255] * S.cf[3];
+    }
+    S.face = uint32_t(R.face);
+    S.sc = &sc;
+    S.ltri = uint32_t(sc.btris.size());
+    sc.btris.push_back(BlockTri{R.n, T.group});
+    const size_t recStart = sc.recs.n;
+
+    for (int64_t i = i0; i <= i1; ++i) {
+        const double s = double(i) / double(R.nb);
+        int64_t jlo = 0, jhi = R.nc;
+        if (!rowColumns(R, K, s, jlo, jhi)) continue;
+        // The columns with s + t > 1 (folded) are a suffix: t = j / nc is non-decreasing in j, and
+        // so is the rounded sum.
+        int64_t jf = R.nc + 1;
+        if (s > 0.0) {
+            jf = std::clamp<int64_t>(int64_t((1.0 - s) * S.ncd), 0, R.nc + 1);
+            while (jf > 0 && s + double(jf - 1) / S.ncd > 1.0) --jf;
+            while (jf <= R.nc && !(s + double(jf) / S.ncd > 1.0)) ++jf;
+        }
+        S.s = s;
+        for (int c = 0; c < 3; ++c) S.X0[c] = R.A[c] + s * R.dB[c];
+        S.U0 = R.uvA[0] + s * R.duvB[0];
+        S.V0 = R.uvA[1] + s * R.duvB[1];
+        for (int q = 0; q < 4; ++q) S.C0[q] = R.colA[q] + s * R.dcolB[q];
+        runSegment<false>(S, jlo, std::min(jhi, jf - 1));
+        runSegment<true>(S, std::max(jlo, jf), jhi);
+    }
+    if (sc.recs.n == recStart) sc.btris.pop_back();
+}
+
 
 // Builds the sorted crossing list of axis a for the region's lines.
 void buildLines(const Impl& I, int a, const int64_t R0[3], Scratch& sc) {
@@ -712,16 +1357,23 @@ void buildLines(const Impl& I, int a, const int64_t R0[3], Scratch& sc) {
             mnv = std::min(mnv, P[k][v]);
             mxv = std::max(mxv, P[k][v]);
         }
-        const int64_t ul = std::max<int64_t>(0, int64_t(std::floor(mnu - 0.5)) - R0[u] - 1);
-        const int64_t uh = std::min<int64_t>(kRegion - 1, int64_t(std::floor(mxu - 0.5)) - R0[u] + 1);
-        const int64_t vl = std::max<int64_t>(0, int64_t(std::floor(mnv - 0.5)) - R0[v] - 1);
-        const int64_t vh = std::min<int64_t>(kRegion - 1, int64_t(std::floor(mxv - 0.5)) - R0[v] + 1);
+        const int64_t ul = std::max<int64_t>(0, floorToInt(mnu - 0.5) - R0[u] - 1);
+        const int64_t uh = std::min<int64_t>(kRegion - 1, floorToInt(mxu - 0.5) - R0[u] + 1);
+        const int64_t vl = std::max<int64_t>(0, floorToInt(mnv - 0.5) - R0[v] - 1);
+        const int64_t vh = std::min<int64_t>(kRegion - 1, floorToInt(mxv - 0.5) - R0[v] + 1);
+        ProjEdge ed[3];
+        projEdges(P, a, double(o), ed);
+        const double od = double(o);
         for (int64_t uu = ul; uu <= uh; ++uu) {
             const double cu = double(R0[u] + uu) + 0.5;
+            // The parts of the tests and of the crossing position that only depend on the column.
+            const double t2[3] = {ed[0].dV * (cu - ed[0].lu), ed[1].dV * (cu - ed[1].lu),
+                                  ed[2].dV * (cu - ed[2].lu)};
+            const double nu = n[u] * (cu - P[0][u]);
             for (int64_t vv = vl; vv <= vh; ++vv) {
                 const double cv = double(R0[v] + vv) + 0.5;
-                if (!insideTri(P, a, cu, cv, o)) continue;
-                const double x = P[0][a] - (n[u] * (cu - P[0][u]) + n[v] * (cv - P[0][v])) / na;
+                if (!insideColumn(ed, t2, od, cv)) continue;
+                const double x = P[0][a] - (nu + n[v] * (cv - P[0][v])) / na;
                 sc.raw.push_back(Crossing{x, ti, o, uint32_t(uu * kRegion + vv)});
             }
         }
@@ -761,14 +1413,6 @@ int32_t windingAt(const Lines& X, uint32_t s, uint32_t e, double c) {
     return X.pref[idx] - X.pref[s];
 }
 
-inline uint32_t keyOf(int64_t l0, int64_t l1, int64_t l2) {
-    return uint32_t((l2 * kRegion + l1) * kRegion + l0);
-}
-inline void decodeKey(uint32_t key, int64_t L[3]) {
-    L[0] = key % kRegion;
-    L[1] = (key / kRegion) % kRegion;
-    L[2] = key / kRegionArea;
-}
 inline uint32_t lineOf(int a, const int64_t L[3]) {
     return uint32_t(L[(a + 1) % 3] * kRegion + L[(a + 2) % 3]);
 }
@@ -781,95 +1425,59 @@ int64_t clampLocal(double d) {
 // Computes the voxels of the block with region origin R0 (the block is [R0 + 1, R0 + 65)) that
 // fall in the window [W0, W1), appending them to out (unsorted).
 //
-// Per block: (1) every sample landing in the region, grouped by voxel into slots (stable, so
-// the samples of a slot stay in (triangle, i, j) order); (2) a voxel is a surface voxel by its
-// slot's counts; (3) the crossings of the three axes through the region's lines; (4) interior
-// voxels (kept inside voxels); (5) attributes of the block's surface and interior voxels.
-void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const int64_t W1[3],
-                  Scratch& sc, std::vector<VoxelOut>& out) {
+// Per block: (1) every sample landing in the region, counted into its voxel's slot, and recorded
+// when its voxel's attributes are wanted; (2) a voxel is a surface voxel by its slot's counts, the
+// records are grouped by slot (stable, so a slot's samples stay in (triangle, i, j) order); (3) the
+// crossings of the three axes through the region's lines; (4) interior voxels (kept inside
+// voxels); (5) attributes of the block's surface and interior voxels.
+void computeBlockBody(const Impl& I, const int64_t R0[3], const int64_t W0[3], const int64_t W1[3],
+                      Scratch& sc, std::vector<VoxelOut>& out, std::vector<uint32_t>& rows) {
     const TriangleSoup& soup = *I.soup;
     const VoxelizeSettings& S = I.settings;
     const int64_t R1[3] = {R0[0] + kRegion, R0[1] + kRegion, R0[2] + kRegion};
-    if (sc.stampS.size() != kRegionVol) {
-        sc.stampSlot.assign(kRegionVol, 0);
-        sc.slotOf.assign(kRegionVol, 0);
-        sc.stampS.assign(kRegionVol, 0);
-        sc.stampI.assign(kRegionVol, 0);
-        sc.stampC.assign(kRegionVol, 0);
+    // Region-local voxels whose attributes are wanted: the block's voxels inside the window.
+    int64_t recLo[3], recHi[3];
+    for (int c = 0; c < 3; ++c) {
+        recLo[c] = std::max<int64_t>(1, W0[c] - R0[c]);
+        recHi[c] = std::min<int64_t>(kBlock, W1[c] - 1 - R0[c]);
     }
-    if (sc.stamp == UINT32_MAX) { // wrap: forget every stamp before reusing the numbers
-        for (auto* v : {&sc.stampSlot, &sc.stampS, &sc.stampI, &sc.stampC})
-            std::fill(v->begin(), v->end(), 0u);
-        sc.stamp = 0;
-    }
-    const uint32_t stamp = ++sc.stamp;
 
     // 1. Samples landing in the region.
     sc.tris.clear();
     gather3(I.grid, R0[0] - 1, R1[0] + 1, R0[1] - 1, R1[1] + 1, R0[2] - 1, R1[2] + 1, sc.tris);
     sortUnique(sc.tris);
-    sc.samples.clear();
-    for (uint32_t ti : sc.tris) {
-        forEachSample(soup, ti, S.sampleSpacing, R0, R1, [&](const SampleInfo& s) {
-            SampleRec r;
-            r.key = keyOf(s.vox[0] - R0[0], s.vox[1] - R0[1], s.vox[2] - R0[2]);
-            r.group = s.group;
-            r.face = uint8_t(s.face);
-            r.opaque = s.opaque;
-            r.level = s.level;
-            r.n = s.n;
-            for (int c = 0; c < 3; ++c) r.base[c] = s.base[c];
-            sc.samples.push_back(r);
-            return true;
-        });
-    }
+    for (uint32_t ti : sc.tris) sampleTriangleBlock(I, ti, R0, R1, recLo, recHi, sc);
 
-    // 2. Slots: one per voxel holding samples, with its counts and top levels per face.
-    const size_t ns = sc.samples.size();
-    sc.slotKey.clear();
-    sc.slotTotal.clear();
-    sc.slotOpq.clear();
-    sc.slotTop.clear();
-    sc.sampleSlot.resize(ns);
-    for (size_t i = 0; i < ns; ++i) {
-        const SampleRec& s = sc.samples[i];
-        if (sc.stampSlot[s.key] != stamp) {
-            sc.stampSlot[s.key] = stamp;
-            sc.slotOf[s.key] = uint32_t(sc.slotKey.size());
-            sc.slotKey.push_back(s.key);
-            sc.slotTotal.push_back(0);
-            sc.slotOpq.push_back(0);
-            sc.slotTop.insert(sc.slotTop.end(), 6, -kInf);
-        }
-        const uint32_t sl = sc.slotOf[s.key];
-        sc.sampleSlot[i] = sl;
-        ++sc.slotTotal[sl];
-        if (s.opaque) {
-            ++sc.slotOpq[sl];
-            double& t = sc.slotTop[size_t(sl) * 6 + size_t(s.face)];
-            t = std::max(t, s.level);
-        }
-    }
-    const size_t nslots = sc.slotKey.size();
-    sc.surf.clear();
+    // 2. Surface voxels: opaque >= 1 and opaque >= cutoutCoverage * total.
+    const size_t nslots = sc.slots.size();
+    size_t nSurfRec = 0;
     for (size_t sl = 0; sl < nslots; ++sl) {
-        const uint32_t opq = sc.slotOpq[sl];
-        if (opq >= 1 && double(opq) >= S.cutoutCoverage * double(sc.slotTotal[sl])) {
-            sc.surf.push_back(SurfRec{sc.slotKey[sl], uint32_t(sl)});
-            sc.stampS[sc.slotKey[sl]] = stamp;
+        const Slot& sp = sc.slots[sl];
+        if (sp.opq >= 1 && double(sp.opq) >= S.cutoutCoverage * double(sp.tot)) {
+            sc.vstate[sp.key & ~kRecFlag] |= kSurfaceBit;
+            if (sp.key & kRecFlag) ++nSurfRec;
         }
     }
-    // Samples grouped by slot, in sample order inside each slot (counting sort, stable).
-    sc.slotOff.assign(nslots + 1, 0);
-    for (size_t i = 0; i < ns; ++i) ++sc.slotOff[sc.sampleSlot[i] + 1];
-    for (size_t sl = 0; sl < nslots; ++sl) sc.slotOff[sl + 1] += sc.slotOff[sl];
-    sc.pos.assign(sc.slotOff.begin(), sc.slotOff.end() - 1);
-    sc.slotIdx.resize(ns);
-    for (size_t i = 0; i < ns; ++i) sc.slotIdx[sc.pos[sc.sampleSlot[i]]++] = uint32_t(i);
+    // Records grouped by slot, in sample order inside each slot (counting sort, stable).
+    if (nSurfRec != 0) {
+        sc.slotOff.resize(nslots);
+        uint32_t acc = 0;
+        for (size_t sl = 0; sl < nslots; ++sl) {
+            sc.slotOff[sl] = acc;
+            acc += sc.slots[sl].rc;
+        }
+        sc.sorted.n = 0;
+        sc.sorted.ensureExtra(sc.recs.n);
+        const Rec* src = sc.recs.p.get();
+        Rec* dst = sc.sorted.p.get();
+        uint32_t* off = sc.slotOff.data();
+        for (size_t i = 0; i < sc.recs.n; ++i) dst[off[src[i].slot]++] = src[i];
+        sc.sorted.n = sc.recs.n;
+    }
 
     // 3. Line crossings: only the axes the interior test reads (none for Fill::Shell; the x line
     //    alone for shellDepth 0).
-    bool any = ns > 0;
+    bool any = nslots > 0;
     if (S.fill == Fill::Solid) {
         for (int a = 0; a < 3; ++a) {
             if (a != 0 && S.shellDepth <= 0.0) continue;
@@ -884,7 +1492,7 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
     //    otherwise a voxel is kept when some crossing on one of its axis lines is within
     //    shellDepth of its centre (the header's min over the three distances). Surface voxels
     //    may be listed; they are skipped on output and count as solid.
-    sc.interior.clear();
+    uint8_t* const vstate = sc.vstate.data();
     if (S.fill == Fill::Solid && S.shellDepth <= 0.0) {
         // Every inside voxel: spans (x_m, x_{m+1}] of each x-line with W != 0.
         for (uint32_t l = 0; l < uint32_t(kRegionArea); ++l) {
@@ -895,14 +1503,14 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
                 const double xm = X0.cr[m].x;
                 const double xn = m + 1 < e ? X0.cr[m + 1].x : kInf;
                 const double base = double(R0[0]) + 0.5;
-                const int64_t k0 = clampLocal(std::floor(xm - base) - 1);
-                const int64_t k1 = xn < kInf ? clampLocal(std::ceil(xn - base) + 1) : kRegion - 1;
+                const int64_t k0 = clampLocal(floorD(xm - base) - 1);
+                const int64_t k1 = xn < kInf ? clampLocal(ceilD(xn - base) + 1) : kRegion - 1;
                 for (int64_t k = k0; k <= k1; ++k) {
                     const double c = base + double(k);
                     if (!(c > xm && c <= xn)) continue;
                     const uint32_t key = keyOf(k, l / kRegion, l % kRegion);
-                    if (sc.stampI[key] == stamp) continue;
-                    sc.stampI[key] = stamp;
+                    if (vstate[key] & kInteriorBit) continue;
+                    vstate[key] |= kInteriorBit;
                     sc.interior.push_back(key);
                 }
             }
@@ -914,31 +1522,35 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
             const Lines& X = sc.lines[a];
             for (uint32_t l = 0; l < uint32_t(kRegionArea); ++l) {
                 const uint32_t s = X.start[l], e = X.start[l + 1];
+                if (s == e) continue;
+                const int64_t lu = l / kRegion, lv = l % kRegion;
                 for (uint32_t m = s; m < e; ++m) {
                     const double x = X.cr[m].x;
                     const double base = x - double(R0[a]) - 0.5;
                     // Crossings whose shell range misses the region contribute nothing.
-                    if (std::ceil(base + depth) + 1.0 < 0.0 ||
-                        std::floor(base - depth) - 1.0 > double(kRegion - 1))
-                        continue;
-                    const int64_t k0 = clampLocal(std::floor(base - depth) - 1);
-                    const int64_t k1 = clampLocal(std::ceil(base + depth) + 1);
+                    const double kLo = floorD(base - depth) - 1.0;
+                    const double kHi = ceilD(base + depth) + 1.0;
+                    if (kHi < 0.0 || kLo > double(kRegion - 1)) continue;
+                    const int64_t k0 = clampLocal(kLo);
+                    const int64_t k1 = clampLocal(kHi);
                     for (int64_t k = k0; k <= k1; ++k) {
                         // The exact header test for this axis: |x_a - c_a| <= shellDepth.
                         const double c = double(R0[a] + k) + 0.5;
                         if (!(std::fabs(x - c) <= depth)) continue;
                         int64_t L[3];
                         L[a] = k;
-                        L[u] = l / kRegion;
-                        L[v] = l % kRegion;
+                        L[u] = lu;
+                        L[v] = lv;
                         const uint32_t key = keyOf(L[0], L[1], L[2]);
-                        if (sc.stampC[key] == stamp) continue; // checked (other axis or crossing)
-                        sc.stampC[key] = stamp;
-                        if (sc.stampS[key] == stamp) continue; // surface voxel
+                        const uint8_t st = vstate[key];
+                        if (st & kCheckedBit) continue; // checked (other axis or crossing)
+                        vstate[key] = uint8_t(st | kCheckedBit);
+                        sc.checked.push_back(key);
+                        if (st & kSurfaceBit) continue; // surface voxel
                         const double c0 = double(R0[0] + L[0]) + 0.5;
                         const uint32_t l0 = lineOf(0, L);
                         if (windingAt(X0, X0.start[l0], X0.start[l0 + 1], c0) == 0) continue;
-                        sc.stampI[key] = stamp;
+                        vstate[key] |= kInteriorBit;
                         sc.interior.push_back(key);
                     }
                 }
@@ -948,77 +1560,92 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
 
     // Solid test of a region voxel: surface, or kept interior.
     auto isSolid = [&](int64_t key) {
-        const uint32_t k = uint32_t(key);
-        return sc.stampS[k] == stamp || sc.stampI[k] == stamp;
+        return (vstate[uint32_t(key)] & (kSurfaceBit | kInteriorBit)) != 0;
     };
 
     // 5. Output ------------------------------------------------------------------------------
-    auto inWindow = [&](const int64_t L[3]) {
-        for (int q = 0; q < 3; ++q) {
-            const int64_t p = R0[q] + L[q];
-            if (p < W0[q] || p >= W1[q]) return false;
+    auto surfaceVoxel = [&](uint32_t sl) -> voxel::VoxelAttr {
+        const Slot& sp = sc.slots[sl];
+        const uint32_t key = sp.key & ~kRecFlag;
+        const Rec* const r0 = sc.sorted.p.get() + (sc.slotOff[sl] - sp.rc);
+        const Rec* const r1 = r0 + sp.rc;
+        // The samples of one triangle are consecutive in a slot (samples are generated triangle by
+        // triangle), and a triangle has one face: a run shares its face, group and normal.
+        sc.runs.clear();
+        double top[6] = {-kInf, -kInf, -kInf, -kInf, -kInf, -kInf};
+        for (const Rec* r = r0; r != r1;) {
+            const uint32_t tri = r->tri;
+            double mx = r->level;
+            const Rec* e = r + 1;
+            for (; e != r1 && e->tri == tri; ++e) mx = std::max(mx, e->level);
+            sc.runs.push_back(Run{r, e, tri, r->face, mx});
+            top[r->face] = std::max(top[r->face], mx);
+            r = e;
         }
-        return true;
-    };
-    auto inBlock = [](uint32_t key) {
-        int64_t L[3];
-        decodeKey(key, L);
-        for (int q = 0; q < 3; ++q)
-            if (L[q] < 1 || L[q] > kBlock) return false;
-        return true;
-    };
-
-    auto surfaceVoxel = [&](const SurfRec& sr) -> voxel::VoxelAttr {
-        const size_t sl = sr.slot;
-        const double* top = &sc.slotTop[sl * 6];
+        // The outermost layer of each face, and which faces look out to an empty voxel.
+        double thr[6];
+        for (int f = 0; f < 6; ++f) thr[f] = top[f] - kOutermostLayer;
         const int64_t stride[3] = {1, kRegion, kRegionArea};
         bool open[6];
         for (int f = 0; f < 6; ++f) {
             const int64_t st = stride[f / 2];
-            open[f] = !isSolid(int64_t(sr.key) + ((f & 1) ? -st : st));
+            open[f] = !isSolid(int64_t(key) + ((f & 1) ? -st : st));
         }
-        auto outer = [&](const SampleRec& s) {
-            return s.opaque && s.level >= top[s.face] - kOutermostLayer;
-        };
-        const uint32_t q0 = sc.slotOff[sl], q1 = sc.slotOff[sl + 1];
+        // The outermost samples of the open faces; if there are none, of all faces: a run has an
+        // outermost sample iff its highest level reaches the threshold.
         bool useOpen = false;
-        for (uint32_t q = q0; q < q1; ++q) {
-            const SampleRec& s = sc.samples[sc.slotIdx[q]];
-            if (outer(s) && open[s.face]) useOpen = true;
-        }
-        auto chosen = [&](const SampleRec& s) {
-            return outer(s) && (!useOpen || open[s.face]);
-        };
-        sc.gcount.clear();
-        for (uint32_t q = q0; q < q1; ++q) {
-            const SampleRec& s = sc.samples[sc.slotIdx[q]];
-            if (!chosen(s)) continue;
-            auto it = std::find_if(sc.gcount.begin(), sc.gcount.end(),
-                                   [&](const auto& pr) { return pr.first == s.group; });
-            if (it == sc.gcount.end()) sc.gcount.emplace_back(s.group, 1u);
-            else ++it->second;
-        }
-        uint32_t best = 0, bestCount = 0;
-        for (const auto& pr : sc.gcount)
-            if (pr.second > bestCount || (pr.second == bestCount && pr.first < best)) {
-                best = pr.first;
-                bestCount = pr.second;
-            }
-        double csum[3] = {0, 0, 0};
-        size_t cnt = 0;
+        for (const Run& run : sc.runs)
+            if (open[run.face] && run.maxLevel >= thr[run.face]) useOpen = true;
+        sc.gacc.clear();
         V3 nsum = {0, 0, 0};
-        for (uint32_t q = q0; q < q1; ++q) {
-            const SampleRec& s = sc.samples[sc.slotIdx[q]];
-            if (!chosen(s)) continue;
-            for (int c = 0; c < 3; ++c) nsum[c] += s.n[c];
-            if (s.group == best) {
-                for (int c = 0; c < 3; ++c) csum[c] += double(s.base[c]);
-                ++cnt;
+        double nx = 0.0, ny = 0.0, nz = 0.0;
+        for (const Run& run : sc.runs) {
+            if (useOpen && !open[run.face]) continue;
+            const double th = thr[run.face];
+            if (!(run.maxLevel >= th)) continue;
+            const BlockTri& bt = sc.btris[run.tri];
+            GroupAcc* cur = nullptr;
+            for (GroupAcc& ga : sc.gacc)
+                if (ga.group == bt.group) {
+                    cur = &ga;
+                    break;
+                }
+            if (cur == nullptr) {
+                sc.gacc.push_back(GroupAcc{bt.group, 0, {0, 0, 0}});
+                cur = &sc.gacc.back();
             }
+            const double bn0 = bt.n[0], bn1 = bt.n[1], bn2 = bt.n[2];
+            uint32_t count = 0;
+            double c0 = cur->csum[0], c1 = cur->csum[1], c2 = cur->csum[2];
+            for (const Rec* r = run.b; r != run.e; ++r) {
+                if (!(r->level >= th)) continue;
+                nx += bn0;
+                ny += bn1;
+                nz += bn2;
+                ++count;
+                c0 += double(r->base[0]);
+                c1 += double(r->base[1]);
+                c2 += double(r->base[2]);
+            }
+            cur->count += count;
+            cur->csum[0] = c0;
+            cur->csum[1] = c1;
+            cur->csum[2] = c2;
         }
-        const Rgb8 srgb{linearToSrgb8Fast(float(csum[0] / double(cnt))),
-                        linearToSrgb8Fast(float(csum[1] / double(cnt))),
-                        linearToSrgb8Fast(float(csum[2] / double(cnt)))};
+        nsum = {nx, ny, nz};
+        // The group with the most chosen samples (ties: the lowest group index).
+        const GroupAcc* bestAcc = nullptr;
+        uint32_t best = 0, bestCount = 0;
+        for (const GroupAcc& ga : sc.gacc)
+            if (ga.count > bestCount || (ga.count == bestCount && ga.group < best)) {
+                best = ga.group;
+                bestCount = ga.count;
+                bestAcc = &ga;
+            }
+        const double cnt = double(bestCount);
+        const Rgb8 srgb{linearToSrgb8Fast(float(bestAcc->csum[0] / cnt)),
+                        linearToSrgb8Fast(float(bestAcc->csum[1] / cnt)),
+                        linearToSrgb8Fast(float(bestAcc->csum[2] / cnt))};
         const uint32_t idx = nearestCached(sc.near, I, best, srgb);
         voxel::VoxelAttr attr;
         attr.material = soup.groups[best].palette[idx].material;
@@ -1033,23 +1660,20 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
     };
 
     // An interior voxel's attribute depends only on its x-line and its chosen crossing (the line
-    // fixes the centre (cu, cv) and the crossing fixes the triangle), so the last attribute is
-    // reused while consecutive voxels choose the same crossing; the output walks each line's
-    // voxels together, so these runs are long.
+    // fixes the centre (cu, cv) and the crossing fixes the triangle), so the attribute is reused
+    // while consecutive voxels of a row choose the same crossing.
     struct InteriorMemo {
         bool valid = false;
-        uint32_t line = 0, chosen = 0;
+        uint32_t chosen = 0;
         voxel::VoxelAttr attr{};
     };
-    auto interiorVoxel = [&](uint32_t key, InteriorMemo& memo) -> voxel::VoxelAttr {
-        int64_t L[3];
-        decodeKey(key, L);
-        const uint32_t l0 = lineOf(0, L);
-        const uint32_t s = X0.start[l0], e = X0.start[l0 + 1];
-        const double c0 = double(R0[0] + L[0]) + 0.5;
-        const double cu = double(R0[1] + L[1]) + 0.5;
-        const double cv = double(R0[2] + L[2]) + 0.5;
-        const uint32_t idx = firstAtOrAfter(X0.cr, s, e, c0);
+    // The interior voxel at region-local (lx, ly, lz) of the row whose x-line crossings are
+    // [s, e); `idx` is the first crossing at or after the previous voxel's centre (monotone along
+    // the row).
+    auto interiorVoxel = [&](int64_t lx, int64_t ly, int64_t lz, uint32_t s, uint32_t e,
+                             uint32_t& idx, InteriorMemo& memo) -> voxel::VoxelAttr {
+        const double c0 = double(R0[0] + lx) + 0.5;
+        while (idx < e && X0.cr[idx].x < c0) ++idx;
         // Nearest crossing: the last one below c0 or the first one at or above it (ties: the
         // smaller x, then the lower triangle index, which the sort order gives).
         uint32_t chosen = idx;
@@ -1057,7 +1681,9 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
             chosen = idx - 1;
             while (chosen > s && X0.cr[chosen - 1].x == X0.cr[idx - 1].x) --chosen;
         }
-        if (memo.valid && memo.line == l0 && memo.chosen == chosen) return memo.attr;
+        if (memo.valid && memo.chosen == chosen) return memo.attr;
+        const double cu = double(R0[1] + ly) + 0.5;
+        const double cv = double(R0[2] + lz) + 0.5;
         const Crossing& cc = X0.cr[chosen];
         const SoupTriangle& T = soup.triangles[cc.tri];
         double w[3];
@@ -1070,37 +1696,74 @@ void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const
         }
         float base[3];
         float alpha = 1.0f;
-        baseColour(soup.groups[T.group], uu, vv, col, base, alpha);
+        shadeAtD(I.gctx[T.group], uu, vv, col, base, alpha);
         const Rgb8 srgb{linearToSrgb8Fast(base[0]), linearToSrgb8Fast(base[1]), linearToSrgb8Fast(base[2])};
         const uint32_t pi = nearestCached(sc.near, I, T.group, srgb);
         voxel::VoxelAttr attr;
         attr.material = soup.groups[T.group].palette[pi].material;
         attr.normal = 0;
-        memo = InteriorMemo{true, l0, chosen, attr};
+        memo = InteriorMemo{true, chosen, attr};
         return attr;
     };
 
-    for (const SurfRec& sr : sc.surf) {
-        if (!inBlock(sr.key)) continue;
-        int64_t L[3];
-        decodeKey(sr.key, L);
-        if (!inWindow(L)) continue;
-        VoxelOut o;
-        o.p = ivec3(int32_t(R0[0] + L[0]), int32_t(R0[1] + L[1]), int32_t(R0[2] + L[2]));
-        o.attr = surfaceVoxel(sr);
-        out.push_back(o);
-    }
-    InteriorMemo memo;
-    for (uint32_t key : sc.interior) {
-        if (!inBlock(key) || sc.stampS[key] == stamp) continue;
-        int64_t L[3];
-        decodeKey(key, L);
-        if (!inWindow(L)) continue;
-        VoxelOut o;
-        o.p = ivec3(int32_t(R0[0] + L[0]), int32_t(R0[1] + L[1]), int32_t(R0[2] + L[2]));
-        o.attr = interiorVoxel(key, memo);
-        out.push_back(o);
-    }
+    // Rows of the block's voxels in the window, in (z, y, x) order: a surface voxel (its slot is
+    // recorded: it lies in the window), or a kept interior voxel that is not a surface voxel.
+    const bool anyInterior = !sc.interior.empty();
+    const size_t outBase = out.size();
+    size_t rowIdx = 0;
+    for (int64_t lz = recLo[2]; lz <= recHi[2]; ++lz)
+        for (int64_t ly = recLo[1]; ly <= recHi[1]; ++ly) {
+            rows[rowIdx++] = uint32_t(out.size() - outBase);
+            const uint8_t* const row = vstate + keyOf(0, ly, lz);
+            uint32_t s = 0, e = 0, idx = 0;
+            bool haveLine = false;
+            InteriorMemo memo;
+            for (int64_t lx = recLo[0]; lx <= recHi[0];) {
+                if (lx + 8 <= recHi[0] + 1) { // skip empty runs a word at a time
+                    uint64_t word;
+                    std::memcpy(&word, row + lx, 8);
+                    if (word == 0) {
+                        lx += 8;
+                        continue;
+                    }
+                }
+                const uint8_t st = row[lx];
+                if (st & kSurfaceBit) {
+                    const uint32_t key = keyOf(lx, ly, lz);
+                    VoxelOut o;
+                    o.p = ivec3(int32_t(R0[0] + lx), int32_t(R0[1] + ly), int32_t(R0[2] + lz));
+                    o.attr = surfaceVoxel(sc.slotOf[key]);
+                    out.push_back(o);
+                } else if ((st & kInteriorBit) && anyInterior) {
+                    if (!haveLine) {
+                        haveLine = true;
+                        const uint32_t l0 = uint32_t(ly * kRegion + lz);
+                        s = X0.start[l0];
+                        e = X0.start[l0 + 1];
+                        idx = s;
+                    }
+                    VoxelOut o;
+                    o.p = ivec3(int32_t(R0[0] + lx), int32_t(R0[1] + ly), int32_t(R0[2] + lz));
+                    o.attr = interiorVoxel(lx, ly, lz, s, e, idx, memo);
+                    out.push_back(o);
+                }
+                ++lx;
+            }
+        }
+    rows[rowIdx] = uint32_t(out.size() - outBase);
+}
+
+// Appends the block's voxels to out, row by row (z, then y, then x) over the rows of the block's
+// part of the window: rows[r] is where row r starts (rows has one more entry than there are rows).
+void computeBlock(const Impl& I, const int64_t R0[3], const int64_t W0[3], const int64_t W1[3],
+                  Scratch& sc, std::vector<VoxelOut>& out, std::vector<uint32_t>& rows) {
+    int64_t nrows = 1;
+    for (int c = 1; c < 3; ++c)
+        nrows *= std::min<int64_t>(kBlock, W1[c] - 1 - R0[c]) - std::max<int64_t>(1, W0[c] - R0[c]) + 1;
+    rows.assign(size_t(nrows) + 1, 0);
+    sc.prepare();
+    computeBlockBody(I, R0, W0, W1, sc, out, rows);
+    sc.finish();
 }
 
 } // namespace
@@ -1222,9 +1885,11 @@ void markClosed(TriangleSoup& soup) {
 // Appends the opaque samples to `out` until it holds kMaxColourSamples entries (the cap counts
 // every entry of `out`, so a caller's earlier samples count against it).
 void sampleColours(const TriangleSoup& soup, double spacing, std::vector<ColourSample>& out) {
+    std::vector<GroupCtx> gctx(soup.groups.size());
+    for (size_t g = 0; g < soup.groups.size(); ++g) makeGroupCtx(soup.groups[g], gctx[g]);
     for (uint32_t ti = 0; ti < soup.triangles.size(); ++ti) {
         if (out.size() >= kMaxColourSamples) return;
-        forEachSample(soup, ti, spacing, nullptr, nullptr, [&](const SampleInfo& s) {
+        forEachSample(soup, gctx.data(), ti, spacing, nullptr, nullptr, [&](const SampleInfo& s) {
             if (!s.opaque) return true;
             const SoupGroup& G = soup.groups[s.group];
             ColourSample c;
@@ -1248,6 +1913,8 @@ Voxelizer::Voxelizer(const TriangleSoup& soup, const VoxelizeSettings& settings)
     acc->palette.resize(soup.groups.size());
     for (size_t g = 0; g < soup.groups.size(); ++g)
         for (const PaletteEntry& pe : soup.groups[g].palette) acc->palette[g].push_back(pe.colour);
+    acc->gctx.resize(soup.groups.size());
+    for (size_t g = 0; g < soup.groups.size(); ++g) makeGroupCtx(soup.groups[g], acc->gctx[g]);
     buildIndex(*acc, soup);
 
     double mn[3] = {kInf, kInf, kInf}, mx[3] = {-kInf, -kInf, -kInf};
@@ -1271,63 +1938,103 @@ Voxelizer::Voxelizer(const TriangleSoup& soup, const VoxelizeSettings& settings)
     m_accel = acc;
 }
 
-// Stable counting sort of out[start..) by key(v) in [0, buckets): src -> dst.
-template <class Key>
-void countingPass(const VoxelOut* src, VoxelOut* dst, size_t n, size_t buckets, Key key,
-                  std::vector<size_t>& cnt) {
-    cnt.assign(buckets + 1, 0);
-    for (size_t i = 0; i < n; ++i) ++cnt[key(src[i]) + 1];
-    for (size_t k = 0; k < buckets; ++k) cnt[k + 1] += cnt[k];
-    for (size_t i = 0; i < n; ++i) dst[cnt[key(src[i])]++] = src[i];
-}
-
-// Leaves out[start..) in (z, y, x) order. Every voxel lies in [lo, hi). Two stable counting
-// passes (by x, then by the (z, y) pair) end in `out` itself, so the output is never copied;
-// when the (z, y) buckets would be too many for the count, three passes (x, y, z) are used.
-void sortZyx(std::vector<VoxelOut>& out, size_t start, ivec3 lo, ivec3 hi, Scratch& sc) {
-    const size_t n = out.size() - start;
-    if (n < 2) return;
-    sc.sortTmp.resize(n);
-    VoxelOut* a = out.data() + start;
-    VoxelOut* b = sc.sortTmp.data();
-    const size_t ex = size_t(hi.x - lo.x), ey = size_t(hi.y - lo.y), ez = size_t(hi.z - lo.z);
-    auto kx = [&](const VoxelOut& v) { return size_t(v.p.x - lo.x); };
-    auto ky = [&](const VoxelOut& v) { return size_t(v.p.y - lo.y); };
-    auto kz = [&](const VoxelOut& v) { return size_t(v.p.z - lo.z); };
-    auto kyz = [&](const VoxelOut& v) { return size_t(v.p.z - lo.z) * ey + size_t(v.p.y - lo.y); };
-    if (ey * ez <= std::max<size_t>(4096, 4 * n)) {
-        countingPass(a, b, n, ex, kx, sc.sortCount);   // out -> tmp, by x
-        countingPass(b, a, n, ey * ez, kyz, sc.sortCount); // tmp -> out, by (z, y)
-        return;
-    }
-    countingPass(a, b, n, ex, kx, sc.sortCount);
-    countingPass(b, a, n, ey, ky, sc.sortCount);
-    countingPass(a, b, n, ez, kz, sc.sortCount);
-    std::copy(b, b + n, a);
-}
-
-void Voxelizer::voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out) const {
-    if (m_empty) return;
-    const ivec3 lo = max(wMin, m_min);
-    const ivec3 hi = min(wMax, m_max);
-    if (lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) return;
-    const Impl& I = *m_accel;
+// Every voxel of the window [lo, hi) (inside the bounds), appended to out in (z, y, x) order.
+// One scratch per thread, reused across calls. The blocks of a row of blocks (same z and y block
+// index) are computed one by one, each in (z, y, x) order; their rows are then interleaved.
+void voxelizeWindow(const Impl& I, ivec3 lo, ivec3 hi, std::vector<VoxelOut>& out) {
     const int64_t W0[3] = {lo.x, lo.y, lo.z};
     const int64_t W1[3] = {hi.x, hi.y, hi.z};
-    const size_t start = out.size();
-    // One scratch per thread, reused across calls (the arrays are stamped, not cleared).
     thread_local Scratch sc;
     if (sc.owner != I.serial) {
         sc.owner = I.serial;
         sc.near = NearestCache{};
     }
-    for (int64_t bz = floorDiv(W0[2], kBlock); bz <= floorDiv(W1[2] - 1, kBlock); ++bz)
-        for (int64_t by = floorDiv(W0[1], kBlock); by <= floorDiv(W1[1] - 1, kBlock); ++by)
-            for (int64_t bx = floorDiv(W0[0], kBlock); bx <= floorDiv(W1[0] - 1, kBlock); ++bx) {
-                const int64_t R0[3] = {bx * kBlock - 1, by * kBlock - 1, bz * kBlock - 1};
-                computeBlock(I, R0, W0, W1, sc, out);
+    const int64_t bx0 = floorDiv(W0[0], kBlock), bx1 = floorDiv(W1[0] - 1, kBlock);
+    const int64_t by0 = floorDiv(W0[1], kBlock), by1 = floorDiv(W1[1] - 1, kBlock);
+    const size_t nbx = size_t(bx1 - bx0 + 1), nby = size_t(by1 - by0 + 1);
+    if (sc.bout.size() < nbx * nby) {
+        sc.bout.resize(nbx * nby);
+        sc.brow.resize(nbx * nby);
+    }
+    for (int64_t bz = floorDiv(W0[2], kBlock); bz <= floorDiv(W1[2] - 1, kBlock); ++bz) {
+        size_t total = 0;
+        for (size_t j = 0; j < nby; ++j)
+            for (size_t i = 0; i < nbx; ++i) {
+                const size_t k = j * nbx + i;
+                const int64_t R0[3] = {(bx0 + int64_t(i)) * kBlock - 1, (by0 + int64_t(j)) * kBlock - 1,
+                                       bz * kBlock - 1};
+                sc.bout[k].clear();
+                computeBlock(I, R0, W0, W1, sc, sc.bout[k], sc.brow[k]);
+                total += sc.bout[k].size();
             }
-    sortZyx(out, start, lo, hi, sc);
+        // Interleave: for each z, each y block, each row: the row of every block in x order.
+        const int64_t nlz = std::min(W1[2], bz * kBlock + kBlock) - std::max(W0[2], bz * kBlock);
+        out.reserve(out.size() + total);
+        for (int64_t lz = 0; lz < nlz; ++lz)
+            for (size_t j = 0; j < nby; ++j) {
+                const size_t nly = (sc.brow[j * nbx].size() - 1) / size_t(nlz);
+                for (size_t ly = 0; ly < nly; ++ly) {
+                    const size_t r = size_t(lz) * nly + ly;
+                    for (size_t i = 0; i < nbx; ++i) {
+                        const size_t k = j * nbx + i;
+                        const VoxelOut* b = sc.bout[k].data();
+                        out.insert(out.end(), b + sc.brow[k][r], b + sc.brow[k][r + 1]);
+                    }
+                }
+            }
+    }
+}
+
+void Voxelizer::voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out) const {
+    voxelize(wMin, wMax, out, 1);
+}
+
+// Threads take whole z layers of the window (one 64-voxel block row each: the block grid is
+// aligned, so every block is computed by one layer and a voxel is only kept by the layer that
+// holds its z). Each layer's output is in (z, y, x) order and the layers are concatenated in z
+// order, so the result is the single-threaded output exactly.
+void Voxelizer::voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out, uint32_t threads) const {
+    if (m_empty) return;
+    const ivec3 lo = max(wMin, m_min);
+    const ivec3 hi = min(wMax, m_max);
+    if (lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) return;
+    const Impl& I = *m_accel;
+    const int64_t bz0 = floorDiv(lo.z, kBlock), bz1 = floorDiv(hi.z - 1, kBlock); // inclusive
+    const size_t nLayers = size_t(bz1 - bz0 + 1);
+    uint32_t nt = threads == 0 ? std::thread::hardware_concurrency() : threads;
+    nt = std::min<uint32_t>(std::max<uint32_t>(nt, 1), uint32_t(std::min<size_t>(nLayers, 1u << 16)));
+    if (nt <= 1) {
+        voxelizeWindow(I, lo, hi, out);
+        return;
+    }
+    std::vector<std::vector<VoxelOut>> parts(nLayers);
+    std::atomic<size_t> next{0};
+    std::vector<std::exception_ptr> errors(nt);
+    auto work = [&](uint32_t worker) {
+        try {
+            for (;;) {
+                const size_t li = next.fetch_add(1);
+                if (li >= nLayers) return;
+                const int64_t bz = bz0 + int64_t(li);
+                const ivec3 l(lo.x, lo.y, int32_t(std::max<int64_t>(lo.z, bz * kBlock)));
+                const ivec3 h(hi.x, hi.y, int32_t(std::min<int64_t>(hi.z, (bz + 1) * kBlock)));
+                voxelizeWindow(I, l, h, parts[li]);
+            }
+        } catch (...) {
+            errors[worker] = std::current_exception();
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (uint32_t t = 1; t < nt; ++t) pool.emplace_back(work, t);
+    work(0);
+    for (std::thread& th : pool) th.join();
+    for (const std::exception_ptr& e : errors)
+        if (e) std::rethrow_exception(e);
+    size_t total = out.size();
+    for (const auto& p : parts) total += p.size();
+    out.reserve(total);
+    for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
 }
 
 uint64_t Voxelizer::voxelizeInto(ivec3 wMin, ivec3 wMax, ivec3 offset, voxel::VoxelTree& tree) const {

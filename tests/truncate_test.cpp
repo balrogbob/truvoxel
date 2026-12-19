@@ -401,8 +401,8 @@ TV_TEST(TruncateExactWhereLeaves) {
             std::string firstBad;
             for (const vec3& camera : truncationCameras(n)) {
                 const float scale = leafScale(src, keep, camera);
-                const LodView fullView{full.nodes, camera, scale, full.records};
-                const LodView truncView{tt.lod, camera, scale, tt.records};
+                const LodView fullView{full.nodes, camera, scale, 0, full.records};
+                const LodView truncView{tt.lod, camera, scale, 0, tt.records};
                 // Check the premise: every group of every kept node is a leaf.
                 int notLeaf = 0;
                 auto visit = [&](ivec3 min) {
@@ -453,7 +453,7 @@ TV_TEST(TruncateForcedWithLodOff) {
         const float n = static_cast<float>(tree.extent());
         for (uint32_t keep : cs.keeps) {
             const TruncatedTree tt = truncateTree(src, full, keep);
-            const LodView off{tt.lod, vec3{0.0f, 0.0f, 0.0f}, 0.0f, tt.records};
+            const LodView off{tt.lod, vec3{0.0f, 0.0f, 0.0f}, 0.0f, 0, tt.records};
             const int32_t size = truncatedCellSize(keep);
             int hits = 0;
             int badCell = 0;
@@ -524,7 +524,7 @@ TV_TEST(TruncateHwBoxesAgree) {
             std::string firstBad;
             for (int c = 0; c < 3; ++c) {
                 const vec3 camera = truncationCameras(n)[static_cast<size_t>(c)];
-                const LodView lod{tt.lod, camera, scales[c], tt.records};
+                const LodView lod{tt.lod, camera, scales[c], 0, tt.records};
                 for (int i = 0; i < 200; ++i) {
                     const Ray ray = randomRay(rng, cs.scene);
                     const float tMax = randomTMax(rng, n);

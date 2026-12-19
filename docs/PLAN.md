@@ -388,6 +388,29 @@ the cost of Procibattle parity. Animated parts are voxelized whole at load (the 
 ~2 s at 100 voxels/m, ~45 s and ~70 M voxels at 400), so `--model-objects` is best run at a
 lower `--model-vpm` on 4 GB cards.
 
+Density settings (M13c). Full density (2.5 mm everywhere) is the default and the target;
+two settings trade it for speed and memory on smaller cards, both blockier, neither changing
+the size of anything. `--model-objects-scale K` (1, 2, 4, 8) voxelizes animated parts at
+1/K density and draws them with an object scale of K (RigidTransform::scale: each shape
+voxel is K world voxels across): K^3 fewer part voxels to build, upload and trace.
+`--detail N` (0..4) is a world detail floor using the M7 LOD as the wedge: the descent stops
+at LOD cells of 2^N voxels at any distance, so nothing finer is drawn (LodView::minCell, the
+same rule on the CPU and the GPU and in the path-tracing reference, so verify and reference
+checks stay exact); streaming may keep chunks at the coarse tier whose cells the floor draws
+anyway (N >= 3: L2), cutting resident memory, except within StreamSettings::floorNear of the
+camera, where chunks stay Full so edits still apply; it also sets the parts' scale to
+min(2^N, 8) unless `--model-objects-scale` is given. The LOD's majority rule (a cell is solid
+if at least half its children are) thins sparse content as the floor grows, so the range
+stops at 16-voxel (4 cm) cells: above that, terrain cells mostly vanish. Emissive voxels stay
+NEE light sources under the floor: a shadow ray that hits the coarse cell containing the light
+voxel counts as reaching it (weight 1), and a bounce that hits such a collapsed emissive cell
+gets weight 0 while there is a light list, so the energy is counted once; this is an
+approximation of the full-detail lighting (the cell stands in for its light voxels), the same
+on the CPU and the GPU. A light voxel the majority rule drops (a one-voxel lamp in a mostly
+empty cell) is dropped with its light.
+(Generating a coarse chunk still voxelizes it at full density; a coarse generator is
+future work.)
+
 ---
 
 ## 7. Milestones
@@ -410,6 +433,7 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M11 | Hardware RT backend: chunk BLAS of L2 AABBs, TLAS with instances, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
 | M12 | Sectors and streaming | 1 B-voxel world streamed |
 | M13 | Content (§6.5): glTF/GLB import (own JSON and PNG readers), windowed mesh voxelizer, `.vox` import, 4096-entry material table storing roughness/metal/transmission, articulated models as moving objects | Procibattle test assets voxelized at 2.5 mm, streamed as a `models` scene and animated as objects, in the benchmark suite |
+| M13c | Voxelizer speed and density settings (§6.5): exact (bit-identical) voxelizer speed-ups and a multithreaded whole-model path; object scale (parts voxelized at 1/2, 1/4 or 1/8 density keep their size, `--model-objects-scale`); a world detail floor (`--detail N`: nothing finer than 2^N voxels is drawn, coarser streaming tiers allowed), full density stays the default | Car at 400 voxels/m voxelized several times faster with identical voxels; `--detail` and object scale pass the GPU/CPU verify and stream checks; lower-end settings cut part build time and GPU memory |
 | M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass |
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 

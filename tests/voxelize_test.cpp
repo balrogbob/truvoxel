@@ -1088,3 +1088,60 @@ TV_TEST(voxelize_linear_to_srgb8_matches_reference) {
     }
     TV_CHECK_EQ(mismatches, 0);
 }
+
+namespace {
+
+// voxelize(window, threads) for a window, as a list.
+std::vector<VoxelOut> runThreads(const Voxelizer& vz, ivec3 a, ivec3 b, uint32_t threads) {
+    std::vector<VoxelOut> out;
+    vz.voxelize(a, b, out, threads);
+    return out;
+}
+
+} // namespace
+
+TV_TEST(voxelize_threaded_overload_car_equals_single) {
+    // The threaded overload gives the single-thread bytes and order, for 2, 3 and 7 threads
+    // (1 thread is the single-thread path itself), on a real asset at 32 voxels per metre: the
+    // left third of its bounds.
+    tv::content::MaterialTable tab(16);
+    tv::content::ModelSettings ms;
+    ms.voxelsPerMetre = 32.0;
+    ms.voxelize.shellDepth = 3.0;
+    tv::content::VoxelModel model;
+    std::string err;
+    TV_REQUIRE(model.load(carPath(), tab, ms, &err));
+    TriangleSoup soup;
+    model.buildSoup(-1, 0, tv::content::Placement{}, soup);
+    Voxelizer vz(soup, ms.voxelize);
+    const ivec3 bmin = vz.boundsMin(), bmax = vz.boundsMax();
+    const ivec3 hi(bmin.x + (bmax.x - bmin.x) / 3, bmax.y, bmax.z);
+    const auto single = runThreads(vz, bmin, hi, 1);
+    TV_REQUIRE(!single.empty());
+    for (uint32_t threads : {2u, 3u, 7u}) TV_CHECK(sameList(runThreads(vz, bmin, hi, threads), single));
+    // Threads 0 (hardware concurrency) on the same window, and the window's own clip.
+    TV_CHECK(sameList(runThreads(vz, bmin, hi, 0), single));
+    const ivec3 wlo(bmin.x + 3, bmin.y, bmin.z + 17);
+    TV_CHECK(sameList(runThreads(vz, wlo, hi, 3), clipTo(single, wlo, hi)));
+}
+
+TV_TEST(voxelize_threaded_overload_random_windows) {
+    // Random windows of a sphere spanning two 64-voxel z layers (some crossing the boundary): the
+    // threaded output is the single-thread output of the same window, byte for byte.
+    const TriangleSoup s = sphereSoup(30.0, 40.0, 20, 40);
+    Voxelizer vz(s, solid(3.0));
+    const ivec3 bmin = vz.boundsMin(), bmax = vz.boundsMax();
+    std::mt19937 rng(20260419u);
+    auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    int bad = 0;
+    for (int n = 0; n < 5; ++n) {
+        const int size = pick(1, 80);
+        const ivec3 lo(pick(bmin.x - 2, bmax.x), pick(bmin.y - 2, bmax.y), pick(bmin.z - 2, 60));
+        const ivec3 hi(lo.x + pick(1, size + 3), lo.y + pick(1, size + 3), lo.z + pick(1, size + 3));
+        const auto one = runThreads(vz, lo, hi, 1);
+        const uint32_t threads = uint32_t(pick(2, 5));
+        if (!sameList(runThreads(vz, lo, hi, threads), one)) ++bad;
+    }
+    if (!sameList(runThreads(vz, bmin, bmax, 3), run(vz, bmin, bmax))) ++bad;
+    TV_CHECK_EQ(bad, 0);
+}

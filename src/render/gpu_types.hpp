@@ -104,7 +104,7 @@ struct FrameUniforms {
     uint64_t hwPrims;      // GpuHwPrim[]: the packed boxes (HwBox::pack) of every world BLAS;
                            // a world instance's custom index is the offset of its BLAS's boxes
     uint32_t hwCullMask;
-    uint32_t hwPad0;
+    uint32_t lodMinCell;   // M13c detail floor (lod.hpp LodView::minCell); 0 or 1 = none
     uint64_t hwPad1;
 };
 static_assert(sizeof(FrameUniforms) == 320);

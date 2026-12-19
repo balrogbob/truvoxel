@@ -652,6 +652,96 @@ TV_TEST(model_part_transforms_follow_the_soup_at_a_pose) {
     TV_CHECK(worst >= 0.95);
 }
 
+// M13c object scale: objectScale K voxelizes the parts at vpm / K and their transforms carry scale K, so a
+// part keeps its size and pose. At the pose of model_part_transforms_follow_the_soup_at_a_pose, the scale-K
+// parts' voxel centres (objectToWorld) lie on the scale-1 soup, and they have about K^2..K^3 times fewer voxels.
+TV_TEST(model_object_scale_parts_keep_their_size_and_pose) {
+    Placement p;
+    const double half = 15.0 * 3.14159265358979323846 / 180.0; // 30 degrees about y
+    p.rotation[1] = std::sin(half);
+    p.rotation[3] = std::cos(half);
+    p.position[0] = 100.0;
+    p.position[1] = 200.0;
+    p.position[2] = 300.0;
+
+    ModelSettings base = shellSettings();
+    MaterialTable table1(kFirstImportedMaterial);
+    VoxelModel model1;
+    std::string error;
+    TV_REQUIRE(model1.load(dataPath("excavator.glb"), table1, base, &error));
+    const int32_t work = model1.animation("work");
+    TV_REQUIRE(work >= 0);
+    double worst1 = 0.0;
+    uint64_t voxels1 = 0;
+    TV_REQUIRE(partAgreement(model1, work, 0.3, p, worst1, voxels1));
+    std::vector<VoxelModel::Part> parts1;
+    TV_REQUIRE(model1.buildParts(parts1, &error));
+    std::vector<tv::voxel::RigidTransform> tr1;
+    model1.partTransforms(work, 0.3, p, tr1);
+    for (const auto& t : tr1) TV_CHECK(t.scale == 1.0f);
+
+    for (uint32_t k : {2u, 4u}) {
+        ModelSettings s = base;
+        s.objectScale = k;
+        MaterialTable table(kFirstImportedMaterial);
+        VoxelModel model;
+        TV_REQUIRE(model.load(dataPath("excavator.glb"), table, s, &error));
+        double worst = 0.0;
+        uint64_t voxels = 0;
+        TV_REQUIRE(partAgreement(model, work, 0.3, p, worst, voxels));
+        TV_CHECK(voxels > 100);
+        TV_CHECK(worst >= 0.9);
+
+        std::vector<VoxelModel::Part> parts;
+        TV_REQUIRE(model.buildParts(parts, &error));
+        TV_REQUIRE(parts.size() == parts1.size());
+        uint64_t count1 = 0;
+        uint64_t countK = 0;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            count1 += parts1[i].shape->stats().voxelCount;
+            countK += parts[i].shape->stats().voxelCount;
+        }
+        // Surfaces thin by K^2, solids by K^3: a factor of K^2 .. K^3 fewer voxels (roughly).
+        TV_CHECK(countK * k * k * 3 / 4 <= count1);
+        TV_CHECK(count1 <= countK * k * k * k * 2);
+
+        // Same pose: the transforms are the scale-1 ones with scale K (the position and rotation do not change).
+        std::vector<tv::voxel::RigidTransform> tr;
+        model.partTransforms(work, 0.3, p, tr);
+        TV_REQUIRE(tr.size() == tr1.size());
+        for (size_t i = 0; i < tr.size(); ++i) {
+            TV_CHECK(tr[i].scale == static_cast<float>(k));
+            TV_CHECK(nearly(tr[i].position.x, tr1[i].position.x, 1e-3));
+            TV_CHECK(nearly(tr[i].position.y, tr1[i].position.y, 1e-3));
+            TV_CHECK(nearly(tr[i].position.z, tr1[i].position.z, 1e-3));
+            TV_CHECK(nearly(tr[i].rotation.x, tr1[i].rotation.x, 1e-6));
+            TV_CHECK(nearly(tr[i].rotation.w, tr1[i].rotation.w, 1e-6));
+        }
+    }
+}
+
+TV_TEST(model_object_scale_must_be_1_2_4_or_8) {
+    for (uint32_t k : {0u, 3u, 5u, 6u, 7u, 16u}) {
+        MaterialTable table(kFirstImportedMaterial);
+        VoxelModel model;
+        std::string error;
+        ModelSettings s = lowSettings();
+        s.objectScale = k;
+        TV_CHECK(!model.load(dataPath("excavator.glb"), table, s, &error));
+        TV_CHECK(!error.empty());
+    }
+    MaterialTable table(kFirstImportedMaterial);
+    VoxelModel model;
+    std::string error;
+    ModelSettings s = lowSettings();
+    s.objectScale = 8;
+    TV_REQUIRE(model.load(dataPath("excavator.glb"), table, s, &error));
+    std::vector<tv::voxel::RigidTransform> tr;
+    model.partTransforms(-1, 0.0, Placement{}, tr);
+    TV_REQUIRE(!tr.empty());
+    for (const auto& t : tr) TV_CHECK(t.scale == 8.0f);
+}
+
 TV_TEST(model_mirrored_node_gives_a_mirrored_part) {
     // A node with scale (-1, 1, 1): its shape is mirrored, its rotation proper. The part's voxels
     // must land on the mirrored soup (the soup applies the same mirror).

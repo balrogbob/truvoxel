@@ -356,6 +356,18 @@ struct AppOptions {
     std::string modelObjects;
     std::string modelAnim;
     bool modelObjectsStill = false;
+    // M13c density settings (docs/PLAN.md §6.5, "Density settings"). --detail N (0..4, default 0 = none): the
+    // world detail floor. The descent stops at LOD cells of 2^N voxels whatever the distance (nothing finer is drawn) (LodView::minCell
+    // = 1 << N, FrameUniforms::lodMinCell, StreamSettings::minCell); the LOD data is bound with it even when
+    // --lod is off, and the streamed tiers coarser than the floor are allowed.
+    uint32_t detail = 0;
+    // --model-objects-scale K (1, 2, 4 or 8; needs --model-objects): the parts are voxelized at 1/K density and
+    // drawn with object scale K (ModelSettings::objectScale). Default: --detail N given ? min(1 << N, 8) : 1.
+    uint32_t modelObjectsScale = 1;
+    // --object-scale K (1, 2, 4 or 8; needs --objects N): the demo objects are drawn with object scale K
+    // (RigidTransform::scale, so each shape voxel is K world voxels across). Their orbits scale with them.
+    // Not with --physics (rigid bodies are at scale 1): a usage error.
+    uint32_t objectScale = 1;
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
     // skips, exit code 77, when hardware ray tracing is unavailable).
     bool checkRun = false;

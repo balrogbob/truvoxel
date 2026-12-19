@@ -10,12 +10,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "content/gltf.hpp"
@@ -157,6 +159,10 @@ constexpr uint32_t kCacheReferenceTileMax = 16;
 // M7 level of detail (--lod-bias, --stability-check, --lod-check; criteria in app.hpp).
 constexpr double kLodBiasMin = 0.25;
 constexpr double kLodBiasMax = 8.0;
+// M13c --detail N: the world detail floor is 2^N voxels (N = 0: none), N in 0..kMaxDetail (LodView::minCell
+// takes powers of two up to 128). The default --model-objects-scale of a given --detail is min(2^N, kMaxObjectScale).
+constexpr uint32_t kMaxDetail = 4; // 2^4 = 16 voxels: the --detail range of the density settings (docs/PLAN.md §6.5)
+constexpr uint32_t kMaxObjectScale = 8;
 constexpr uint32_t kLodCheckMinFrames = 16;    // --lod-check F: F frames per phase
 constexpr uint32_t kLodCheckMaxFrames = 256;
 constexpr uint32_t kBackendCheckMinFrames = 8;   // --backend-check F: F frames per backend
@@ -186,6 +192,10 @@ constexpr double kMinMeanLum = 0.01;           // mean luminance floor of a chec
 // The keys of the debug views, in view order: 1..9 then 0 (view 9 = cache).
 // M8 editing (--brush-radius, --edit-budget, --edit-settle, --edit-check; app.hpp).
 constexpr double kEditRepeatSeconds = 0.1;     // a held mouse button repeats its edit this often
+// M13c: the editing reach of an interactive streamed run (StreamSettings::floorNear). The brush picks along the
+// whole view ray, so there is no reach constant to take; the edits that matter are near the camera, and two
+// chunks around it stay Full (editable) whatever the detail floor (--detail) says.
+constexpr float kEditReachVoxels = 2.0f * static_cast<float>(voxel::kChunkSize);
 constexpr uint32_t kEditCheckWarmup = 4;       // --edit-check: frames before the first edit
 constexpr uint32_t kEditCheckEdits = 8;        // one edit per frame
 constexpr uint32_t kEditCheckMaxSettle = 200;  // frames an edit may take to integrate
@@ -343,6 +353,9 @@ void printUsage(std::FILE* out) {
                  "                     --lod-bias pixels across is drawn as one solid or empty block. The M4..M6\n"
                  "                     checks turn it off; --verify keeps it\n"
                  "  --lod-bias F       LOD bias, 0.25..8 pixels (default 1)\n"
+                 "  --detail N         M13c: world detail floor, 0..4 (default 0 = none): nothing finer than 2^N\n"
+                 "                     voxels is drawn at any distance (the LOD cells of 2^N voxels are leaves); the\n"
+                 "                     LOD data is bound with it even with --lod off; streaming may keep coarser tiers\n"
                  "  --stability-check  still-camera flicker guard for TAA: 64 frames, the HDR images of\n"
                  "                     frames 62 and 63 compared (relative difference limit 0.012, 0.008 with the cache on; mean luminance\n"
                  "                     at least 0.01); LOD off; the cache follows --cache\n"
@@ -379,6 +392,12 @@ void printUsage(std::FILE* out) {
                  "                     pose without clips); an unknown name is a usage error listing the clips\n"
                  "  --model-objects-still  the --model-objects pose is fixed at 25 %% of its clip (required with\n"
                  "                     --pt-reference when --model-objects is given)\n"
+                 "  --object-scale K   M13c: the --objects demo objects drawn at object scale K (1, 2, 4 or 8; default 1):\n"
+                 "                     each is K times larger, and its orbit K times wider; needs --objects N;\n"
+                 "                     not with --physics (rigid bodies are at scale 1)\n"
+                 "  --model-objects-scale K  M13c: the --model-objects parts voxelized at 1/K density and drawn\n"
+                 "                     with object scale K (1, 2, 4 or 8; default: --detail N given ? min(2^N, 8) : 1);\n"
+                 "                     the parts keep their size; needs --model-objects\n"
                  "  --physics          rigid bodies: edits detach pieces that fall (edits erase or place;\n"
                  "                     bodies step at 60 Hz, at most 4 steps a frame, bake when at rest).\n"
                  "                     With --objects N the demo shapes start as a pile above the view\n"
@@ -961,6 +980,12 @@ voxel::LodData worldLodData(const voxel::World& target) {
     return lod;
 }
 
+// The LOD data of a tree as GpuVoxelScene::upload builds it (buildLod(tree, lodMaterials(materials))): the CPU
+// reference traverses it, so it applies the same LOD scale and detail floor (FrameUniforms::lodMinCell) as the GPU.
+voxel::LodData treeLodData(const voxel::VoxelTree& tree, std::span<const GpuMaterial, kMaxMaterials> materials) {
+    return voxel::buildLod(tree, lodMaterials(materials));
+}
+
 // --edit-check: every edit hit a surface, a border edit rebuilt chunks on both sides of a plane
 // (two or more chunks), the world has no uncommitted edits and it validates. Logs each edit.
 bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>& records,
@@ -1027,14 +1052,21 @@ void forEachChunk(const voxel::ChunkSource& source, Fn&& fn) {
                 fn(ivec3(x, y, z));
 }
 
-// The LOD view a pick through a truncated world needs (null when the world has no truncation).
+// M13c: the world detail floor of the run (LodView::minCell, FrameUniforms::lodMinCell, StreamSettings::minCell):
+// 2^N voxels for --detail N, 0 (none) without --detail.
+int32_t detailMinCell(const AppOptions& options) {
+    return options.detail == 0 ? 0 : static_cast<int32_t>(1u << options.detail);
+}
+
+// The LOD view a pick through a world needs: null when the world has no truncation and no detail floor (minCell).
 // scale: the policy's LOD scale (the truncated groups are leaves at it).
-std::optional<voxel::LodView> pickTruncatedView(const voxel::World& target, vec3 camera, float scale) {
-    if (!target.hasTruncation()) return std::nullopt;
+std::optional<voxel::LodView> pickTruncatedView(const voxel::World& target, vec3 camera, float scale, int32_t minCell) {
+    if (!target.hasTruncation() && minCell <= 1) return std::nullopt;
     voxel::LodView view;
     view.nodes = target.lodNodes();
     view.camera = camera;
     view.scale = scale;
+    view.minCell = minCell;
     view.records = target.lodRecords();
     return view;
 }
@@ -1127,12 +1159,13 @@ bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& sour
 // compared, not only the most common one.
 bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& fullTree,
                       std::span<const voxel::LodMaterial> lodMats, const Camera& camera, float scale,
-                      uint32_t workers) {
+                      uint32_t workers, int32_t minCell) {
     const voxel::World full = voxel::World::fromTree(fullTree, lodMats, workers);
     const voxel::TreeView fullView = full.view();
     const voxel::TreeView streamView = streamed.view();
-    const voxel::LodView fullLod{full.lodNodes(), camera.position, scale, full.lodRecords()};
-    const voxel::LodView streamLod{streamed.lodNodes(), camera.position, scale, streamed.lodRecords()};
+    // minCell: the detail floor (M13c), the same on both sides.
+    const voxel::LodView fullLod{full.lodNodes(), camera.position, scale, minCell, full.lodRecords()};
+    const voxel::LodView streamLod{streamed.lodNodes(), camera.position, scale, minCell, streamed.lodRecords()};
     const float aspect = static_cast<float>(kStreamRaysX) / static_cast<float>(kStreamRaysY);
     const float inf = std::numeric_limits<float>::infinity();
     auto sameRecord = [](const voxel::LodRecord& a, const voxel::LodRecord& b) {
@@ -1345,16 +1378,18 @@ bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
     const auto* texels = static_cast<const VisibilityTexel*>(readback.data());
     // The verified frame's own uniforms (lodScale included); the LOD data only when that frame used LOD.
     const FrameUniforms& frame = renderer.frameUniforms();
-    const bool lodOnFrame = frame.lodNodes != 0 && frame.lodScale > 0.0f;
+    const bool lodOnFrame = frame.lodNodes != 0 && (frame.lodScale > 0.0f || frame.lodMinCell > 1);
     TV_LOG_INFO("verify: level of detail %s", lodOnFrame ? "on" : "off");
     const TraversalCheckResult result =
         checkTraversal(tree, frame, texels, options.verifyStride, lodOnFrame ? lod : nullptr, objects,
                        water);
 
-    TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing, %llu mismatches",
+    TV_LOG_INFO("verify: %llu pixels checked (stride %u): %llu exact, %llu grazing (%llu shared-boundary ties), "
+                "%llu mismatches",
                 static_cast<unsigned long long>(result.checked), options.verifyStride,
                 static_cast<unsigned long long>(result.exactMatches),
                 static_cast<unsigned long long>(result.grazing),
+                static_cast<unsigned long long>(result.sharedTies),
                 static_cast<unsigned long long>(result.mismatches));
     TV_LOG_INFO("verify: GPU hits %llu, CPU hits %llu, CPU unique voxels %llu",
                 static_cast<unsigned long long>(result.gpuHits),
@@ -1364,6 +1399,12 @@ bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
     bool passed = result.passed();
     if (!result.passed()) {
         TV_LOG_ERROR("verify: traversal mismatch, first: %s", result.firstMismatch.c_str());
+    }
+    // M13c: with a detail floor the verified frame must hit something (a frame with no hits would make the
+    // comparison vacuous).
+    if (frame.lodMinCell > 1 && result.gpuHits == 0) {
+        TV_LOG_ERROR("verify: no GPU hits with the detail floor on (minCell %d)", frame.lodMinCell);
+        passed = false;
     }
 
     if (!countedLastFrame) {
@@ -1444,9 +1485,10 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
     // Same camera and settings as the GPU's last frame, with the CPU's own random stream.
     FrameUniforms frame = renderer.frameUniforms();
     frame.seed = kPtReferenceSeed;
+    const voxel::LodData lod = treeLodData(tree, materials);
     const auto start = std::chrono::steady_clock::now();
     const PtImage cpu = renderReference(tree, materials, lights, frame, options.ptReferenceSpp,
-                                        0, nullptr, renderer.lastObjectSlots(), water);
+                                        0, &lod, renderer.lastObjectSlots(), water);
     const double cpuSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     TV_LOG_INFO("pt-reference: %ux%u, GPU %u spp, CPU %u spp (seed 0x%08X) in %.3f s", gpu.width,
@@ -1546,8 +1588,9 @@ bool runDenoiseCheck(const AppOptions& options, const voxel::VoxelTree& tree,
     frame.seed = kPtReferenceSeed;
     const uint32_t referenceSpp =
         options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kDenoiseReferenceSpp;
+    const voxel::LodData lod = treeLodData(tree, materials);
     const auto start = std::chrono::steady_clock::now();
-    const PtImage reference = renderReference(tree, materials, lights, frame, referenceSpp);
+    const PtImage reference = renderReference(tree, materials, lights, frame, referenceSpp, 0, &lod);
     const double cpuSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
@@ -1707,8 +1750,9 @@ bool runCacheReference(const AppOptions& options, const voxel::VoxelTree& tree,
         frame.maxBounces = kCacheReferenceBounces;
         const uint32_t samples =
             options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kCacheRefDefaultSpp;
+        const voxel::LodData lod = treeLodData(tree, materials);
         const auto start = std::chrono::steady_clock::now();
-        const PtImage reference = renderReference(tree, materials, lights, frame, samples);
+        const PtImage reference = renderReference(tree, materials, lights, frame, samples, 0, &lod);
         const double cpuSeconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         TV_LOG_INFO("cache-reference: %u frames, CPU reference %u spp, %u bounces (seed 0x%08X) in %.3f s",
@@ -1822,8 +1866,10 @@ bool runCacheShadow(const AppOptions& options, const voxel::VoxelTree& treeBefor
     reference.maxBounces = kCacheReferenceBounces;
     const uint32_t samples =
         options.ptReferenceSpp != 0 ? options.ptReferenceSpp : kCacheShadowDefaultSpp;
+    const voxel::LodData movedLod = treeLodData(treeAfter, movedMaterials);
     const auto start = std::chrono::steady_clock::now();
-    const PtImage moved = renderReference(treeAfter, movedMaterials, movedLights, reference, samples);
+    const PtImage moved = renderReference(treeAfter, movedMaterials, movedLights, reference, samples, 0,
+                                          &movedLod);
     const double cpuSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
@@ -2106,6 +2152,7 @@ struct DemoObject {
     uint32_t k = 0;
     vec3 centre{};       // orbit centre (world)
     float radius = 0.0f; // orbit radius (voxels)
+    float scale = 1.0f;  // --object-scale K: the object scale of its transform (1, 2, 4 or 8)
 };
 
 // The transform of a demo object at time t (seconds): it orbits the centre, bobs, and tumbles.
@@ -2125,6 +2172,7 @@ voxel::RigidTransform demoTransform(const DemoObject& d, double t) {
     transform.rotation = voxel::quatFromAxisAngle(axis, spin * static_cast<float>(t));
     transform.position = position;
     transform.pivot = demoPivot(d.kind); // rotate about the shape's centre, not its corner
+    transform.scale = d.scale;
     return transform;
 }
 
@@ -2135,7 +2183,10 @@ struct ObjectDemo {
 };
 
 // `count` objects for the scene of `sceneSize` voxels, placed at t = 0 (prevTransform = transform).
-void buildObjectDemo(ObjectDemo& demo, const Camera& camera, uint32_t sceneSize, uint32_t count) {
+// objectScale K (--object-scale): each object is K times larger, so its orbit is K times wider too (the spacing
+// between the orbits and the objects stays as it is at K = 1).
+void buildObjectDemo(ObjectDemo& demo, const Camera& camera, uint32_t sceneSize, uint32_t count,
+                     uint32_t objectScale) {
     for (uint32_t kind = 0; kind < kDemoShapeCount; ++kind) {
         demo.shapes[kind] = makeDemoShape(kind);
     }
@@ -2148,7 +2199,8 @@ void buildObjectDemo(ObjectDemo& demo, const Camera& camera, uint32_t sceneSize,
         d.kind = k % kDemoShapeCount;
         d.k = k;
         d.centre = centre;
-        d.radius = size * (kDemoOrbitMin + kDemoOrbitSpan * hashUnit(k, 1));
+        d.scale = static_cast<float>(objectScale);
+        d.radius = size * (kDemoOrbitMin + kDemoOrbitSpan * hashUnit(k, 1)) * d.scale;
         voxel::SceneObject object;
         object.shape = demo.shapes[d.kind].get();
         object.transform = demoTransform(d, 0.0);
@@ -2954,6 +3006,9 @@ AppOptions parseOptions(int argc, char** argv) {
     bool modelVpmGiven = false;     // M13: --model-vpm, --model-palette-vpm, --model-anim (checked below)
     bool modelPaletteGiven = false;
     bool modelAnimGiven = false;
+    bool detailGiven = false;       // M13c: --detail
+    bool objectScaleGiven = false;  // M13c: --model-objects-scale
+    bool objectScaleDemoGiven = false; // M13c: --object-scale (the --objects demo objects)
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -3124,6 +3179,12 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.lod = parseOnOff(arg, takeValue(argc, argv, i));
         } else if (std::strcmp(arg, "--lod-bias") == 0) {
             opts.lodBias = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), kLodBiasMin, kLodBiasMax));
+        } else if (std::strcmp(arg, "--detail") == 0) {
+            opts.detail = parseUnsigned(arg, takeValue(argc, argv, i), 0, kMaxDetail);
+            detailGiven = true;
+        } else if (std::strcmp(arg, "--model-objects-scale") == 0) {
+            opts.modelObjectsScale = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxObjectScale);
+            objectScaleGiven = true;
         } else if (std::strcmp(arg, "--stability-check") == 0) {
             opts.stabilityCheck = true;
         } else if (std::strcmp(arg, "--lod-check") == 0) {
@@ -3142,6 +3203,9 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.objects = parseUnsigned(arg, takeValue(argc, argv, i), 0, kMaxObjectSlots);
         } else if (std::strcmp(arg, "--objects-still") == 0) {
             opts.objectsStill = true;
+        } else if (std::strcmp(arg, "--object-scale") == 0) {
+            opts.objectScale = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxObjectScale);
+            objectScaleDemoGiven = true;
         } else if (std::strcmp(arg, "--object-check") == 0) {
             opts.objectCheck = parseUnsigned(arg, takeValue(argc, argv, i), kObjectCheckMinFrames,
                                              kObjectCheckMaxFrames);
@@ -3214,6 +3278,24 @@ AppOptions parseOptions(int argc, char** argv) {
         usageError("--model-anim and --model-objects-still need --model-objects FILE");
     if (modelAnimGiven && opts.modelAnim.empty())
         usageError("--model-anim needs a clip name");
+    // M13c density settings: --model-objects-scale is 1, 2, 4 or 8 and needs --model-objects; without it the
+    // object scale follows --detail (min(2^N, 8)) when --detail is given, else 1.
+    if (objectScaleGiven && opts.modelObjects.empty())
+        usageError("--model-objects-scale needs --model-objects FILE");
+    if (objectScaleGiven) {
+        const uint32_t k = opts.modelObjectsScale;
+        if (k != 1 && k != 2 && k != 4 && k != 8)
+            usageError("--model-objects-scale expects 1, 2, 4 or 8, got " + std::to_string(k));
+    } else {
+        opts.modelObjectsScale = detailGiven ? std::min(1u << opts.detail, kMaxObjectScale) : 1u;
+    }
+    if (opts.detail == 0)
+        TV_LOG_INFO("detail floor: none (--detail 0)");
+    else
+        TV_LOG_INFO("detail floor: nothing finer than %u voxels (--detail %u)", 1u << opts.detail, opts.detail);
+    if (!opts.modelObjects.empty())
+        TV_LOG_INFO("model objects scale %u: parts voxelized at 1/%u density, drawn at object scale %u",
+                    opts.modelObjectsScale, opts.modelObjectsScale, opts.modelObjectsScale);
     if (opts.stream) {
         if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain) && !opts.models)
             usageError("--stream needs --scene terrain or models (the other scenes are not streamed)");
@@ -3287,6 +3369,18 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.streamWait = true;
         }
     }
+    if (objectScaleDemoGiven && opts.objects == 0)
+        usageError("--object-scale needs --objects N (N >= 1)");
+    if (objectScaleDemoGiven && opts.objectScale != 1 && opts.objectScale != 2 && opts.objectScale != 4 &&
+        opts.objectScale != 8)
+        usageError("--object-scale expects 1, 2, 4 or 8, got " + std::to_string(opts.objectScale));
+    // Physics bodies are rigid at scale 1 (physics/scene.hpp): the demo objects cannot be scaled with them.
+    // --physics-check and --water-check imply physics (their bodies are the setup's, at scale 1 too).
+    if (objectScaleDemoGiven && (opts.physics || opts.physicsCheck != 0 || opts.waterCheck != 0))
+        usageError("--object-scale is not allowed with --physics (rigid bodies are at scale 1)");
+    if (opts.objects != 0 && opts.objectScale != 1)
+        TV_LOG_INFO("demo objects: object scale %u (each object %u world voxels across per shape voxel)",
+                    opts.objectScale, opts.objectScale);
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
     if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
@@ -3669,9 +3763,11 @@ bool loadModelParts(const std::string& file, const std::string& animName, bool s
     for (const content::VoxelModel::Part& part : mp->parts) voxels += part.shape->stats().voxelCount;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     const std::string clip = mp->animation >= 0 ? gltf.animations[static_cast<size_t>(mp->animation)].name : "rest pose";
-    TV_LOG_INFO("model objects '%s': %zu parts, %llu part voxels (%.2f M), clip '%s' (%.2f s%s), built in %.1f ms",
+    TV_LOG_INFO("model objects '%s': %zu parts, %llu part voxels (%.2f M) at object scale %u, clip '%s' (%.2f s%s), "
+                "built in %.1f ms",
                 file.c_str(), mp->parts.size(), static_cast<unsigned long long>(voxels),
-                static_cast<double>(voxels) / 1e6, clip.c_str(), mp->duration, still ? ", still at 25 %" : "", ms);
+                static_cast<double>(voxels) / 1e6, settings.objectScale, clip.c_str(), mp->duration,
+                still ? ", still at 25 %" : "", ms);
     if (voxels > kModelPartVoxelsWarn)
         TV_LOG_WARN("model objects '%s': %llu part voxels is above %llu (memory and build time grow with the "
                     "voxels per metre; lower --model-vpm to shrink them)",
@@ -3831,10 +3927,12 @@ void placeModelPartsAhead(ModelParts& mp, const Camera& camera, const voxel::Wor
 void buildResidentFromSource(const voxel::ChunkSource& source, voxel::VoxelTree& full) {
     constexpr int32_t kSize = voxel::kChunkSize;
     constexpr int32_t kBrick = 4;
+    constexpr size_t kMaxThreads = 8;
     auto floorChunk = [](int32_t v) { return v - (((v % kSize) + kSize) % kSize); };
     const ivec3 lo = source.boundsMin();
     const ivec3 hi = source.boundsMax();
-    std::vector<voxel::VoxelAttr> attrs;
+    // The chunks with content, in scan order (x, z, then y from the bottom).
+    std::vector<ivec3> chunks;
     for (int32_t x = floorChunk(lo.x); x < hi.x; x += kSize) {
         for (int32_t z = floorChunk(lo.z); z < hi.z; z += kSize) {
             int32_t yMin = 0;
@@ -3842,16 +3940,50 @@ void buildResidentFromSource(const voxel::ChunkSource& source, voxel::VoxelTree&
             if (!source.contentRange(x, z, yMin, yMax)) continue;
             for (int32_t y = floorChunk(yMin); y < yMax; y += kSize) {
                 const ivec3 chunkMin(x, y, z);
-                if (!source.mayHaveContent(chunkMin)) continue;
-                voxel::VoxelTree chunk(voxel::kChunkLevel);
-                source.generate(chunkMin, ivec3(0, 0, 0), ivec3(kSize, kSize, kSize), chunk);
-                for (int32_t bz = 0; bz < kSize; bz += kBrick) {
-                    for (int32_t by = 0; by < kSize; by += kBrick) {
-                        for (int32_t bx = 0; bx < kSize; bx += kBrick) {
-                            attrs.clear();
-                            const uint64_t mask = chunk.readBrick(ivec3(bx, by, bz), &attrs);
-                            if (mask != 0) full.writeBrick(chunkMin + ivec3(bx, by, bz), mask, attrs.data());
-                        }
+                if (source.mayHaveContent(chunkMin)) chunks.push_back(chunkMin);
+            }
+        }
+    }
+    // M13c: the chunks are generated in batches of up to kMaxThreads at once (ChunkSource::generate is thread-safe,
+    // and the chunks are disjoint), then copied into `full` brick by brick on this thread, in scan order.
+    const size_t threads = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, kMaxThreads);
+    std::vector<std::unique_ptr<voxel::VoxelTree>> batch;
+    std::vector<voxel::VoxelAttr> attrs;
+    for (size_t first = 0; first < chunks.size(); first += threads) {
+        const size_t count = std::min(threads, chunks.size() - first);
+        batch.clear();
+        batch.resize(count);
+        std::vector<std::exception_ptr> errors(count);
+        std::vector<std::thread> pool;
+        pool.reserve(count);
+        try {
+            for (size_t i = 0; i < count; ++i) {
+                pool.emplace_back([&, i] {
+                    try {
+                        batch[i] = std::make_unique<voxel::VoxelTree>(voxel::kChunkLevel);
+                        source.generate(chunks[first + i], ivec3(0, 0, 0), ivec3(kSize, kSize, kSize), *batch[i]);
+                    } catch (...) {
+                        errors[i] = std::current_exception();
+                    }
+                });
+            }
+        } catch (...) {
+            // A thread could not start: the started ones must finish before the error leaves (a joinable
+            // std::thread destroyed on unwind would call std::terminate).
+            for (std::thread& t : pool) t.join();
+            throw;
+        }
+        for (std::thread& t : pool) t.join();
+        for (const std::exception_ptr& e : errors)
+            if (e) std::rethrow_exception(e);
+        for (size_t i = 0; i < count; ++i) {
+            const ivec3 chunkMin = chunks[first + i];
+            for (int32_t bz = 0; bz < kSize; bz += kBrick) {
+                for (int32_t by = 0; by < kSize; by += kBrick) {
+                    for (int32_t bx = 0; bx < kSize; bx += kBrick) {
+                        attrs.clear();
+                        const uint64_t mask = batch[i]->readBrick(ivec3(bx, by, bz), &attrs);
+                        if (mask != 0) full.writeBrick(chunkMin + ivec3(bx, by, bz), mask, attrs.data());
                     }
                 }
             }
@@ -3900,10 +4032,14 @@ bool loadImportedContent(const AppOptions& options, ImportedContent& imported) {
         logModelInstances(options.modelFiles, *imported.models);
         TV_LOG_INFO("models scene: %s (built in %.1f ms)", imported.modelsInfo.description.c_str(), ms);
     }
-    if (!options.modelObjects.empty() &&
-        !loadModelParts(options.modelObjects, options.modelAnim, options.modelObjectsStill, table, settings,
-                        imported.parts))
-        return false;
+    if (!options.modelObjects.empty()) {
+        // M13c: --model-objects-scale applies to the parts only (the --scene models rows are not scaled).
+        content::ModelSettings partSettings = settings;
+        partSettings.objectScale = options.modelObjectsScale;
+        if (!loadModelParts(options.modelObjects, options.modelAnim, options.modelObjectsStill, table, partSettings,
+                            imported.parts))
+            return false;
+    }
     // Object slots: the demo objects, then the parts, then the hull (--water, the last slot). The hull's slot
     // is always counted, so the limit holds whether or not the hull is on.
     if (imported.parts) {
@@ -4144,10 +4280,15 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     streamSettings.streamBias = options.streamBias;
     streamSettings.viewDistance = static_cast<float>(options.streamDistance / kMetresPerVoxel); // 0 = unlimited
     streamSettings.prefetch = 0.0f;
+    streamSettings.minCell = detailMinCell(options); // M13c: the detail floor (chunks coarser than it are allowed)
+    // M13c: the floor applies only beyond the editing reach of an interactive run (nearer chunks stay Full and
+    // editable). The check runs have no editing: the floor applies at every distance.
+    streamSettings.floorNear = options.checkRun ? 0.0f : kEditReachVoxels;
     bool streamPolicyRun = false;      // the policy has run
     vec3 streamPolicyCamera{};         // the camera at its last run
     uint64_t streamPolicyFrame = 0;    // the frame of its last run
     bool streamTiersChanged = false;   // the last commit integrated tier requests
+    uint64_t editsDroppedSeen = 0;     // World::StreamStats::editsDropped at the last logged batch (M13c)
     bool streamWholeUpload = false;    // this frame settled the world: the GPU copy is uploaded whole
     // --stream-check: the fly goes along +x from the start camera (frame 0) to kStreamFinalFrame.
     const vec3 streamStart = camera.position;
@@ -4304,7 +4445,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     ObjectDemo objectDemo;
     if (!physicsOn && (objectsEnabled || editing))
         buildObjectDemo(objectDemo, sceneInfo.defaultCamera, options.sceneSize,
-                        objectsEnabled ? options.objects : 0);
+                        objectsEnabled ? options.objects : 0, options.objectScale);
     double objectClock = 0.0;     // demo time (s): advances 1/kObjectFramesPerSecond per frame
     double modelClock = 0.0;      // M13: the --model-objects clip time (s), the same rate and pause
     std::vector<voxel::RigidTransform> modelFirstPose; // --object-check: the parts' transforms of frame 0
@@ -4580,7 +4721,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             const float pickScale = lodOn ? voxel::lodScale(options.lodBias, std::tan(0.5f * camera.verticalFov),
                                                             streamRenderHeight(options, swapchain.extent()))
                                           : 0.0f;
-            const std::optional<voxel::LodView> pick = pickTruncatedView(voxelWorld, camera.position, pickScale);
+            const std::optional<voxel::LodView> pick =
+                pickTruncatedView(voxelWorld, camera.position, pickScale, detailMinCell(options));
             const voxel::LodView* pickLod = pick ? &*pick : nullptr;
             if (!captured || !window.mouseDown(MouseButton::Left)) nextEraseAt = 0.0;
             if (!captured || !window.mouseDown(MouseButton::Right)) nextPlaceAt = 0.0;
@@ -4734,6 +4876,17 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         // of this frame. Commits never wait for the chunk workers (--edit-check settles each edit
         // over the following frames). An update that cannot be done in place (a grown array, or
         // more than the staging buffer holds) uploads the whole world, after the device is idle.
+        // M13c: edits that hit a chunk that is not Full are dropped (voxel/world.hpp "Edits"). Logged when the
+        // count rises: once per batch that lost edits.
+        if (streaming) {
+            const uint64_t dropped = voxelWorld.streamStats().editsDropped;
+            if (dropped > editsDroppedSeen) {
+                TV_LOG_INFO("stream: %llu edit(s) dropped in chunks that are not Full (%llu in total)",
+                            static_cast<unsigned long long>(dropped - editsDroppedSeen),
+                            static_cast<unsigned long long>(dropped));
+                editsDroppedSeen = dropped;
+            }
+        }
         {
             voxel::CommitOptions commitOptions;
             // M12: a streamed world takes the tier results of --stream-budget per commit; while an edit
@@ -4883,6 +5036,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         params.lod.enabled = lodChecking ? frameNumber / options.lodCheck == 1 : lodOn;
         params.lod.bias = options.lodBias;
         params.lod.truncated = voxelWorld.hasTruncation(); // M12: coarse chunks (their nodes are bound)
+        params.lod.minCell = detailMinCell(options);      // M13c: the detail floor (the LOD data is bound with it)
         if (cacheNoising) params.pathTrace.seed = kCacheNoiseSeeds[noisePhase % 2];
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
@@ -5201,7 +5355,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                 else
                     world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
                 const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
-                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
+                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers,
+                                                          detailMinCell(options)) && passed;
             } else {
                 TV_LOG_INFO("stream-check (b): skipped (--scene-size above %u)", kStreamExactMaxSize);
             }
@@ -5279,7 +5434,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                 else
                     world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
                 const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
-                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
+                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers,
+                                                          detailMinCell(options)) && passed;
             }
             const voxel::LodData worldLod = worldLodData(voxelWorld);
             if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options, lastFrameCounted, &worldLod,

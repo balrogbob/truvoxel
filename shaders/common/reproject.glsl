@@ -150,7 +150,7 @@ bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, v
 // M8 object tap test (reprojection.hpp, tapAcceptedObject): the texel must be a hit of the same
 // instance (instId = slot + 1); the face test is on the local normals (equal codes, or coarse:
 // dot(nPrev, nf) >= 0); the plane test is in object space: qL = transformPoint(prevWorldToObject,
-// hitPoint(prev, tap, prev t)) and |dot(qL - pL, nf)| <= tol. inst = the current frame's record
+// hitPoint(prev, tap, prev t)) and k * |dot(qL - pL, nf)| <= tol (k = the instance's scale). inst = the current frame's record
 // of that slot (its prev matrices are the ones used).
 bool tvTapAcceptedObject(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, uint instId, ivec3 nf,
                          vec3 pL, float tol, bool coarse, TvInstance inst) {
@@ -172,7 +172,9 @@ bool tvTapAcceptedObject(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, uint 
     precise vec3 qL = tvXformPoint(inst.prevWorldToObject, q);
     precise vec3 diff = qL - pL;
     precise float planeDist = (diff.x * float(nf.x) + diff.y * float(nf.y)) + diff.z * float(nf.z);
-    return abs(planeDist) <= tol;
+    // The distance in world voxels is k times the object-space one (k = 1 / tvInvScale, exact):
+    // the same world tolerance as at k = 1 (reprojection.cpp tapAcceptedObject).
+    return abs(planeDist) * (1.0 / tvInvScale(inst.objectToWorld)) <= tol;
 }
 
 #endif // TV_REPROJECT_GLSL

@@ -134,7 +134,7 @@ bool sameResetKey(const FrameUniforms& a, const FrameUniforms& b) {
            a.skyHorizon == b.skyHorizon && a.skyGround == b.skyGround &&
            a.maxBounces == b.maxBounces && a.seed == b.seed &&
            (a.lodNodes != 0) == (b.lodNodes != 0) &&
-           (a.lodNodes == 0 || a.lodScale == b.lodScale) &&
+           (a.lodNodes == 0 || a.lodScale == b.lodScale) && a.lodMinCell == b.lodMinCell &&
            (a.hwCullMask != 0) == (b.hwCullMask != 0);
 }
 
@@ -622,9 +622,17 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     // Level of detail (M7, voxel/lod.hpp): the same LodView for every traversal of the frame.
     // Truncated nodes (M12, lod.hpp "Truncation") need the LOD nodes and records bound even with
     // the distance LOD off; then lodScale stays 0 (no distance leaves).
-    const bool lodBound = params.lod.enabled || params.lod.truncated;
+    // M13c detail floor: the LOD data is bound with it too (LodView::enabled is true with
+    // minCell > 1 and nodes present), so the GPU and CPU see the same floor.
+    const bool floorOn = params.lod.minCell > 1;
+    TV_ASSERT(params.lod.minCell <= 1 ||
+                  (std::has_single_bit(static_cast<uint32_t>(params.lod.minCell)) &&
+                   params.lod.minCell <= 128),
+              "LodSettings::minCell %d: a power of two in 2..128", params.lod.minCell);
+    const bool lodBound = params.lod.enabled || params.lod.truncated || floorOn;
     uniforms.lodScale =
         params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
+    uniforms.lodMinCell = floorOn ? static_cast<uint32_t>(params.lod.minCell) : 0u;
     uniforms.lodNodes = lodBound ? scene.lod() : 0;
     uniforms.lodRecords = lodBound ? scene.lodRecords() : 0;
 

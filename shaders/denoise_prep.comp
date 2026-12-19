@@ -12,6 +12,7 @@
 
 #include "common/bindless.glsl"
 #include "common/camera.glsl"
+#include "common/scene_traverse.glsl"
 #include "common/pt_common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -49,25 +50,15 @@ bool shadingHit(uvec4 v) {
     return tvVisHit(v) && tvVisFaceCode(v) != 0u;
 }
 
-// Object-local vector to world space for an object hit (the tvXformVector order of
-// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
-vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
-    if (inst == 0u)
-        return v;
-    TvInstanceRef ir = TvInstanceRef(instances);
-    vec3 r;
-    for (int k = 0; k < 3; ++k) {
-        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
-        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
-        r[k] = x;
-    }
-    return r;
-}
-
 // World-space shading normal of a hit: tvShadingNormal on the stored normal and the (local, for
-// object hits) face, rotated to world space for object hits.
+// object hits) face. Object hits: a unit world normal, tvObjectNormal (objectToWorld, then / k;
+// scene_traverse.glsl). Identity for world pixels.
 vec3 tvVisShadingNormal(uvec4 vis, uint stored, uint64_t instances) {
-    return tvObjToWorldDir(tvVisInstance(vis), instances, tvShadingNormal(stored, tvVisNormal(vis)));
+    const vec3 nLocal = tvShadingNormal(stored, tvVisNormal(vis));
+    const uint inst = tvVisInstance(vis);
+    if (inst == 0u)
+        return nLocal;
+    return tvObjectNormal(TvInstanceRef(instances).i[inst - 1u].objectToWorld, nLocal);
 }
 
 // Demodulated illumination of a history entry: (mean - Le) / albedo, per channel, clamped

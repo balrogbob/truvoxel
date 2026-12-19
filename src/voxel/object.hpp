@@ -1,27 +1,32 @@
 #pragma once
 // Moving voxel objects (M8 part 2, docs/PLAN.md §6.2). An object is a small sparse 64-tree of
 // its own (its "shape", in object space: voxel (x, y, z) occupies [x, x+1)^3, 0 <= x <
-// 4^rootLevel) placed in the world by a rigid transform (rotation + translation, no scale).
+// 4^rootLevel) placed in the world by a transform: rotation, translation and a uniform
+// power-of-two scale (M13c: a shape voxelized at half, quarter or eighth density is drawn at
+// its full size, each of its voxels 2, 4 or 8 world voxels across).
 // Rays are tested against the world tree and against every object whose world bounds they
 // cross, each object in its own space; the nearest hit wins. Objects are traversed at full
 // detail (no LOD) and are not light sources for NEE (an emissive object is reached by
 // bounces, with weight 1, like a collapsed LOD cell).
 //
-// Transforms. RigidTransform {rotation q (unit quaternion x, y, z, w), position, pivot}:
-//   world = R(q) * (local - pivot) + position.
+// Transforms. RigidTransform {rotation q (unit quaternion x, y, z, w), position, pivot,
+// scale k in {1, 2, 4, 8}}:
+//   world = k * R(q) * (local - pivot) + position.
 // Its float matrices are computed on the CPU in double and rounded once to float (both the
 // CPU ray casts and the GPU use exactly these floats):
-//   objectToWorld = [R | position - R * pivot]
-//   worldToObject = [R^T | pivot - R^T * position]
+//   objectToWorld = [k R | position - k R * pivot]
+//   worldToObject = [R^T / k | pivot - R^T * position / k]
+// (k = 1 gives exactly the M8 matrices; any other scale value is treated as 1.)
 // (R from q normalized in double: the usual 1 - 2(yy + zz), ... expression.)
 // Applying a Mat3x4 m (rows r0, r1, r2; each (a, b, c, d)) in float, in this order (`precise`
 // on the GPU, -ffp-contract=off on the CPU):
 //   point:  out.i = ((a * p.x + b * p.y) + c * p.z) + d
 //   vector: out.i = (a * v.x + b * v.y) + c * v.z
 // A ray (o, d) in world space becomes (worldToObject point o, worldToObject vector d) in
-// object space; d keeps its length up to rounding, so the object-space t is used as the hit's
-// world t directly (no rescale). A hit's world face normal is objectToWorld vector of its
-// axis normal (not an integer vector).
+// object space; d keeps its direction and is scaled by 1 / k (exact: k is a power of two),
+// so the object-space t is the hit's world t directly (no rescale). A hit's world face normal
+// is objectToWorld vector of its axis normal, times 1 / k (exact; unit length up to the
+// rotation's rounding, not an integer vector).
 //
 // Scene ray cast (CPU reference of the GPU's tvTraceScene):
 //   best = raycast(world, ray, tMax, lod) as instance 0 (lodRecord etc. as today)
@@ -78,6 +83,7 @@ struct RigidTransform {
     quat rotation{};
     vec3 position{};
     vec3 pivot{}; // object-space point that sits at `position`
+    float scale = 1.0f; // 1, 2, 4 or 8: world voxels per shape voxel (M13c)
 };
 
 // 3 rows of (a, b, c, d): out_i = row_i . (v, 1) for points.
@@ -88,6 +94,13 @@ Mat3x4 objectToWorld(const RigidTransform& t);
 Mat3x4 worldToObject(const RigidTransform& t);
 vec3 transformPoint(const Mat3x4& m, vec3 p);   // the float order above
 vec3 transformVector(const Mat3x4& m, vec3 v);
+// A shape's face normal (or any object-space unit vector) in world space: transformVector(m, n)
+// times 1 / k, k the scale baked into objectToWorld m (recovered exactly: a power of two).
+// The GPU's tvObjectNormal is the same arithmetic.
+vec3 objectNormalToWorld(const Mat3x4& objectToWorld, vec3 n);
+// 1 / k of an objectToWorld matrix (k = 1, 2, 4 or 8, the scale baked into it; exact). Used
+// where a world distance is measured in object space (reprojection: distance = k * object).
+float objectInvScale(const Mat3x4& objectToWorld);
 
 struct Aabb {
     vec3 min{};

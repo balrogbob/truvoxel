@@ -21,7 +21,14 @@
 //   c = vec3(cellMin) + 0.5f * float(s)           (per component: float(cellMin[a]) + 0.5f * float(s))
 //   d = c - camera;  dist2 = (d.x * d.x + d.y * d.y) + d.z * d.z
 // i.e. the cell is at most `bias` pixels across on screen at the distance of its centre
-// (scale = lodScale below). scale <= 0 never makes a leaf.
+// (scale = lodScale below). scale <= 0 never makes a leaf by distance.
+// Detail floor (M13c, LodView::minCell, FrameUniforms::lodMinCell): with minCell m >= 2 (a
+// power of two, 2..128), every cell with s <= m is a leaf whatever the distance: the descent
+// stops at the first cell of m voxels or less (cells halve or quarter going down, so that is
+// a cell of exactly m unless the distance rule stopped it earlier; the distance rule still
+// decides for the larger cells and can only make leaves coarser). m <= 1: no floor. Nothing finer than m voxels is drawn anywhere in the world:
+// the user's `--detail` setting trades sharpness for speed and memory (objects are not
+// affected; their density is RigidTransform::scale).
 //
 // Descent (lodQuery; the GPU and CPU traversals implement exactly this decision for the cell
 // they are in). Start at the root node (node 0, level L = rootLevel; the root cell itself is
@@ -256,10 +263,11 @@ struct LodView {
     std::span<const NodeLod> nodes; // buildLod(tree, ...).nodes of the tree being traversed
     vec3 camera{};                  // tree space (FrameUniforms::cameraPosition)
     float scale = 0.0f;             // FrameUniforms::lodScale
+    int32_t minCell = 0;            // FrameUniforms::lodMinCell: detail floor (<= 1: none)
     // The same build's records. May be empty (traversal needs only the nodes): hits then
     // still report the record index, with attr = {} (no appearance).
     std::span<const LodRecord> records;
-    bool enabled() const { return !nodes.empty() && scale > 0.0f; }
+    bool enabled() const { return !nodes.empty() && (scale > 0.0f || minCell > 1); }
 };
 
 // scale = (bias * (2 * tanHalfFovY)) / float(renderHeight), evaluated in float in that order

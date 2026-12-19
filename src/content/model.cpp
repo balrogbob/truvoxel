@@ -85,6 +85,12 @@ bool nonDegenerate(const double p0[3], const double p1[3], const double p2[3]) {
     return std::sqrt(cx * cx + cy * cy + cz * cz) > kDegenerateArea;
 }
 
+// ModelSettings::objectScale (M13c): 1, 2, 4 or 8.
+bool validObjectScale(uint32_t k) { return k == 1 || k == 2 || k == 4 || k == 8; }
+// The density parts are voxelized at: the world's voxels per metre divided by the object scale.
+double partVoxelsPerMetre(const ModelSettings& settings) {
+    return settings.voxelsPerMetre / static_cast<double>(settings.objectScale);
+}
 // Per part, computed once at load: the node, its rest scale S (sign included) and its pivot.
 struct PartRest {
     int32_t node = -1;
@@ -234,6 +240,10 @@ bool VoxelModel::load(const std::filesystem::path& path, MaterialTable& table, c
         if (error) *error = "model: voxels per metre must be positive";
         return false;
     }
+    if (!validObjectScale(settings.objectScale)) {
+        if (error) *error = "model: objectScale must be 1, 2, 4 or 8";
+        return false;
+    }
     m_groups.clear();
     m_parts.reset();
     if (!loadGltf(path, m_gltf, error)) return false;
@@ -338,7 +348,8 @@ bool VoxelModel::load(const std::filesystem::path& path, MaterialTable& table, c
     auto cache = std::make_shared<PartCache>();
     cache->nodeCount = m_gltf.nodes.size();
     cache->voxelsPerMetre = vpm;
-    partRests(m_gltf, vpm, cache->parts);
+    // The pivots are in the parts' own voxels: the parts are voxelized at vpm / objectScale.
+    partRests(m_gltf, partVoxelsPerMetre(m_settings), cache->parts);
     m_parts = std::move(cache);
     return true;
 }
@@ -416,7 +427,9 @@ void VoxelModel::boundsMetres(double min[3], double max[3]) const {
 bool VoxelModel::buildParts(std::vector<Part>& out, std::string* error) const {
     out.clear();
     const std::vector<Affine> rest = restPose(m_gltf);
-    const double vpm = m_settings.voxelsPerMetre;
+    // M13c: the parts are voxelized at vpm / objectScale (their voxels are objectScale world voxels
+    // across; partTransforms scales them back up by the same factor).
+    const double vpm = partVoxelsPerMetre(m_settings);
     const uint32_t materialCount = static_cast<uint32_t>(m_gltf.materials.size());
     for (int32_t node : partNodes(m_gltf)) {
         const Affine& w = rest[static_cast<size_t>(node)];
@@ -443,7 +456,26 @@ bool VoxelModel::buildParts(std::vector<Part>& out, std::string* error) const {
         Part part;
         part.node = node;
         part.shape = std::make_shared<voxel::VoxelTree>(level);
-        if (!vox.empty()) vox.voxelizeInto(lo, hi, ivec3(0, 0, 0) - lo, *part.shape);
+        if (!vox.empty()) {
+            // The whole part, threaded (Voxelizer::voxelize, the same voxels as voxelizeInto), in z
+            // slabs so that the temporary list holds one slab at a time. The slab edges are multiples
+            // of kSlab (itself a multiple of the voxelizer's 64-voxel blocks), so no block lies on two
+            // slabs and none is computed twice: the first slab is the part of the first kSlab-aligned
+            // range that the bounds cover.
+            constexpr int32_t kSlab = 256;
+            std::vector<VoxelOut> slab;
+            for (int32_t z = lo.z; z < hi.z;) {
+                const int32_t aligned = z - (((z % kSlab) + kSlab) % kSlab); // the slab's aligned start
+                const int32_t zEnd = std::min(hi.z, aligned + kSlab);
+                slab.clear();
+                vox.voxelize(ivec3(lo.x, lo.y, z), ivec3(hi.x, hi.y, zEnd), slab, 0);
+                z = zEnd;
+                for (const VoxelOut& v : slab) {
+                    const ivec3 q = v.p - lo;
+                    if (part.shape->contains(q)) part.shape->set(q, v.attr);
+                }
+            }
+        }
         part.pivot = vec3(static_cast<float>(-lo.x), static_cast<float>(-lo.y), static_cast<float>(-lo.z));
         out.push_back(std::move(part));
     }
@@ -491,6 +523,9 @@ void VoxelModel::partTransforms(int32_t animation, double time, const Placement&
                            static_cast<float>(placement.position[1] + rt[1]),
                            static_cast<float>(placement.position[2] + rt[2]));
         tr.pivot = part.pivot;
+        // M13c: each part voxel is objectScale world voxels across (the parts were voxelized at
+        // vpm / objectScale, so their size in the world is unchanged).
+        tr.scale = static_cast<float>(m_settings.objectScale);
         out.push_back(tr);
     }
 }

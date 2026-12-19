@@ -356,8 +356,8 @@ TV_TEST(WorldStreamPolicyTiersRaysMatchFull) {
     TV_CHECK(w.streamStats().chunks[uint32_t(ChunkTier::Full)] > 0);
     const VoxelTree full = fullTerrain(*src);
     const World ref = World::fromTree(full, mats, 2);
-    const LodView lodStream{w.lodNodes(), camera, scale, w.lodRecords()};
-    const LodView lodFull{ref.lodNodes(), camera, scale, ref.lodRecords()};
+    const LodView lodStream{w.lodNodes(), camera, scale, 0, w.lodRecords()};
+    const LodView lodFull{ref.lodNodes(), camera, scale, 0, ref.lodRecords()};
     std::mt19937 rng(0x7A11);
     int mismatches = 0;
     int hits = 0;
@@ -673,8 +673,8 @@ TV_TEST(WorldStreamCrustTiersRaysMatchFull) {
         w.commit(opt);
         if (ci == 0 || ci + 1 == std::size(cameras)) // validate() rebuilds the LOD: twice is enough
             TV_CHECK(w.validate());
-        const LodView lodStream{w.lodNodes(), camera, scale, w.lodRecords()};
-        const LodView lodFull{ref.lodNodes(), camera, scale, ref.lodRecords()};
+        const LodView lodStream{w.lodNodes(), camera, scale, 0, w.lodRecords()};
+        const LodView lodFull{ref.lodNodes(), camera, scale, 0, ref.lodRecords()};
         for (int i = 0; i < 1500; ++i) {
             const vec3 target{float(rng() % 512), 8.0f, float(rng() % 512)};
             const Ray ray{camera, tv::normalize(target - camera)};

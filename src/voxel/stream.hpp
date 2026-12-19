@@ -12,7 +12,11 @@
 // minus `prefetch` (clamped at 0). With scale = lodScale(streamBias, tanHalfFovY, height)
 // (lod.hpp), the chunk gets the coarsest tier t in {L4, L3, L2} with
 //     d * scale >= truncatedCellSize(t) * (1 + kStreamSafety)
-// and Full if none qualifies; Absent if d > viewDistance (viewDistance <= 0: unlimited) or
+// and Full if none qualifies; a detail floor (StreamSettings::minCell = m >= 2, the world's
+// LodView::minCell) also allows every tier t with truncatedCellSize(t) <= m at any distance
+// (the coarsest such tier is the least the chunk gets), since the floor already draws those
+// groups as leaves, but only for chunks with d >= StreamSettings::floorNear (nearer chunks
+// keep the distance rule, so they can be Full and editable); Absent if d > viewDistance (viewDistance <= 0: unlimited) or
 // the source has no content there. Every point of the chunk is at least d from the camera,
 // so every group of a truncated node satisfies lodIsLeaf at lodScale(streamBias): with
 // lodBias >= streamBias (and a still camera, prefetch 0) a fully streamed view is the same
@@ -70,6 +74,8 @@ struct StreamSettings {
     float streamBias = 2.0f;     // pixels per truncated cell (>= lodBias would be invisible)
     float viewDistance = 0.0f;   // voxels; 0 = unlimited
     float prefetch = 0.0f;       // voxels subtracted from d (motion margin)
+    int32_t minCell = 0;         // M13c detail floor (= the renderer's LodView::minCell)
+    float floorNear = 0.0f;      // voxels: the tier floor applies only at d >= floorNear
 };
 
 struct StreamRequest {

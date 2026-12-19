@@ -351,17 +351,17 @@ TV_TEST(LodScaleFormula) {
 
 TV_TEST(LodIsLeafOffWhenDisabled) {
     std::vector<NodeLod> lodNodes(1);
-    const LodView noNodes{std::span<const NodeLod>{}, vec3{0.0f, 0.0f, 0.0f}, 1.0f, {}};
+    const LodView noNodes{std::span<const NodeLod>{}, vec3{0.0f, 0.0f, 0.0f}, 1.0f, 0, {}};
     TV_CHECK(!lodIsLeaf(noNodes, ivec3{0, 0, 0}, 1 << 20));
-    const LodView zeroScale{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, {}};
+    const LodView zeroScale{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, 0, {}};
     TV_CHECK(!lodIsLeaf(zeroScale, ivec3{1000, 0, 0}, 1));
-    const LodView on{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, {}};
+    const LodView on{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, 0, {}};
     TV_CHECK(lodIsLeaf(on, ivec3{100000, 0, 0}, 16));
 }
 
 TV_TEST(LodIsLeafThreshold) {
     std::vector<NodeLod> lodNodes(1);
-    const LodView view{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, {}};
+    const LodView view{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, 0, {}};
     // Cell of size 16 at (x, 0, 0): centre (x + 8, 8, 8); leaf iff dist2 * 0.01 >= 256,
     // i.e. dist2 >= 25600. Values chosen well away from the boundary.
     // x = 100: dist2 = 108^2 + 8^2 + 8^2 = 11792 (not a leaf).
@@ -511,7 +511,7 @@ TV_TEST(LodQueryDisabledMatchesTree) {
         tree.set(ivec3{pos(gen), pos(gen), pos(gen)}, VoxelAttr{static_cast<uint16_t>(1 + i % 5), 9});
     fillBlock(tree, 2, 2, 2);
     const LodData data = buildLod(tree);
-    const LodView disabled{data.nodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, data.records};
+    const LodView disabled{data.nodes, vec3{0.0f, 0.0f, 0.0f}, 0.0f, 0, data.records};
     for (int32_t z = 0; z < 16; ++z)
         for (int32_t y = 0; y < 16; ++y)
             for (int32_t x = 0; x < 16; ++x) {
@@ -555,7 +555,7 @@ TV_TEST(LodQueryFarCameraGroupsAreLeaves) {
     const LodData data = buildLod(tree);
     // Far away and a large scale: at the root every group (size 8) is a leaf, so each voxel
     // answers with its group: level 2 * 2 - 1 = 3, min corner v & ~7.
-    const LodView view{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, data.records};
+    const LodView view{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, 0, data.records};
     const uint32_t rootGroups = data.nodes[0].groups;
     TV_CHECK(rootGroups != 0); // the far root groups are not all empty in this scene
     for (int32_t z = 0; z < 16; ++z)
@@ -642,7 +642,7 @@ TV_TEST(LodDominantPrefersSurface) {
 
     // Far camera, scale chosen so that 2-voxel groups are leaves and 4- and 8-cells are not.
     // Each group of the node answers with its surface voxel: material 2 for gy = 1, else 1.
-    const LodView view{lod, vec3{-1000.0f, 5.5f, 5.5f}, 0.003f, data.records};
+    const LodView view{lod, vec3{-1000.0f, 5.5f, 5.5f}, 0.003f, 0, data.records};
     for (int32_t z = 4; z < 8; ++z)
         for (int32_t y = 4; y < 8; ++y)
             for (int32_t x = 4; x < 8; ++x) {
@@ -665,8 +665,8 @@ TV_TEST(LodGroupRecordMatchesQuery) {
     tree.fillBox(ivec3{48, 0, 16}, ivec3{64, 24, 64}, VoxelAttr{8, 0});
     const LodData data = buildLod(tree);
     // A far camera (every group a leaf) and a near one (a mix of leaf sizes).
-    const LodView views[2] = {LodView{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, data.records},
-                              LodView{data.nodes, vec3{20.0f, 20.0f, -30.0f}, 0.05f, data.records}};
+    const LodView views[2] = {LodView{data.nodes, vec3{-1.0e5f, -1.0e5f, -1.0e5f}, 1.0f, 0, data.records},
+                              LodView{data.nodes, vec3{20.0f, 20.0f, -30.0f}, 0.05f, 0, data.records}};
     for (const LodView& view : views) {
         int checked = 0;
         for (int32_t z = 0; z < 64; ++z)
@@ -1344,4 +1344,224 @@ TV_TEST(LodBuilderConcurrentChunks) {
 
     for (size_t k = 0; k < chunks.size(); ++k)
         TV_CHECK(sameChunkBuild(serial[k], parallel[k]));
+}
+
+// ---- Detail floor (M13c, LodView::minCell) ----------------------------------------------------
+
+TV_TEST(LodIsLeafDetailFloor) {
+    std::vector<NodeLod> lodNodes(1);
+    const vec3 cams[] = {vec3{0.0f, 0.0f, 0.0f}, vec3{1.0e5f, -1.0e5f, 3.0e4f}, vec3{100.0f, 100.0f, 100.0f}};
+    // scale 0: the floor alone decides, at any distance: cells of at most minCell are leaves.
+    for (int32_t m : {2, 8, 32, 128})
+        for (const vec3& cam : cams) {
+            const LodView view{lodNodes, cam, 0.0f, m, {}};
+            for (int32_t s : {1, 2, 4, 8, 16, 32, 64, 128, 256})
+                TV_CHECK_EQ(lodIsLeaf(view, ivec3{0, 0, 0}, s), s <= m);
+        }
+    // No floor (0 or 1) and scale 0: no leaves at all.
+    for (int32_t m : {0, 1}) {
+        const LodView view{lodNodes, cams[0], 0.0f, m, {}};
+        TV_CHECK(!lodIsLeaf(view, ivec3{0, 0, 0}, 1));
+        TV_CHECK(!lodIsLeaf(view, ivec3{0, 0, 0}, 256));
+    }
+    // Floor 8 with distance: a size-16 cell at the origin (centre (8,8,8), dist2 192, 192 * 0.01
+    // < 256) is not a leaf; a size-8 cell is one by the floor, and so is a size-4 one.
+    const LodView nearCamera{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, 8, {}};
+    TV_CHECK(!lodIsLeaf(nearCamera, ivec3{0, 0, 0}, 16));
+    TV_CHECK(lodIsLeaf(nearCamera, ivec3{0, 0, 0}, 8));
+    TV_CHECK(lodIsLeaf(nearCamera, ivec3{0, 0, 0}, 4));
+    // Above the floor the distance rule still decides: size 16 at x = 200 is a leaf (the
+    // threshold test above, scale 0.1, camera at the origin), at x = 100 it is not.
+    const LodView floor8{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, 8, {}};
+    TV_CHECK(lodIsLeaf(floor8, ivec3{200, 0, 0}, 16));
+    TV_CHECK(!lodIsLeaf(floor8, ivec3{100, 0, 0}, 16));
+    // A floor of 128 leaves every cell of at most 128 at any distance, and a 256 cell far away.
+    const LodView floor128{lodNodes, vec3{0.0f, 0.0f, 0.0f}, 0.1f, 128, {}};
+    TV_CHECK(lodIsLeaf(floor128, ivec3{100, 0, 0}, 16));
+    TV_CHECK(!lodIsLeaf(floor128, ivec3{0, 0, 0}, 256));
+    TV_CHECK(lodIsLeaf(floor128, ivec3{0, 0, 0}, 128));
+    // scale <= 0 never makes a leaf by distance, negative scales included: a size-16 cell at
+    // x = 1000 would be one by the distance rule for scale -0.1 (dist2 * 0.01 >= 256), but not
+    // now; the floor still applies to cells of at most 8.
+    const LodView negative{lodNodes, vec3{0.0f, 0.0f, 0.0f}, -0.1f, 8, {}};
+    TV_CHECK(!lodIsLeaf(negative, ivec3{1000, 0, 0}, 16));
+    TV_CHECK(lodIsLeaf(negative, ivec3{1000, 0, 0}, 8));
+    // No nodes: LodView::enabled() is false, so the floor does nothing.
+    const LodView noNodes{std::span<const NodeLod>{}, vec3{0.0f, 0.0f, 0.0f}, 0.0f, 128, {}};
+    TV_CHECK(!noNodes.enabled());
+    TV_CHECK(!lodIsLeaf(noNodes, ivec3{0, 0, 0}, 1));
+}
+
+namespace {
+
+// Brute-force reference of lodQuery (lod.hpp), by coarsening the tree densely. Level e is the
+// grid of cells of size 2^e (extent >> e per axis). solid[e]: the LOD solidity of the cell: a voxel
+// is solid as itself; an odd-e cell (a group) is solid when at least 4 of its 8 children (node
+// cells of size 2^(e-1)) are; an even-e cell (a node) is solid when it holds a solid voxel and at
+// least 4 of its 8 groups are solid. occ[e]: the cell holds a solid voxel.
+struct Coarsened {
+    std::vector<std::vector<uint8_t>> solid;
+    std::vector<std::vector<uint8_t>> occ;
+};
+
+size_t cellIndex(ivec3 c, int32_t dim) {
+    return (static_cast<size_t>(c.z) * static_cast<size_t>(dim) + static_cast<size_t>(c.y)) *
+               static_cast<size_t>(dim) +
+           static_cast<size_t>(c.x);
+}
+
+ivec3 shiftRight(ivec3 a, int32_t s) { return ivec3{a.x >> s, a.y >> s, a.z >> s}; }
+
+Coarsened coarsenTree(const VoxelTree& tree) {
+    const int32_t n = tree.extent();
+    int32_t top = 0;
+    while ((1 << top) < n)
+        ++top;
+    Coarsened c;
+    c.solid.resize(static_cast<size_t>(top) + 1);
+    c.occ.resize(static_cast<size_t>(top) + 1);
+    const size_t voxels = static_cast<size_t>(n) * static_cast<size_t>(n) * static_cast<size_t>(n);
+    c.solid[0].assign(voxels, 0);
+    c.occ[0].assign(voxels, 0);
+    for (int32_t z = 0; z < n; ++z)
+        for (int32_t y = 0; y < n; ++y)
+            for (int32_t x = 0; x < n; ++x)
+                if (tree.get(ivec3{x, y, z})) {
+                    c.solid[0][cellIndex(ivec3{x, y, z}, n)] = 1;
+                    c.occ[0][cellIndex(ivec3{x, y, z}, n)] = 1;
+                }
+    for (int32_t e = 1; e <= top; ++e) {
+        const int32_t dim = n >> e;
+        const int32_t prev = dim * 2;
+        const size_t cells = static_cast<size_t>(dim) * static_cast<size_t>(dim) * static_cast<size_t>(dim);
+        c.solid[static_cast<size_t>(e)].assign(cells, 0);
+        c.occ[static_cast<size_t>(e)].assign(cells, 0);
+        for (int32_t z = 0; z < dim; ++z)
+            for (int32_t y = 0; y < dim; ++y)
+                for (int32_t x = 0; x < dim; ++x) {
+                    int32_t count = 0;
+                    bool any = false;
+                    for (int32_t dz = 0; dz < 2; ++dz)
+                        for (int32_t dy = 0; dy < 2; ++dy)
+                            for (int32_t dx = 0; dx < 2; ++dx) {
+                                const size_t k = cellIndex(ivec3{2 * x + dx, 2 * y + dy, 2 * z + dz}, prev);
+                                count += c.solid[static_cast<size_t>(e) - 1][k];
+                                any = any || c.occ[static_cast<size_t>(e) - 1][k] != 0;
+                            }
+                    const bool group = e % 2 == 1;
+                    const size_t idx = cellIndex(ivec3{x, y, z}, dim);
+                    c.solid[static_cast<size_t>(e)][idx] = (count >= 4 && (group || any)) ? 1 : 0;
+                    c.occ[static_cast<size_t>(e)][idx] = any ? 1 : 0;
+                }
+    }
+    return c;
+}
+
+// The leaf rule (lod.hpp) written out again, independently of lodIsLeaf.
+bool refIsLeaf(const LodView& view, ivec3 cellMin, int32_t size) {
+    if (view.nodes.empty() || !(view.scale > 0.0f || view.minCell > 1))
+        return false;
+    if (view.minCell > 1 && size <= view.minCell)
+        return true;
+    if (!(view.scale > 0.0f))
+        return false;
+    const float s = static_cast<float>(size);
+    const float dx = (static_cast<float>(cellMin.x) + 0.5f * s) - view.camera.x;
+    const float dy = (static_cast<float>(cellMin.y) + 0.5f * s) - view.camera.y;
+    const float dz = (static_cast<float>(cellMin.z) + 0.5f * s) - view.camera.z;
+    const float dist2 = (dx * dx + dy * dy) + dz * dz;
+    return dist2 * (view.scale * view.scale) >= s * s;
+}
+
+struct RefCell {
+    bool solid = false;
+    ivec3 cellMin{};
+    uint32_t level = 0;
+};
+
+// The descent of lod.hpp, step by step, on the dense coarsening. At each node level L (root
+// first): the group of v (level 2L-1), then the child (level 2L-2; for L == 1 the voxel itself),
+// then the next node unless the child is empty.
+RefCell refQuery(const Coarsened& c, int32_t n, uint32_t rootLevel, const LodView& view, ivec3 v) {
+    for (uint32_t L = rootLevel; L >= 1; --L) {
+        const int32_t eg = 2 * static_cast<int32_t>(L) - 1;
+        const int32_t ec = 2 * static_cast<int32_t>(L) - 2;
+        const ivec3 gMin{v.x & ~((1 << eg) - 1), v.y & ~((1 << eg) - 1), v.z & ~((1 << eg) - 1)};
+        if (refIsLeaf(view, gMin, 1 << eg))
+            return RefCell{c.solid[static_cast<size_t>(eg)][cellIndex(shiftRight(gMin, eg), n >> eg)] != 0,
+                           gMin, static_cast<uint32_t>(eg)};
+        if (L == 1)
+            return RefCell{c.solid[0][cellIndex(v, n)] != 0, v, 0};
+        const ivec3 cMin{v.x & ~((1 << ec) - 1), v.y & ~((1 << ec) - 1), v.z & ~((1 << ec) - 1)};
+        const size_t k = cellIndex(shiftRight(cMin, ec), n >> ec);
+        if (refIsLeaf(view, cMin, 1 << ec))
+            return RefCell{c.solid[static_cast<size_t>(ec)][k] != 0, cMin, static_cast<uint32_t>(ec)};
+        if (c.occ[static_cast<size_t>(ec)][k] == 0)
+            return RefCell{false, cMin, static_cast<uint32_t>(ec)};
+    }
+    return RefCell{};
+}
+
+} // namespace
+
+TV_TEST(LodQueryDetailFloorMatchesCoarsening) {
+    VoxelTree tree(3); // 64^3
+    std::mt19937 gen(0xF100);
+    std::uniform_int_distribution<int32_t> pos(0, 63);
+    for (int i = 0; i < 500; ++i)
+        tree.set(ivec3{pos(gen), pos(gen), pos(gen)},
+                 VoxelAttr{static_cast<uint16_t>(1 + i % 7), static_cast<uint16_t>(i)});
+    tree.fillBox(ivec3{8, 8, 8}, ivec3{40, 40, 40}, VoxelAttr{7, 0});
+    tree.fillBox(ivec3{48, 0, 16}, ivec3{64, 24, 64}, VoxelAttr{8, 0});
+    const LodData data = buildLod(tree);
+    const Coarsened ref = coarsenTree(tree);
+    const int32_t n = tree.extent();
+
+    struct Case {
+        int32_t minCell;
+        float scale;
+        vec3 camera;
+    };
+    const Case cases[] = {
+        {0, 0.0f, vec3{32.0f, 32.0f, -200.0f}}, // plain descent (no floor, no distance leaves)
+        {0, 0.1f, vec3{20.0f, 20.0f, -30.0f}},  // distance only
+        {2, 0.0f, vec3{32.0f, 32.0f, -200.0f}}, // floor only
+        {8, 0.0f, vec3{32.0f, 32.0f, -200.0f}},
+        {8, 0.1f, vec3{20.0f, 20.0f, -30.0f}}, // floor and distance
+        {32, 0.0f, vec3{32.0f, 32.0f, -200.0f}},
+        {32, 0.1f, vec3{20.0f, 20.0f, -30.0f}},
+        {32, 1.0f, vec3{-1.0e5f, -1.0e5f, -1.0e5f}},
+    };
+    for (const Case& cs : cases) {
+        const LodView view{data.nodes, cs.camera, cs.scale, cs.minCell, data.records};
+        int mismatches = 0;
+        int floorViolations = 0;
+        int floorSized = 0;
+        int solidCells = 0;
+        for (int32_t z = 0; z < n; ++z)
+            for (int32_t y = 0; y < n; ++y)
+                for (int32_t x = 0; x < n; ++x) {
+                    const ivec3 v{x, y, z};
+                    const LodCell c = lodQuery(tree, &view, v);
+                    const RefCell r = refQuery(ref, n, tree.rootLevel(), view, v);
+                    if (c.solid != r.solid || !(c.cellMin == r.cellMin) || c.level != r.level)
+                        ++mismatches;
+                    if (c.solid)
+                        ++solidCells;
+                    // Nothing finer than the floor is drawn: every answer is a cell of at least
+                    // minCell voxels (the descent stops at the first cell of minCell or less,
+                    // so a floor-sized cell is the finest answer).
+                    if (cs.minCell > 1 && (1 << c.level) < cs.minCell)
+                        ++floorViolations;
+                    if (cs.minCell > 1 && (1 << c.level) == cs.minCell)
+                        ++floorSized;
+                }
+        TV_CHECK_EQ(mismatches, 0);
+        TV_CHECK_EQ(floorViolations, 0);
+        // Non-trivial: many voxels answer with a solid cell, and with a floor the answers are
+        // mostly floor-sized leaves.
+        TV_CHECK(solidCells >= 1000);
+        if (cs.minCell > 1)
+            TV_CHECK(floorSized >= 1000);
+    }
 }

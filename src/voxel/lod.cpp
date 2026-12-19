@@ -500,6 +500,14 @@ float lodScale(float bias, float tanHalfFovY, uint32_t renderHeight) {
 bool lodIsLeaf(const LodView& view, ivec3 cellMin, int32_t size) {
     if (!view.enabled())
         return false;
+    // Detail floor (lod.hpp): every cell of at most minCell voxels is a leaf, whatever the
+    // distance (the descent stops at the first cell of minCell or less). Integer comparison, so
+    // the GPU's identical test agrees exactly.
+    if (view.minCell > 1 && size <= view.minCell)
+        return true;
+    // scale <= 0 never makes a leaf by distance (lod.hpp; the GPU rule has the same test).
+    if (!(view.scale > 0.0f))
+        return false;
     const float s = static_cast<float>(size);
     const float cx = static_cast<float>(cellMin.x) + 0.5f * s;
     const float cy = static_cast<float>(cellMin.y) + 0.5f * s;

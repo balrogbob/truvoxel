@@ -117,8 +117,8 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                 ng = vec3(ngi);
             } else {
                 const TvInstance I = TvInstanceRef(f.instances).i[inst - 1u];
-                ns = tvXformVector(I.objectToWorld, tvShadingNormal(S.storedNormal, ngi));
-                ng = tvXformVector(I.objectToWorld, vec3(ngi));
+                ns = tvObjectNormal(I.objectToWorld, tvShadingNormal(S.storedNormal, ngi));
+                ng = tvObjectNormal(I.objectToWorld, vec3(ngi));
                 o = tvXformPoint(I.objectToWorld, tvOffsetFromFace(x, ngi, p, 1));
             }
 
@@ -157,13 +157,21 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                     const float cosS = dot(ld, ns);
                     if (cosL > 0.0 && dot(ld, ng) > 0.0 && cosS > 0.0) {
                         const float pdfLight = tvLuminance(Le) / f.lightTotalPower * pdfArea * dist2 / cosL;
-                        // Visible only if the ray reaches light voxel v itself (not a collapsed cell),
-                        // in the world (an object in between occludes it).
+                        // Visible in the world (an object in between occludes it) and the first hit's
+                        // cell contains v (pt_common.hpp, "Emissive NEE"): v itself at level 0; under
+                        // the detail floor (minCell > 1) a collapsed cell containing v counts too.
                         const TvSceneHit sh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f,
                                                            o, d, 1.0 + 1e-3);
-                        if (sh.hit.hit && sh.instance == 0u && sh.hit.level == 0u && sh.hit.voxel == v) {
-                            vec3 Ls = beta * albedo / kPi * Le * cosS / pdfLight
-                                      * tvMisPower(pdfLight, cosS / kPi);
+                        const bool floorOn = sc.lod.minCell > 1;
+                        if (sh.hit.hit && sh.instance == 0u &&
+                            (sh.hit.level == 0u || floorOn) &&
+                            tvCellContains(sh.hit.voxel, 1 << int(sh.hit.level), v)) {
+                            // Level 0: power-heuristic MIS against the bounce. A collapsed cell
+                            // under the floor is reached by NEE alone (no MIS; the bounce gives it
+                            // weight 0, below), so the weight is 1.
+                            const float wMis = sh.hit.level == 0u
+                                ? tvMisPower(pdfLight, cosS / kPi) : 1.0;
+                            vec3 Ls = beta * albedo / kPi * Le * cosS / pdfLight * wMis;
                             if (f.waterWidth != 0u) {
                                 Ls *= tvWaterTransmittance(f, o, ld, sqrt(dist2));
                             }
@@ -232,9 +240,12 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                 const float pdfLight = tvLuminance(Le2) / f.lightTotalPower * (1.0 / nF) * dist2 / cosLb;
                 L += beta * Le2 * tvMisPower(dot(wd, ns) / kPi, pdfLight);
             }
+        } else if (sc.lod.minCell > 1 && !specular && f.lightCount > 0u) {
+            // Under the detail floor a collapsed emissive cell is reached by NEE (pt_common.hpp,
+            // "Emissive NEE": the cell contains its light voxel): the bounce takes it with weight 0.
         } else if (tvLuminance(Le2) > 0.0 && -dot(wd, vec3(hit.normal)) > 0.0) {
-            // A collapsed emissive cell, or a specular hit: NEE never counts it, so the bounce
-            // takes it with weight 1.
+            // A collapsed emissive cell (no floor), or a specular hit: NEE never counts it, so the
+            // bounce takes it with weight 1.
             L += beta * Le2;
         }
 

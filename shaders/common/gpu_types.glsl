@@ -75,7 +75,7 @@ struct TvFrameUniforms {
     uint64_t hwTlas;       // accelerationStructureEXT(hwTlas)
     uint64_t hwPrims;      // TvHwPrimRef: uvec2 per box (HwBox::pack)
     uint hwCullMask;
-    uint hwPad0;
+    uint lodMinCell;   // M13c detail floor (lod.hpp LodView::minCell); 0 or 1 = none
     uint64_t hwPad1;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
@@ -351,6 +351,16 @@ float tvVisT(uvec4 v) { return uintBitsToFloat(v.z); }
 // the local axis normal rotated by the instance's objectToWorld (vector part, the
 // tvXformVector order: (a * n.x + b * n.y) + c * n.z, written out here so this file needs no
 // other include). `instances` = frame.instances (only read for object hits).
+// 1 / k of an objectToWorld matrix (object.cpp objectInvScale): its 3x3 part is k R with unit
+// columns of R, so the first column's length is k up to rounding; k is a power of two, so 1 / k
+// is built from the rounded log2 of that length as an exact float (exponent 127 - e).
+float tvInvScale(vec4 m[3]) {
+    const float len = sqrt(m[0].x * m[0].x + m[1].x * m[1].x + m[2].x * m[2].x);
+    if (!(len > 0.0 && len < 1.0e30)) return 1.0; // not a scaled rigid matrix: k = 1
+    const int e = int(round(log2(len)));
+    return uintBitsToFloat(uint(127 - e) << 23u);
+}
+
 vec3 tvVisWorldNormal(uvec4 v, uint64_t instances) {
     const vec3 n = vec3(tvVisNormal(v));
     const uint inst = tvVisInstance(v);
@@ -362,7 +372,8 @@ vec3 tvVisWorldNormal(uvec4 v, uint64_t instances) {
         precise float x = (m.x * n.x + m.y * n.y) + m.z * n.z;
         r[k] = x;
     }
-    return r;
+    // objectToWorld / k (exact): the unit world normal (objectNormalToWorld).
+    return r * tvInvScale(ir.i[inst - 1u].objectToWorld);
 }
 
 uint64_t tvVoxelKey(ivec3 v) {

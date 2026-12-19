@@ -49,7 +49,8 @@
 //   - a tap is kept iff prevTexel's instance == k, its face code equals nf's (or, coarse, its
 //     local normal satisfies dot(nPrev, nf) >= 0), and its local hit point
 //     qL = transformPoint(prevWorldToObject, hitPoint(prev, x, y, prev t)) satisfies
-//     |dot(qL - pL, nf)| <= tol.
+//     k * |dot(qL - pL, nf)| <= tol (k = the instance's scale; the world distance, so the
+//     same tolerance as at k = 1).
 // A world pixel (instance 0) keeps a tap only if the tap's texel is a world hit (instance 0)
 // and passes the test above, so history never crosses between the world and an object (a
 // surface an object uncovers starts over). Object pixels' history is otherwise reused like

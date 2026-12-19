@@ -34,10 +34,12 @@
 //           cosL = -dot(l, nl); cosS = dot(l, ns)
 //           if cosL > 0 and dot(l, ng) > 0 and cosS > 0:
 //             pdfLight = luminance(Le) / lightTotalPower * pdfArea * dist2 / cosL
-//             trace (o, d) with tMax = 1 + 1e-3 (t in units of d); visible iff it hits voxel v
-//             at lodLevel 0 (a light inside a collapsed cell is reached by bounces only)
-//             if visible: L += beta * albedo / pi * Le * cosS / pdfLight
-//                                * misPower(pdfLight, cosS / pi)
+//             trace (o, d) with tMax = 1 + 1e-3 (t in units of d); visible iff the world hit
+//             (instance 0) y has cell (y, 1 << ey) containing v, where ey = 0 (the voxel itself)
+//             or the detail floor is on (minCell > 1; see "Detail floor" below). Without the
+//             floor a light inside a collapsed cell (ey > 0) is reached by bounces only.
+//             if visible: L += beta * albedo / pi * Le * cosS / pdfLight * w, where
+//                 w = misPower(pdfLight, cosS / pi) at ey = 0, and w = 1 at ey > 0 (floor only)
 //     Bounce:
 //       wi = sampleCosineHemisphere(ns, b0, b1)
 //       if dot(wi, ng) <= 0: stop
@@ -51,7 +53,9 @@
 //           if luminance(Le2) > 0 and lightCount > 0 and nF > 0 and cosL > 0:
 //             pdfLight = luminance(Le2) / lightTotalPower * (1 / nF) * dist2 / cosL
 //             L += beta * Le2 * misPower(dot(wi, ns) / pi, pdfLight)
-//         ey > 0 (a collapsed cell; NEE never counts it, so weight 1):
+//         ey > 0, minCell > 1 and lightCount > 0 (a collapsed emissive cell under the detail
+//           floor, reached by NEE, see "Detail floor"): weight 0, nothing added
+//         ey > 0 otherwise (a collapsed cell, NEE never counts it, so weight 1):
 //           if luminance(Le2) > 0 and -dot(wi, ny) > 0: L += beta * Le2
 //         x = y, e = ey, ng = ny, S = S2, sn = S2.storedNormal, p = o + wi * t
 //   A sample with any non-finite or negative component is replaced by 0 (every return path,
@@ -66,6 +70,19 @@
 // collapsed cell only by the bounce (weight 1, NEE reports it occluded). With LOD off every
 // cell is a voxel (s = 1, e = 0) and this is the M4 estimator bit for bit.
 //
+// Detail floor (M13c, LodView::minCell m >= 2, lod.hpp): the descent stops at cells of m voxels
+// or fewer, so a leaf is not a voxel (level 0) and the rules above would never count a light. The NEE
+// visibility rule therefore becomes the cell rule: the world hit's cell (y, 1 << ey) contains
+// v (`tvCellContains` / `insideCell`), at any level. Under the floor NEE is the only strategy
+// for an emissive collapsed cell: its contribution has weight 1 (no MIS; the pdf is the
+// voxel light pdf), and the bounce takes such a cell with weight 0 (when the light list is
+// non-empty), so the two never both count. Specular hits (after a water event) and hits
+// with no NEE (no light) keep weight 1. Floor off (m <= 1) keeps the rules above exactly,
+// so LOD distance leaves are unchanged. The estimator is unbiased for the scene in which a
+// light is its voxel seen through its cell's surface; the blended emission a bounce would
+// see at the cell surface is not used under the floor. CPU (path_reference.cpp) and GPU
+// (pt_path.glsl) follow this identically.
+//
 // Moving voxel objects (M8, voxel/object.hpp): every trace above is a scene trace
 // (voxel::raycastScene on the CPU, tvTraceScene / tvOccludedScene on the GPU) over the world
 // and the frame's object slots, with the same tMax. The sun shadow ray is
@@ -74,14 +91,15 @@
 // the object's local space otherwise: pL = hit.localOrigin + hit.localDir * hit.t, for the
 // primary hit from the camera ray transformed by worldToObject as tvTraceScene does). Per
 // bounce, for an object surface (instance i > 0, slot matrices O2W = objectToWorld):
-//   ns = transformVector(O2W, shadingNormal(sn, ngi)), ng = transformVector(O2W, vec3(ngi))
+//   ns = objectNormalToWorld(O2W, shadingNormal(sn, ngi)), ng = objectNormalToWorld(O2W, vec3(ngi))
+//   (transformVector(O2W, n) / k: unit world normals at any scale k, object.hpp)
 //   o  = transformPoint(O2W, offsetFromFace(x, ngi, pL, 1))
 // (world surfaces: ns, ng, o exactly as before, ng = vec3(ngi)); everything else (sun NEE,
 // bounce, the dot tests) uses these world vectors unchanged. Differences for objects:
 //   - Emissive NEE skips the "v not inside cell (x, s)" test from an object surface (a world
 //     light voxel is never part of an object); the light is visible iff the scene trace
-//     (o, d, 1 + 1e-3) hits instance 0 at lodLevel 0 and voxel v (an object in between
-//     occludes it).
+//     (o, d, 1 + 1e-3) hits instance 0 whose cell contains v (level 0: voxel v; floor: see
+//     "Detail floor"; an object in between occludes it).
 //   - A bounce hit on an object (instance > 0) with emission Le2 adds beta * Le2 when
 //     -dot(wi, hit.worldNormal) > 0 (weight 1, like a collapsed cell: objects are never in
 //     the light list, so NEE never reaches them). World hits keep the rules above, using

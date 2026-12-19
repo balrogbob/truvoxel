@@ -17,6 +17,7 @@ struct TraversalCheckResult {
     uint64_t checked = 0;        // pixels compared
     uint64_t exactMatches = 0;   // see "Exact" below
     uint64_t grazing = 0;        // accepted rounding differences, see "Grazing" below
+    uint64_t sharedTies = 0;     // of grazing: ties on a boundary shared by two cells, rule (d)
     uint64_t mismatches = 0;     // everything else (a failure)
     uint64_t gpuHits = 0;
     uint64_t cpuHits = 0;
@@ -50,6 +51,12 @@ struct TraversalCheckResult {
 //      beside E). In addition the later hit L, if any, must be met by the CPU ray in L's
 //      box grown by eps, with |t_L - (slab entry t into L's exact box, or into the grown box
 //      if the exact box is missed)| <= tol(t_L) + 2 * eps / |dir|.
+//  (d) a tie on a boundary shared by two world cells: the same size and face normal, the cells
+//      adjacent (their min corners differ by the cell size along the axes where they differ),
+//      |t_gpu - t_cpu| <= tol(t), and the CPU hit point lies within eps of the shared planes,
+//      within both cells grown by eps and on the face of each with the shared normal (the ray
+//      passes through a shared edge or corner, where either cell may be picked). Counted in
+//      sharedTies too.
 // Anything else is a mismatch.
 // Level of detail (M7): `lod` (buildLod(tree, ...), may be null) with frame.cameraPosition and
 // frame.lodScale forms the LodView {lod->nodes, camera, scale, lod->records} of every CPU ray

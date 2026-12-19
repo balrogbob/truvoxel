@@ -668,7 +668,7 @@ TV_TEST(path_reference_lod_solid_cube_analytic) {
     frame.lodScale = tv::voxel::lodScale(8.0f, frame.tanHalfFovY, kSize);
 
     // The LOD path is really exercised: some pixels hit a cell of level > 0.
-    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, lod.records};
+    const tv::voxel::LodView view{lod.nodes, frame.cameraPosition, frame.lodScale, 0, lod.records};
     uint32_t hits = 0;
     uint32_t coarseHits = 0;
     for (uint32_t py = 0; py < kSize; ++py) {
@@ -750,4 +750,71 @@ TV_TEST(path_surface_of_voxel_and_record) {
     // surfaceId: the attribute word at level 0, the record index above it.
     TV_CHECK_EQ(tv::pt::surfaceId(0, 99, VoxelAttr{5, 0x8001}), 5u | (0x8001u << 16));
     TV_CHECK_EQ(tv::pt::surfaceId(2, 99, VoxelAttr{5, 0x8001}), 99u);
+}
+
+// M13c detail floor (LodView::minCell 8): a lit emissive voxel scene still gets emissive NEE. The
+// lamp sits in collapsed cells, which the floor draws, so the light is reached through its cell
+// (NEE only, weight 1). With NEE disabled (no light list) the radiance differs, and every sample
+// is finite and non-negative.
+TV_TEST(path_detail_floor_nee_contributes) {
+    // A closed box with a solid 16^3 emissive block (material 2) in its middle: aligned 8-voxel
+    // cells, solid, so the floor keeps them as emissive collapsed cells. (A one-voxel lamp in
+    // the ceiling would be mostly air in its 8-voxel cell and vanish under the majority rule.)
+    LampScene scene;
+    scene.materials[1] = material(vec3(0.5f), vec3(0.0f));
+    scene.materials[2] = material(vec3(0.5f), vec3(5.0f));
+    buildHollowBox(scene.tree, 64, 1, 1);
+    scene.tree.fillBox({24, 24, 24}, {40, 40, 40}, attr(2));
+    scene.lights = tv::buildLightList(scene.tree, scene.materials);
+    const Camera camera = makeCamera({32.0f, 12.0f, 8.0f}, 0.0f, 0.0f);
+    scene.frame = makeFrame(camera, 24, 16, 1);
+    attachLights(scene.frame, scene.lights);
+    scene.frame.seed = 3;
+    std::vector<tv::voxel::LodMaterial> lodMaterials(scene.materials.size());
+    for (size_t i = 0; i < scene.materials.size(); ++i) {
+        lodMaterials[i].albedo = scene.materials[i].albedo;
+        lodMaterials[i].emission = scene.materials[i].emission;
+    }
+    const tv::voxel::LodData lod = tv::voxel::buildLod(scene.tree, lodMaterials);
+    scene.frame.lodMinCell = 8;   // the floor: leaves of 8 voxels or coarser at any distance
+    scene.frame.lodScale = 0.0f;  // no distance rule: the floor alone makes the collapsed cells
+
+    // The floor is really exercised: primary rays hit cells of level > 0.
+    const tv::voxel::LodView view{lod.nodes, scene.frame.cameraPosition, scene.frame.lodScale, 8,
+                                  lod.records};
+    uint32_t coarseHits = 0;
+    for (uint32_t py = 0; py < scene.frame.height; ++py) {
+        for (uint32_t px = 0; px < scene.frame.width; ++px) {
+            const tv::voxel::RayHit h =
+                tv::voxel::raycast(scene.tree, tv::cameraRay(scene.frame, px, py), kInf, &view);
+            if (h.hit && h.lodLevel > 0)
+                ++coarseHits;
+        }
+    }
+    TV_CHECK(coarseHits > 0);
+
+    const PtImage withNee = tv::renderReference(scene.tree, scene.materials, scene.lights,
+                                                scene.frame, 256, 1, &lod);
+    const LightList noLights{}; // NEE disabled: an empty light list (the reference's light count)
+    const PtImage noNee = tv::renderReference(scene.tree, scene.materials, noLights,
+                                              scene.frame, 256, 1, &lod);
+
+    bool finite = true;
+    double sumWith = 0.0;
+    float maxDiff = 0.0f;
+    for (size_t i = 0; i < withNee.mean.size(); ++i) {
+        const vec3 a = withNee.mean[i];
+        const vec3 b = noNee.mean[i];
+        for (int c = 0; c < 3; ++c) {
+            finite = finite && std::isfinite(a[c]) && std::isfinite(b[c]) && a[c] >= 0.0f &&
+                     b[c] >= 0.0f;
+            sumWith += double(a[c]);
+            maxDiff = std::max(maxDiff, std::fabs(a[c] - b[c]));
+        }
+    }
+    std::printf("    floor NEE: coarse hits %u, sum with NEE %.4f, max |diff| %.4g\n", coarseHits,
+                sumWith, double(maxDiff));
+    TV_CHECK(finite);
+    TV_CHECK(sumWith > 0.0);
+    TV_CHECK(maxDiff > 0.0f);
 }

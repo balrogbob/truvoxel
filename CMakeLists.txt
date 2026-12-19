@@ -247,6 +247,7 @@ if(BUILD_TESTING)
         tests/world_test.cpp
         tests/object_test.cpp
         tests/object_render_test.cpp
+        tests/object_scale_test.cpp
         tests/stability_test.cpp
         tests/physics_body_test.cpp
         tests/physics_collide_test.cpp
@@ -330,6 +331,10 @@ if(BUILD_TESTING)
              --pt-reference 128)
     add_test(NAME gpu_pt_terrain COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
              --pt-reference 64)
+    # M13c: the CPU reference applies the world's detail floor (--detail 3: LodView::minCell 8) as the GPU does.
+    add_test(NAME gpu_pt_reference_detail COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
+             --pt-reference 32 --detail 3)
+    set_tests_properties(gpu_pt_reference_detail PROPERTIES LABELS gpu TIMEOUT 300)
 
     # M5: history kept on surfaces still in view after a small camera move and reset where
     # surfaces are newly revealed (terrain: relief; box: blocks occluding the walls); the
@@ -527,4 +532,53 @@ if(BUILD_TESTING)
                          PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_models_stream_check_hw gpu_models_backend_check
                          PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # M13c density settings (docs/PLAN.md §6.5). --detail 3: a world detail floor of 8 voxels (nothing finer than
+    # 8-voxel LOD cells is drawn; the coarse streaming tier L2 is allowed). The verify runs the GPU and
+    # the CPU traversal on the same floor (exact); the app fails a verified frame with no GPU hits.
+    add_test(NAME gpu_verify_detail COMMAND truvoxel --frames 3 --render-size 480x270 --verify --validation
+             --scene terrain --scene-size 1024 --lod on --lod-bias 2 --detail 3)
+    add_test(NAME gpu_verify_detail_hw COMMAND truvoxel --frames 3 --render-size 480x270 --verify --validation
+             --scene terrain --scene-size 1024 --lod on --lod-bias 2 --detail 3 --backend hw)
+    # The streamed terrain against its resident world with the floor (the same checks as gpu_stream_check).
+    add_test(NAME gpu_stream_check_detail COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --stream-check --detail 3 --render-size 96x54 --validation)
+    # --model-objects-scale 4: the excavator's parts at 1/4 density, drawn at object scale 4; the same object-check
+    # as gpu_model_objects (its PASSED line needs >= 1 % object pixels and a moving part).
+    add_test(NAME gpu_model_objects_scaled COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model-vpm 50 --model-palette-vpm 8
+             --model-objects ${_content}/excavator.glb --model-anim work --model-objects-scale 4 --object-check 8
+             --stream-wait --render-size 240x135 --validation)
+    set_tests_properties(gpu_model_objects_scaled PROPERTIES PASS_REGULAR_EXPRESSION "object-check:.*PASSED")
+    set_tests_properties(gpu_verify_detail gpu_stream_check_detail gpu_model_objects_scaled
+                         PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_verify_detail_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+    # --object-scale 2: the demo objects at object scale 2 (RigidTransform::scale), the traversal verify on them.
+    add_test(NAME gpu_verify_objects_scaled COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 1024 --objects 24 --objects-still --object-scale 2)
+    add_test(NAME gpu_verify_objects_scaled_hw COMMAND truvoxel --backend hw ${_verify_common} --scene terrain
+             --scene-size 1024 --objects 24 --objects-still --object-scale 2)
+    set_tests_properties(gpu_verify_objects_scaled PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_verify_objects_scaled_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+    # --object-scale 8 (the largest): the same verify on the compute and the hardware backends.
+    add_test(NAME gpu_verify_objects_scaled_k8 COMMAND truvoxel ${_verify_common} --scene terrain
+             --scene-size 1024 --objects 24 --objects-still --object-scale 8)
+    add_test(NAME gpu_verify_objects_scaled_k8_hw COMMAND truvoxel --backend hw ${_verify_common} --scene terrain
+             --scene-size 1024 --objects 24 --objects-still --object-scale 8)
+    set_tests_properties(gpu_verify_objects_scaled_k8 PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_verify_objects_scaled_k8_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # The hardware traversal at detail 4 (floor 16) on a car with LOD bias 8: coarse hits (cells larger than 16)
+    # as well as the floor's tie cases on a shared cell edge (the verify must accept them as ties, rule (d)).
+    # --lod-bias 8 is what gives coarse hits at this floor; --detail 4 is the largest --detail.
+    add_test(NAME gpu_verify_detail_hw_coarse COMMAND truvoxel --backend hw --scene models
+             --model ${_content}/car_sedan.glb --model-vpm 50 --detail 4 --lod on --lod-bias 8
+             --verify --frames 3 --render-size 240x135 --hw-expect coarse)
+    set_tests_properties(gpu_verify_detail_hw_coarse PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # The streamed car against its resident world at detail 4 (the same checks as gpu_models_stream_check).
+    add_test(NAME gpu_stream_check_detail_models COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model-vpm 32 --model-palette-vpm 8 --scene-size 2048
+             --stream-check --detail 4 --render-size 96x54 --validation)
+    set_tests_properties(gpu_stream_check_detail_models PROPERTIES LABELS gpu TIMEOUT 300)
 endif()

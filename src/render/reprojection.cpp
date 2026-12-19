@@ -157,7 +157,14 @@ bool tapAcceptedObject(const FrameUniforms& prev, const VisibilityTexel& prevTex
     const float nfy = static_cast<float>(nf.y);
     const float nfz = static_cast<float>(nf.z);
     const float planeDist = (diff.x * nfx + diff.y * nfy) + diff.z * nfz;
-    return std::fabs(planeDist) <= tol;
+    // The world distance is k times the object-space one (k = 1 / objectInvScale, exact), so
+    // the tolerance (world voxels) applies as at k = 1; k = 1 leaves the test unchanged.
+    voxel::Mat3x4 o2w{};
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c)
+            o2w.m[r][c] = inst.objectToWorld[4 * r + c];
+    const float k = 1.0f / voxel::objectInvScale(o2w);
+    return std::fabs(planeDist) * k <= tol;
 }
 
 vec2 haltonJitter(uint64_t frameNumber) {

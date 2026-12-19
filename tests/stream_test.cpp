@@ -770,3 +770,133 @@ TV_TEST(TerrainHeightsCacheIdentical) {
         }
     }
 }
+
+// ---- Detail floor (M13c, StreamSettings::minCell) ---------------------------------------------
+
+// With scale 0 (no distance leaves) the floor alone picks the tier: the coarsest of L2 (8),
+// L3 (32), L4 (128) with truncatedCellSize <= minCell, at any distance. Full when minCell <= 4.
+TV_TEST(StreamDetailFloorDesiredTier) {
+    const ivec3 chunk(0, 0, 0);
+    const vec3 inside(128.0f, 128.0f, 128.0f);  // d = 0
+    const vec3 far(-5000.0f, 128.0f, 128.0f);   // d = 5000
+    struct Row {
+        int32_t minCell;
+        ChunkTier tier;
+    };
+    const Row rows[] = {
+        {0, ChunkTier::Full}, {1, ChunkTier::Full},  {2, ChunkTier::Full},   {4, ChunkTier::Full},
+        {8, ChunkTier::L2},   {16, ChunkTier::L2},   {31, ChunkTier::L2},    {32, ChunkTier::L3},
+        {64, ChunkTier::L3},  {127, ChunkTier::L3},  {128, ChunkTier::L4},   {256, ChunkTier::L4},
+    };
+    for (const vec3& cam : {inside, far})
+        for (const Row& row : rows) {
+            StreamSettings s;
+            s.minCell = row.minCell;
+            TV_CHECK(StreamPolicy::desiredTier(chunk, cam, 0.0f, s, true) == row.tier);
+        }
+
+    // Floor and distance: the coarser of the two. At d = 5000 with scale 1 the distance gives L4,
+    // above any floor up to 128; with a floor of 8 the distance tier is the coarser one.
+    StreamSettings s8;
+    s8.minCell = 8;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, far, 1.0f, s8, true) == ChunkTier::L4);
+    // Inside the chunk (d = 0) the distance gives Full, so the floor decides.
+    TV_CHECK(StreamPolicy::desiredTier(chunk, inside, 1.0f, s8, true) == ChunkTier::L2);
+    StreamSettings s128;
+    s128.minCell = 128;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, inside, 1.0f, s128, true) == ChunkTier::L4);
+
+    // Content and view distance still decide Absent first.
+    StreamSettings s32;
+    s32.minCell = 32;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, far, 0.0f, s32, false) == ChunkTier::Absent);
+    s32.viewDistance = 1000.0f;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, far, 0.0f, s32, true) == ChunkTier::Absent);
+    TV_CHECK(StreamPolicy::desiredTier(chunk, inside, 0.0f, s32, true) == ChunkTier::L3);
+}
+
+// update() with the floor: a chunk is coarsened at once to the floor tier (the floor part does
+// not depend on the distance, so no hysteresis applies to it) and refined at once when the floor
+// drops; the distance part keeps its own hysteresis.
+TV_TEST(StreamDetailFloorUpdate) {
+    const ivec3 chunk(1024, 0, 0);
+    FakeSource source(chunk, chunk + ivec3(kChunk));
+    StreamSettings s;
+    s.minCell = 32;
+    const auto requestsFor = [&](float d, ChunkTier cur) {
+        TierMap tiers;
+        tiers.set(chunk, cur);
+        return StreamPolicy::update(source, vec3(1024.0f - d, 100.0f, 100.0f), 1.0f, s, tiers);
+    };
+    // Full, camera 10 voxels away: the floor wants L3 (32), coarsened at once.
+    {
+        const auto r = requestsFor(10.0f, ChunkTier::Full);
+        TV_CHECK_EQ(r.size(), size_t(1));
+        if (r.size() == 1) {
+            TV_CHECK(r[0].tier == ChunkTier::L3);
+            TV_CHECK(r[0].chunkMin == chunk);
+        }
+    }
+    // Already L3 and the camera at the chunk (d = 0): nothing to do.
+    TV_CHECK(requestsFor(0.0f, ChunkTier::L3).empty());
+    // L4 (too coarse for a floor of 32): refined at once to L3.
+    {
+        const auto r = requestsFor(0.0f, ChunkTier::L4);
+        TV_CHECK_EQ(r.size(), size_t(1));
+        if (r.size() == 1)
+            TV_CHECK(r[0].tier == ChunkTier::L3);
+    }
+    // Floor 8 and the camera far (distance tier L4 at scale 1): L4 is the coarser, so no change
+    // from L4 and the floor cannot coarsen beyond the distance tier.
+    StreamSettings s8;
+    s8.minCell = 8;
+    TierMap tiers;
+    tiers.set(chunk, ChunkTier::L4);
+    TV_CHECK(StreamPolicy::update(source, vec3(1024.0f - 5000.0f, 100.0f, 100.0f), 1.0f, s8, tiers).empty());
+}
+
+// The floor applies only at d >= StreamSettings::floorNear (M13c): nearer chunks keep the distance rule, so
+// they can stay Full and editable; a floor of 0 applies it at every distance (the check runs).
+TV_TEST(StreamDetailFloorNear) {
+    const ivec3 chunk(0, 0, 0);
+    // The camera at distance d in +x from the chunk's face (the chunk spans x in [0, 256)).
+    const auto camAt = [](float d) { return vec3(256.0f + d, 128.0f, 128.0f); };
+    StreamSettings s;
+    s.minCell = 32;
+    s.floorNear = 512.0f;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(0.0f), 0.0f, s, true) == ChunkTier::Full);
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(511.0f), 0.0f, s, true) == ChunkTier::Full);
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(512.0f), 0.0f, s, true) == ChunkTier::L3);
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(5000.0f), 0.0f, s, true) == ChunkTier::L3);
+
+    // The distance rule still decides above the floor (L4 at d = 5000 with scale 1 is coarser than L3).
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(5000.0f), 1.0f, s, true) == ChunkTier::L4);
+    // Inside the floor's reach the distance rule alone: at scale 0.01, d = 100 gives Full (100 * 0.01 < 8).
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(100.0f), 0.01f, s, true) == ChunkTier::Full);
+
+    StreamSettings all = s;
+    all.floorNear = 0.0f;
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(0.0f), 0.0f, all, true) == ChunkTier::L3);
+    TV_CHECK(StreamPolicy::desiredTier(chunk, camAt(511.0f), 0.0f, all, true) == ChunkTier::L3);
+
+    // update(): a near chunk that is Full stays Full; a near chunk coarsened by an earlier far camera is
+    // refined at once; a far Full chunk is coarsened to the floor tier.
+    FakeSource source(chunk, chunk + ivec3(kChunk));
+    const auto requestsFor = [&](float d, ChunkTier cur) {
+        TierMap tiers;
+        tiers.set(chunk, cur);
+        return StreamPolicy::update(source, camAt(d), 0.0f, s, tiers);
+    };
+    TV_CHECK(requestsFor(100.0f, ChunkTier::Full).empty());
+    {
+        const auto r = requestsFor(100.0f, ChunkTier::L3);
+        TV_CHECK_EQ(r.size(), size_t(1));
+        if (r.size() == 1) TV_CHECK(r[0].tier == ChunkTier::Full);
+    }
+    // Coarsening past the floor's reach needs the policy to still ask with d / hysteresis >= floorNear (800 / 1.25).
+    {
+        const auto r = requestsFor(800.0f, ChunkTier::Full);
+        TV_CHECK_EQ(r.size(), size_t(1));
+        if (r.size() == 1) TV_CHECK(r[0].tier == ChunkTier::L3);
+    }
+}

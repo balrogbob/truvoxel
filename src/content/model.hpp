@@ -30,7 +30,7 @@
 //
 // Parts (buildParts): one part per node with a mesh in the scene, in node order. A part's
 // shape is its node's own mesh voxelized in the node's frame: vertices mapped by
-// vpm * S(p), where S is the scale of the node's rest-pose world transform (the lengths of
+// (vpm / objectScale) * S(p), where S is the scale of the node's rest-pose world transform (the lengths of
 // its 3x3 columns, applied per axis; rigid content has S = 1; if the 3x3 has a negative
 // determinant, S's x scale is negated so the rest is a proper rotation and mirrored parts
 // stay mirrored), with the model's settings;
@@ -41,7 +41,8 @@
 // 3x3 with S divided out (S as above, sign included; normalized quaternion from the matrix,
 // double);
 // rotation = q_place * q_N; position = placement.position + R(q_place) * (vpm * W's
-// translation); pivot = the part's pivot (computed once at load; partTransforms does no work
+// translation) (vpm = voxelsPerMetre, the world density, whatever objectScale);
+// scale = objectScale; pivot = the part's pivot (computed once at load; partTransforms does no work
 // proportional to triangles, it is called every frame). (Animated scale is ignored.)
 //
 // Material values from glTF are sanitized before interning: non-finite factors take their
@@ -74,6 +75,11 @@ struct ModelSettings {
     float emissionScale = 4.0f;          // glTF emissive (0..1) to radiance
     uint32_t maxColoursPerGroup = 224;
     double paletteVoxelsPerMetre = 64.0; // density of the palette pass
+    // Parts only (M13c): 1, 2, 4 or 8. buildParts voxelizes the parts at voxelsPerMetre /
+    // objectScale and partTransforms returns scale = objectScale, so the parts keep their
+    // size in the world with voxels objectScale world voxels across. ModelSceneSource and
+    // buildSoup ignore it.
+    uint32_t objectScale = 1;
     VoxelizeSettings voxelize;
 };
 

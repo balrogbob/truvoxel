@@ -85,8 +85,11 @@ struct RigidBody {
     bool touchingWorld = false;    // had a world contact in the last step
     voxel::RigidTransform prevTransform{}; // transform at the start of the last frame (render)
 
+    // Physics assumes rigid bodies: the scale is always 1 here, because contact normals
+    // (collide.cpp, transformVector of objectToWorld) and the inertia are not scaled. A scaled
+    // body would need the normal and inertia changes first.
     voxel::RigidTransform transform() const {
-        return {orientation, position, massProps.centreOfMass};
+        return {orientation, position, massProps.centreOfMass, 1.0f};
     }
     mat3 invInertiaWorld() const;  // R invInertiaLocal R^T
 };

@@ -52,11 +52,32 @@ ChunkTier tierForDistance(float d, float scale) {
     return ChunkTier::Full;
 }
 
-// The policy for a distance d (after prefetch), with the view distance cut-off.
+// The coarsest tier (L4, L3, L2) with truncatedCellSize(t) <= minCell, or Full when there is
+// none (minCell <= 1: no detail floor). A chunk gets at least this tier whatever its distance
+// (stream.hpp, the policy rule for a detail floor).
+ChunkTier floorTier(int32_t minCell) {
+    if (minCell <= 1)
+        return ChunkTier::Full;
+    constexpr ChunkTier kCoarsestFirst[] = {ChunkTier::L4, ChunkTier::L3, ChunkTier::L2};
+    for (ChunkTier t : kCoarsestFirst) {
+        if (truncatedCellSize(static_cast<uint32_t>(t)) <= minCell)
+            return t;
+    }
+    return ChunkTier::Full;
+}
+
+// The policy for a distance d (after prefetch), with the view distance cut-off. The coarser of
+// the distance tier and the detail-floor tier. The floor applies only at d >= floorNear: nearer
+// chunks follow the distance rule alone (they can stay Full and editable). The hysteresis of
+// update() applies to the distance part only.
 ChunkTier policyTier(float d, float scale, const StreamSettings& s) {
     if (s.viewDistance > 0.0f && d > s.viewDistance)
         return ChunkTier::Absent;
-    return tierForDistance(d, scale);
+    const ChunkTier byDistance = tierForDistance(d, scale);
+    if (d < s.floorNear)
+        return byDistance;
+    const ChunkTier byFloor = floorTier(s.minCell);
+    return coarseness(byFloor) > coarseness(byDistance) ? byFloor : byDistance;
 }
 
 } // namespace

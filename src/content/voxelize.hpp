@@ -186,6 +186,9 @@ public:
     // Every non-empty voxel of [wMin, wMax), appended to `out` in (z, y, x) order. Cost: the
     // samples of triangles near the window plus the lines through the window.
     void voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out) const;
+    // The same output (identical bytes, same order) computed with up to `threads` threads
+    // (0 = std::thread::hardware_concurrency()); for whole models (parts, resident builds).
+    void voxelize(ivec3 wMin, ivec3 wMax, std::vector<VoxelOut>& out, uint32_t threads) const;
     // The same written into `tree` at tree voxel = voxel + offset (voxels outside the tree are
     // skipped); returns the number of voxels written.
     uint64_t voxelizeInto(ivec3 wMin, ivec3 wMax, ivec3 offset, voxel::VoxelTree& tree) const;

@@ -141,7 +141,7 @@ TvSceneHit tvTraceSceneObjectsHw(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, ui
             if (oh.hit && tvHwObjectWins(s, oh.t, idx + 1u)) {
                 s.hit = oh;
                 s.instance = idx + 1u;
-                s.worldNormal = tvXformVector(inst.objectToWorld, vec3(oh.normal));
+                s.worldNormal = tvObjectNormal(inst.objectToWorld, vec3(oh.normal));
                 s.localOrigin = oL;
                 s.localDir = dL;
                 // stopAtFirst: the query is abandoned, so no committed intersection is needed.

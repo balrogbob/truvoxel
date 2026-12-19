@@ -35,6 +35,9 @@ struct TvSceneHit {
 
 vec3 tvXformPoint(vec4 m[3], vec3 p);
 vec3 tvXformVector(vec4 m[3], vec3 v);
+// M13c: world face normal of an object-space axis normal: tvXformVector(objectToWorld, n) / k
+// (object.cpp worldNormal; k read from the matrix, see tvInvScale).
+vec3 tvObjectNormal(vec4 m[3], vec3 n);
 
 // M11: the hardware scene walk (ray query over the TLAS, per-candidate boxes and objects;
 // hw_traverse.glsl). Only in the "hw" variant (TV_HW_RT); the plain shaders never see it.
@@ -77,6 +80,10 @@ vec3 tvXformVector(vec4 m[3], vec3 v) {
         r[k] = x;
     }
     return r;
+}
+
+vec3 tvObjectNormal(vec4 m[3], vec3 n) {
+    return tvXformVector(m, n) * tvInvScale(m);
 }
 
 bool tvRayBox(vec3 origin, vec3 invDir, vec3 dir, vec3 bmin, vec3 bmax, float tMax, out float entry) {
@@ -161,7 +168,7 @@ TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint
                                (oh.t == s.hit.t && slot + 1u < s.instance))) {
                     s.hit = oh;
                     s.instance = slot + 1u;
-                    s.worldNormal = tvXformVector(inst.objectToWorld, vec3(oh.normal));
+                    s.worldNormal = tvObjectNormal(inst.objectToWorld, vec3(oh.normal));
                     s.localOrigin = oL;
                     s.localDir = dL;
                     if (stopAtFirst) {

@@ -560,7 +560,7 @@ TV_TEST(HwRaycastInBoxWholeTreeIsRaycast) {
         Rng rng(0x4B10 + root);
         int mismatches = 0;
         for (const LodConfig& cfg : lodConfigs(n)) {
-            const LodView view{lodData.nodes, cfg.camera, cfg.scale, lodData.records};
+            const LodView view{lodData.nodes, cfg.camera, cfg.scale, 0, lodData.records};
             const LodView* lod = cfg.on ? &view : nullptr;
             for (int i = 0; i < 1500; ++i) {
                 const Ray ray = randomRayFor(rng, s);
@@ -631,7 +631,7 @@ TV_TEST(HwRaycastDecompositionAgreesWithRaycast) {
         const float n = static_cast<float>(nm.scene.tree.extent());
         Tally tl;
         for (const LodConfig& cfg : lodConfigs(n)) {
-            const LodView view{lodData.nodes, cfg.camera, cfg.scale, lodData.records};
+            const LodView view{lodData.nodes, cfg.camera, cfg.scale, 0, lodData.records};
             const LodView* lod = cfg.on ? &view : nullptr;
             Rng rng(++seed);
             for (int i = 0; i < 700; ++i) {
@@ -664,6 +664,61 @@ TV_TEST(HwRaycastDecompositionAgreesWithRaycast) {
     TV_CHECK(total.grazing * 200 <= total.rays); // at most 0.5% grazing cases
     TV_CHECK(total.hits > total.rays / 10);
     TV_CHECK(total.lodHits > 0);
+}
+
+// M13c detail floor (LodView::minCell, --detail 3 and 4): raycastBoxes over the fine and coarse boxes agrees with
+// raycast() when every cell of m voxels or less is a leaf at any distance. The floor is on with LOD distance off
+// (scale 0) and with it on (every LodConfig), at m = 8 and 16.
+TV_TEST(HwRaycastDecompositionDetailFloor) {
+    struct Named {
+        const char* name;
+        Scene scene;
+    };
+    std::vector<Named> scenes;
+    scenes.push_back({"sparse256", sparseScene(4, 0xD1F1, 1200, 4)});
+    scenes.push_back({"terrain256", terrainScene(4)});
+
+    Tally total;
+    uint32_t seed = 0xD1F0;
+    for (const int32_t minCell : {8, 16}) {
+        for (const Named& nm : scenes) {
+            std::vector<HwBox> fine;
+            std::vector<HwBox> coarse;
+            hwAllFineBoxes(nm.scene.tree, fine);
+            hwCoarseBoxes(nm.scene.tree, coarse);
+            const LodData lodData = buildLod(nm.scene.tree);
+            const float n = static_cast<float>(nm.scene.tree.extent());
+            Tally tl;
+            for (const LodConfig& cfg : lodConfigs(n)) {
+                LodView view{lodData.nodes, cfg.camera, cfg.on ? cfg.scale : 0.0f, minCell, lodData.records};
+                Rng rng(++seed);
+                for (int i = 0; i < 400; ++i) {
+                    const Ray ray = randomRayFor(rng, nm.scene);
+                    const float tMax = randomTMax(rng, n);
+                    const RayHit a = raycast(nm.scene.tree, ray, tMax, &view);
+                    const RayHit b = raycastBoxes(nm.scene.tree, fine, coarse, ray, tMax, &view);
+                    tallyRay(tl, ray, a, b, nm.name);
+                }
+            }
+            std::printf("    [%s, floor %d] %d rays, %d hits (%d on LOD cells): %d exact, %d close-t, %d grazing, %d bad\n",
+                        nm.name, minCell, tl.rays, tl.hits, tl.lodHits, tl.exact, tl.closeT, tl.grazing, tl.bad);
+            if (!tl.firstBad.empty())
+                std::printf("      first bad: %s\n", tl.firstBad.c_str());
+            total.rays += tl.rays;
+            total.hits += tl.hits;
+            total.lodHits += tl.lodHits;
+            total.exact += tl.exact;
+            total.closeT += tl.closeT;
+            total.grazing += tl.grazing;
+            total.bad += tl.bad;
+            if (total.firstBad.empty())
+                total.firstBad = tl.firstBad;
+        }
+    }
+    TV_CHECK_EQ(total.bad, 0);
+    TV_CHECK(total.grazing * 200 <= total.rays);
+    TV_CHECK(total.hits > total.rays / 10);
+    TV_CHECK(total.lodHits > 0); // the floor makes LOD cells of 8 and 16 voxels
 }
 
 TV_TEST(HwWorldChunksChangedAndChunkFineBoxes) {
@@ -793,7 +848,7 @@ TV_TEST(HwWorldDecompositionAgreesWithRaycast) {
     const std::vector<LodConfig> configs = lodConfigs(n);
     for (size_t c = 0; c < configs.size(); ++c) {
         const LodConfig& cfg = configs[c];
-        const LodView lodView{world.lodNodes(), cfg.camera, cfg.scale, world.lodRecords()};
+        const LodView lodView{world.lodNodes(), cfg.camera, cfg.scale, 0, world.lodRecords()};
         const LodView* lod = cfg.on ? &lodView : nullptr;
         Rng rng(0xB100 + uint32_t(c));
         for (int i = 0; i < 750; ++i) {

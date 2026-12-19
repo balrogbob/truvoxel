@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -295,6 +296,60 @@ const char* checkDifferentVoxels(const SpaceHit& gpu, const SpaceHit& cpu) {
     return nullptr;
 }
 
+// Rule (d): a tie on a boundary shared by two cells, both world hits. The cells have the same size
+// and the same face normal, and they touch: they differ only along axes where their min corners
+// differ by the cell size. The CPU hit point (at tCpu) lies within eps of the plane shared along
+// each such axis, inside both cells grown by eps, and on the face of each with the shared normal.
+// So the ray passes through an edge or corner shared by the two cells, where a float traversal
+// may pick either one; the two t values agree within tol(t). Whatever else differs is strict.
+bool sharedBoundaryTie(const SpaceHit& gpu, const SpaceHit& cpu) {
+    if (gpu.size != cpu.size || gpu.normal != cpu.normal || gpu.voxel == cpu.voxel)
+        return false;
+    if (!(std::fabs(gpu.t - cpu.t) <= tolerance(cpu.t)))
+        return false;
+    int normalAxis = -1;
+    for (int a = 0; a < 3; ++a) {
+        if (cpu.normal[a] == 0)
+            continue;
+        if (normalAxis >= 0 || std::abs(cpu.normal[a]) != 1)
+            return false; // a face normal is one unit axis
+        normalAxis = a;
+    }
+    if (normalAxis < 0)
+        return false;
+
+    const double eps = boundaryEps(cpu.ray, &gpu.voxel, &cpu.voxel);
+    const Vec3d o = rayOrigin(cpu.ray);
+    const Vec3d d = rayDirection(cpu.ray);
+    Vec3d p{};
+    for (size_t a = 0; a < 3; ++a)
+        p[a] = o[a] + cpu.t * d[a];
+
+    for (int a = 0; a < 3; ++a) {
+        const int32_t step = cpu.voxel[a] - gpu.voxel[a];
+        if (step != 0 && std::abs(step) != cpu.size)
+            return false; // not adjacent across that axis
+        if (step != 0) {
+            const double shared = static_cast<double>(std::max(gpu.voxel[a], cpu.voxel[a]));
+            if (std::fabs(p[static_cast<size_t>(a)] - shared) > eps)
+                return false;
+        }
+    }
+    for (const SpaceHit* h : {&gpu, &cpu}) {
+        Vec3d lo{};
+        Vec3d hi{};
+        voxelBox(h->voxel, h->size, eps, lo, hi);
+        for (size_t a = 0; a < 3; ++a)
+            if (!(p[a] >= lo[a] && p[a] <= hi[a]))
+                return false;
+        const double face = static_cast<double>(h->voxel[normalAxis]) +
+                            (h->normal[normalAxis] > 0 ? static_cast<double>(h->size) : 0.0);
+        if (std::fabs(p[static_cast<size_t>(normalAxis)] - face) > eps)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& frame,
@@ -318,6 +373,7 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
     voxel::LodView view;
     view.camera = frame.cameraPosition;
     view.scale = frame.lodScale;
+    view.minCell = frame.lodMinCell;
     if (lod != nullptr) {
         view.nodes = lod->nodes;
         view.records = lod->records;
@@ -408,6 +464,7 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
             cpuSpace.ray = spaceRay(objects, cpuInstance, ray);
 
             const char* problem = nullptr;
+            bool tie = false;
             if (gpu.hit && !hitIsSolid(tree, &view, objects, gpu.instance, gpu.voxel, gpu.lodLevel,
                                        gpuSurface(gpu), water)) {
                 problem = "GPU hit is not a solid voxel with the reported surface";
@@ -420,12 +477,18 @@ TraversalCheckResult checkTraversal(voxel::TreeView tree, const FrameUniforms& f
             } else if (gpu.hit && cpu.hit && gpu.instance != cpuInstance &&
                        coplanarInstanceHits(gpuSpace, cpuSpace, ray)) {
                 // Rule (c): accepted as is (problem stays null).
+            } else if (gpu.hit && cpu.hit && gpu.instance == 0 && cpuInstance == 0 &&
+                       sharedBoundaryTie(gpuSpace, cpuSpace)) {
+                // Rule (d): accepted as is (problem stays null), counted as a tie.
+                tie = true;
             } else {
                 problem = checkDifferentVoxels(gpuSpace, cpuSpace);
             }
 
             if (problem == nullptr) {
                 ++result.grazing;
+                if (tie)
+                    ++result.sharedTies;
                 continue;
             }
             ++result.mismatches;
