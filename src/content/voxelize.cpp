@@ -119,7 +119,12 @@ struct SrgbTables {
 // value at x > 0 is the number of k in [1, 255] with x >= thr[k], where thr[k] is the least float
 // whose value is >= k (found once, by bisection on the float bit patterns in [0, 1]). NaN and
 // x <= 0 give 0, as in the original. Identical to linearToSrgb8 for every float (tests check).
-__attribute__((noinline)) SrgbTables buildSrgbTables() {
+#if defined(_MSC_VER)
+#define TV_NOINLINE __declspec(noinline)
+#else
+#define TV_NOINLINE __attribute__((noinline))
+#endif
+TV_NOINLINE SrgbTables buildSrgbTables() {
     SrgbTables t;
     for (int i = 0; i < 256; ++i) t.lin[size_t(i)] = srgbToLinear(uint8_t(i));
     for (int k = 1; k <= 255; ++k) {
