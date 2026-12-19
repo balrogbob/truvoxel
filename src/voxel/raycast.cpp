@@ -11,6 +11,7 @@
 #include "core/log.hpp"
 #include "core/math.hpp"
 #include "voxel/format.hpp"
+#include "voxel/hw_boxes.hpp"
 #include "voxel/tree_view.hpp"
 
 namespace tv::voxel {
@@ -57,20 +58,20 @@ struct Entry {
     ivec3 normal{};
 };
 
-// Voxel coordinate of a point along one axis, clamped to [0, hi]. Clamping happens in float
-// before the conversion so that the cast is always defined.
-int32_t voxelCoord(float p, int32_t hi) {
-    const float c = std::clamp(p, 0.0f, static_cast<float>(hi));
+// Voxel coordinate of a point along one axis, clamped to the box's voxel range [lo, hi] on
+// that axis. Clamping happens in float before the conversion so that the cast is always defined.
+int32_t voxelCoord(float p, int32_t lo, int32_t hi) {
+    const float c = std::clamp(p, static_cast<float>(lo), static_cast<float>(hi));
     return static_cast<int32_t>(std::floor(c));
 }
 
-// Clips the ray against the half-open box [0, extent)^3. A point with a coordinate exactly at
-// `extent` is outside; one at exactly 0 is inside.
-Entry enterTree(TreeView tree, const Setup& s, float tMax) {
+// Clips the ray against the half-open box [boxMin, boxMin + size)^3 (M11: the tree is the box
+// [0, extent)^3). A point with a coordinate exactly at the far face is outside; one at exactly
+// the near face is inside.
+Entry enterBox(const Setup& s, float tMax, ivec3 boxMin, int32_t size) {
     Entry e;
     if (!s.ok)
         return e;
-    const float extent = static_cast<float>(tree.extent());
     float tEntry = -kInf; // largest entry parameter over the axes
     float tExit = kInf;   // smallest exit parameter over the axes
     int entryAxis = -1;
@@ -78,18 +79,20 @@ Entry enterTree(TreeView tree, const Setup& s, float tMax) {
     for (int a = 0; a < 3; ++a) {
         const float o = s.origin[a];
         const float d = s.dir[a];
-        if (o < 0.0f || o >= extent)
+        const float blo = static_cast<float>(boxMin[a]);
+        const float bhi = static_cast<float>(boxMin[a] + size);
+        if (o < blo || o >= bhi)
             inside = false;
         if (d == 0.0f) {
             // Parallel to this slab: the ray never crosses it, so it must lie inside it.
-            if (o < 0.0f || o >= extent)
+            if (o < blo || o >= bhi)
                 return e;
             continue;
         }
         // The entry plane is the one the ray moves away from for d < 0 (the far face) and the
         // near face for d > 0; the exit plane is the other one.
-        const float lo = d > 0.0f ? 0.0f : extent;
-        const float hi = d > 0.0f ? extent : 0.0f;
+        const float lo = d > 0.0f ? blo : bhi;
+        const float hi = d > 0.0f ? bhi : blo;
         const float tIn = (lo - o) * s.invDir[a];
         const float tOut = (hi - o) * s.invDir[a];
         if (tIn > tEntry) {
@@ -108,14 +111,20 @@ Entry enterTree(TreeView tree, const Setup& s, float tMax) {
     e.valid = true;
     e.tEnter = tStart;
 
-    const int32_t hi = tree.extent() - 1;
     const vec3 p = s.origin + s.dir * tStart;
-    e.voxel = ivec3{voxelCoord(p.x, hi), voxelCoord(p.y, hi), voxelCoord(p.z, hi)};
+    e.voxel = ivec3{voxelCoord(p.x, boxMin.x, boxMin.x + size - 1),
+                    voxelCoord(p.y, boxMin.y, boxMin.y + size - 1),
+                    voxelCoord(p.z, boxMin.z, boxMin.z + size - 1)};
 
     // Entered from outside the box: the hit normal is the entry face normal.
     if (!inside && entryAxis >= 0)
         e.normal[entryAxis] = s.dir[entryAxis] > 0.0f ? -1 : 1;
     return e;
+}
+
+// The whole tree as the box [0, extent)^3.
+Entry enterTree(TreeView tree, const Setup& s, float tMax) {
+    return enterBox(s, tMax, ivec3{}, tree.extent());
 }
 
 // Maximum iterations either traversal can take before it stops with a miss. A correct
@@ -225,17 +234,38 @@ RayHit raycastReference(TreeView tree, const Ray& ray, float tMax, const LodView
     return r; // cap reached: miss
 }
 
-RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
+namespace {
+
+// What the descent of traverse() stopped at: an empty cell (solid false), a solid level-1
+// voxel (voxel true, attrs[slot]), or a solid LOD cell (level, record). cellMin and size give
+// the cell; the cell's attribute is attrs[slot] or lodRecordAttr(record).
+struct Stop {
+    bool solid = false;
+    bool voxel = false;
+    uint32_t slot = 0;
+    uint32_t level = 0;
+    uint32_t record = 0;
+    ivec3 cellMin{};
+    int32_t size = 0;
+};
+
+// The one traversal behind raycast() and raycastInBox() (raycast.hpp): the walk of raycast()
+// inside the aligned box [boxMin, boxMin + 2^boxExp)^3 of the given kind. raycast() is this with
+// the whole tree as the box and kHwBoxWalk, so it is bit-identical to the pre-M11 raycast() by
+// construction: the float operations and their order are unchanged.
+RayHit traverse(TreeView tree, const Ray& ray, float tMax, const LodView* lod, ivec3 boxMin,
+                uint32_t boxExp, uint32_t kind) {
     RayHit r;
     const Setup s = setup(ray);
-    const Entry e = enterTree(tree, s, tMax);
+    const int32_t boxSize = int32_t(1) << boxExp;
+    const Entry e = enterBox(s, tMax, boxMin, boxSize);
     if (!e.valid)
         return r;
     const std::span<const Node> nodes = tree.nodes;
     const std::span<const VoxelAttr> attrs = tree.attrs;
     const uint32_t root = tree.rootLevel;
-    const int32_t extent = tree.extent();
-    const uint32_t cap = iterationCap(tree);
+    const uint32_t cap = 3u * static_cast<uint32_t>(boxSize) + 8u;
+    const bool walk = kind == kHwBoxWalk;
     const bool useLod = lod != nullptr && lod->enabled();
     if (useLod)
         checkView(tree, *lod);
@@ -250,14 +280,29 @@ RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
     float t = e.tEnter;
     ivec3 normal = e.normal;
 
+    // The hit on the solid cell of `st`, at t and the entry normal.
+    auto hitAt = [&](const Stop& st) -> RayHit {
+        r.hit = true;
+        r.t = t;
+        r.voxel = st.cellMin;
+        r.normal = normal;
+        if (st.voxel) {
+            r.attr = attrs[st.slot];
+        } else {
+            r.lodLevel = st.level;
+            r.lodRecord = st.record;
+            r.attr = lodAttr(*lod, st.record);
+        }
+        return r;
+    };
+
     for (uint32_t it = 0; it < cap; ++it) {
         r.steps = it + 1;
 
         // Descend while the child is a node. Stop at an empty cell (skipped whole), at a
         // collapsed LOD cell (hit), or at a set voxel bit on level 1 (hit). The empty cell is
         // the child of the node at `level` that contains v, or a LOD group of size 2 sc.
-        int32_t size = 0;
-        ivec3 cellMin{};
+        Stop st;
         for (;;) {
             const uint32_t node = nodeAt[level];
             const Node& n = nodes[node];
@@ -273,63 +318,64 @@ RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
                 const ivec3 gMin{v.x & ~(gSize - 1), v.y & ~(gSize - 1), v.z & ~(gSize - 1)};
                 if (lodIsLeaf(*lod, gMin, gSize)) {
                     const uint32_t g = childGroup(i);
+                    st.cellMin = gMin;
+                    st.size = gSize;
                     if (((lod->nodes[node].groups >> g) & 1u) != 0) {
-                        r.hit = true;
-                        r.t = t;
-                        r.voxel = gMin;
-                        r.normal = normal;
-                        r.lodLevel = 2 * level - 1;
-                        r.lodRecord = lodGroupRecord(lod->nodes[node], g);
-                        r.attr = lodAttr(*lod, r.lodRecord);
-                        return r;
+                        st.solid = true;
+                        st.level = 2 * level - 1;
+                        st.record = lodGroupRecord(lod->nodes[node], g);
                     }
-                    size = gSize;
-                    cellMin = gMin;
                     break;
                 }
             }
 
             const bool set = ((mask >> i) & 1u) != 0;
             if (level == 1) {
+                st.cellMin = v;
+                st.size = 1;
                 if (set) {
-                    r.hit = true;
-                    r.t = t;
-                    r.voxel = v;
-                    r.normal = normal;
-                    r.attr = attrs[n.childBase + rankBelow(mask, i)];
-                    return r;
+                    st.solid = true;
+                    st.voxel = true;
+                    st.slot = n.childBase + rankBelow(mask, i);
                 }
-                size = 1;
-                cellMin = v;
                 break;
             }
 
             const ivec3 childMin{v.x & ~(sc - 1), v.y & ~(sc - 1), v.z & ~(sc - 1)};
             // Lod step 3: the child cell is a leaf.
             if (useLod && lodIsLeaf(*lod, childMin, sc)) {
+                st.cellMin = childMin;
+                st.size = sc;
                 if (set && ((lod->nodes[node].collapsed() >> i) & 1u) != 0) {
-                    const uint32_t slot = n.childBase + rankBelow(mask, i);
-                    r.hit = true;
-                    r.t = t;
-                    r.voxel = childMin;
-                    r.normal = normal;
-                    r.lodLevel = 2 * level - 2;
-                    r.lodRecord = lod->nodes[slot].recordBase;
-                    r.attr = lodAttr(*lod, r.lodRecord);
-                    return r;
+                    st.solid = true;
+                    st.level = 2 * level - 2;
+                    st.record = lod->nodes[n.childBase + rankBelow(mask, i)].recordBase;
                 }
-                size = sc;
-                cellMin = childMin;
                 break;
             }
             if (!set) {
-                size = sc;
-                cellMin = childMin;
+                st.cellMin = childMin;
+                st.size = sc;
                 break;
             }
             nodeAt[level - 1] = n.childBase + rankBelow(mask, i);
             --level;
         }
+
+        if (!walk) {
+            // kHwBoxCell: the box's own cell, solid -> a hit at the entry; otherwise a miss.
+            if (st.solid && st.size == boxSize && st.cellMin == boxMin)
+                return hitAt(st);
+            return r;
+        }
+        // A cell larger than the box holds the whole box: a solid one is reported by the
+        // coarse box of that cell, an empty one means the box is empty. Miss either way.
+        if (st.size > boxSize)
+            return r;
+        if (st.solid)
+            return hitAt(st);
+        const ivec3 cellMin = st.cellMin;
+        const int32_t size = st.size;
 
         // Exit the cell through the nearest face (ties x, y, z).
         int axis = -1;
@@ -370,7 +416,8 @@ RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
                     std::floor(std::clamp(p, static_cast<float>(lo), static_cast<float>(hi))));
             }
         }
-        if (next[axis] < 0 || next[axis] >= extent)
+        // Leaving the box on the exit axis ends the walk (the tree's box for raycast()).
+        if (next[axis] < boxMin[axis] || next[axis] >= boxMin[axis] + boxSize)
             return r;
 
         // Ancestors of the old voxel that also contain the new one stay on the stack: pop up
@@ -384,6 +431,20 @@ RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
         normal[axis] = s.dir[axis] > 0.0f ? -1 : 1;
     }
     return r; // cap reached: miss
+}
+
+} // namespace
+
+RayHit raycast(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {
+    return traverse(tree, ray, tMax, lod, ivec3{}, 2u * tree.rootLevel, kHwBoxWalk);
+}
+
+RayHit raycastInBox(TreeView tree, const Ray& ray, float tMax, ivec3 boxMin, uint32_t boxExp,
+                    uint32_t kind, const LodView* lod) {
+    TV_ASSERT(boxExp <= 2u * tree.rootLevel, "box exponent %u above the tree's 2 * %u",
+              boxExp, tree.rootLevel);
+    TV_ASSERT(kind == kHwBoxWalk || kind == kHwBoxCell, "unknown hw box kind %u", kind);
+    return traverse(tree, ray, tMax, lod, boxMin, boxExp, kind);
 }
 
 bool occluded(TreeView tree, const Ray& ray, float tMax, const LodView* lod) {

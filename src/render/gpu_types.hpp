@@ -33,7 +33,7 @@ const char* debugViewName(DebugView view); // "shaded", "normal", "depth", "step
 bool parseDebugView(const char* name, DebugView& out);
 
 // Per-frame constants written by the CPU into a host-visible buffer (one per frame slot) and
-// read by every voxel pass through its device address. 288 bytes.
+// read by every voxel pass through its device address. 320 bytes.
 struct FrameUniforms {
     vec3 cameraPosition;   // ray origin, tree space
     float tanHalfFovY;     // tan(vertical fov / 2)
@@ -95,8 +95,21 @@ struct FrameUniforms {
     uint32_t waterMaterial;// material id whose surfaces are water (WaterSurface::material, also
                            // used for any voxel of that material); 0 = none
     uint32_t waterPad;
+    // Hardware ray tracing (M11, voxel/hw_boxes.hpp, render/hw_scene.hpp). hwCullMask == 0:
+    // the compute backend (the BVH walk of the objects, tvTraceRay over the world). Otherwise
+    // tvTraceScene / tvOccludedScene run a ray query on hwTlas with this cull mask (the
+    // kHwMask* bits of hw_scene.hpp; kHwMaskCoarse only while LOD is on) and the world and
+    // object traces run per candidate box (shaders/common/hw_traverse.glsl).
+    uint64_t hwTlas;       // VkAccelerationStructureKHR device address (0 when hwCullMask == 0)
+    uint64_t hwPrims;      // GpuHwPrim[]: the packed boxes (HwBox::pack) of every world BLAS;
+                           // a world instance's custom index is the offset of its BLAS's boxes
+    uint32_t hwCullMask;
+    uint32_t hwPad0;
+    uint64_t hwPad1;
 };
-static_assert(sizeof(FrameUniforms) == 288);
+static_assert(sizeof(FrameUniforms) == 320);
+static_assert(offsetof(FrameUniforms, hwTlas) == 288);
+static_assert(offsetof(FrameUniforms, hwCullMask) == 304);
 static_assert(offsetof(FrameUniforms, waterCells) == 240);
 static_assert(offsetof(FrameUniforms, waterMaterial) == 280);
 static_assert(offsetof(FrameUniforms, instances) == 208);
@@ -141,6 +154,13 @@ struct GpuInstance {
     uint32_t reserved[2];
 };
 static_assert(sizeof(GpuInstance) == 224);
+
+// One box of the hardware backend's world BLASes (M11): voxel::HwBox::pack. 8 bytes.
+struct GpuHwPrim {
+    uint32_t x; // min.x | min.y << 16
+    uint32_t y; // min.z | e << 16 | kind << 24
+};
+static_assert(sizeof(GpuHwPrim) == 8);
 
 // Material table entry, indexed by VoxelAttr::material (0..255; entry 0 unused). 32 bytes.
 struct GpuMaterial {
@@ -341,7 +361,7 @@ static_assert(sizeof(GpuCacheCounters) == 96);
 static_assert(offsetof(GpuCacheCounters, carryDispatch) == 60);
 
 // Per-frame cache parameters, written by the CPU into each slot's uniform buffer right after
-// the two FrameUniforms (offset 576). 96 bytes.
+// the two FrameUniforms (offset 640). 96 bytes.
 struct GpuCacheParams {
     uint64_t entries;      // GpuCacheEntry[capacity] (the current table)
     uint64_t liveList;     // uint32_t[capacity]: slot of every occupied entry, in insert order
@@ -381,7 +401,7 @@ struct CachePush {
 };
 static_assert(sizeof(CachePush) == 64);
 
-// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 672
+// Rebuild (eviction) target, written by the CPU into the slot's uniform buffer at offset 736
 // when a rebuild runs (or a buffer of the renderer's choosing). 32 bytes.
 struct GpuCacheRebuild {
     uint64_t entries;      // destination GpuCacheEntry[capacity] (cleared)

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "core/log.hpp"
@@ -16,6 +17,7 @@
 #include "gpu/resources.hpp"
 #include "gpu/upload.hpp"
 #include "render/denoise.hpp"
+#include "render/hw_scene.hpp"
 #include "render/light_cache.hpp"
 #include "render/object_pool.hpp"
 #include "render/path_reference.hpp"
@@ -44,11 +46,11 @@ constexpr const char* kCacheCarryNames[2] = {"voxel_cache_carry_0", "voxel_cache
 
 // Slot uniform buffer layout (see the top of voxel_renderer.hpp): two FrameUniforms, then the
 // cache parameters of the frame and the rebuild target.
-constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 576
-constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 672
-constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 704
-static_assert(sizeof(FrameUniforms) == 288);
-static_assert(kCacheParamsOffset == 576 && kCacheRebuildOffset == 672 && kUniformBytes == 704);
+constexpr uint64_t kCacheParamsOffset = 2 * sizeof(FrameUniforms);                   // 640
+constexpr uint64_t kCacheRebuildOffset = kCacheParamsOffset + sizeof(GpuCacheParams); // 736
+constexpr uint64_t kUniformBytes = kCacheRebuildOffset + sizeof(GpuCacheRebuild);     // 768
+static_assert(sizeof(FrameUniforms) == 320);
+static_assert(kCacheParamsOffset == 640 && kCacheRebuildOffset == 736 && kUniformBytes == 768);
 
 // Slot object buffer layout (M8): GpuInstance[kMaxObjectSlots], then voxel::BvhNode[2 *
 // kMaxObjectSlots] (a binary tree over at most kMaxObjectSlots leaves has fewer nodes), then
@@ -314,6 +316,20 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     m_cacheCommit = cachePipeline("cache_commit.comp");
     m_cacheRebuild = cachePipeline("cache_rebuild.comp");
     m_cacheRebuildFinish = cachePipeline("cache_rebuild_finish.comp");
+    if (context.rayTracingEnabled()) {
+        // M11: the hardware variants of the four passes that trace, and the scene they trace.
+        const auto hwPipeline = [&pipelines](const char* shader) {
+            ComputePipelineDesc desc;
+            desc.shader = shader;
+            desc.variant = "hw";
+            return pipelines.createCompute(desc);
+        };
+        m_primaryHw = hwPipeline("primary.comp");
+        m_shadeHw = hwPipeline("shade.comp");
+        m_pathTraceHw = hwPipeline("pathtrace.comp");
+        m_cacheRefreshHw = hwPipeline("cache_refresh.comp");
+        m_hwScene = std::make_unique<HwScene>(context, allocator);
+    }
     m_cacheMaxAge = kCacheMaxAge;
     {
         // Largest buffer the device allows: one table, the results and the lists are all
@@ -336,7 +352,7 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
 
     m_slots.resize(framesInFlight);
     for (Slot& slot : m_slots) {
-        // This frame's uniforms, then a copy of the previous path-traced frame's (at +288),
+        // This frame's uniforms, then a copy of the previous path-traced frame's (at +320),
         // then the cache parameters (kCacheParamsOffset) and rebuild target (kCacheRebuildOffset).
         BufferDesc uniformsDesc;
         uniformsDesc.size = kUniformBytes;
@@ -457,6 +473,23 @@ void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
         m_cacheStats = decodeCacheStats(counters, s.cacheFrame, m_cacheCapacity, m_cacheRebuilds,
                                         m_cacheMaxAge);
     }
+}
+
+bool VoxelRenderer::hardwareRtAvailable() const {
+    return m_hwScene != nullptr;
+}
+
+void VoxelRenderer::hwSceneUploaded(voxel::TreeView tree, uint32_t rootLevel) {
+    if (m_hwScene) m_hwScene->rebuildAll(tree, rootLevel);
+}
+
+void VoxelRenderer::hwChunksChanged(voxel::TreeView tree, uint32_t rootLevel,
+                                    std::span<const ivec3> chunks) {
+    if (m_hwScene && !chunks.empty()) m_hwScene->chunksChanged(tree, rootLevel, chunks);
+}
+
+HwSceneStats VoxelRenderer::hwStats() const {
+    return m_hwScene ? m_hwScene->stats() : HwSceneStats{};
 }
 
 ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& scene, ImageHandle hdr,
@@ -588,6 +621,21 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
     uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
     uniforms.lodRecords = params.lod.enabled ? scene.lodRecords() : 0;
+
+    // M11 backend. Hardware with the scene available: the hw_build pass (below) writes hwTlas and
+    // hwPrims once the build is recorded; the cull mask is known now. Otherwise the compute
+    // backend (hwCullMask 0).
+    if (params.backend == TraceBackend::Hardware && !m_hwScene && !m_warnedHwUnavailable) {
+        m_warnedHwUnavailable = true;
+        TV_LOG_WARN("hardware ray tracing requested but unavailable: using the compute backend");
+    }
+    const bool useHw = params.backend == TraceBackend::Hardware && m_hwScene != nullptr;
+    m_lastBackend = useHw ? TraceBackend::Hardware : TraceBackend::Compute;
+    if (useHw) {
+        uniforms.hwCullMask =
+            kHwMaskFine | kHwMaskObject |
+            ((params.lod.enabled && m_hwScene->hasCoarse()) ? kHwMaskCoarse : 0u);
+    }
 
     // Moving objects (M8). Slot s = params.objects[s]; slots whose shape is not resident are
     // inactive. The instance records, BVH nodes and leaf slots go into this slot's objects
@@ -1015,9 +1063,9 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
 
     BindlessHeap& heap = m_heap;
     PipelineManager& pipelines = m_pipelines;
-    const PipelineHandle primary = m_primary;
-    const PipelineHandle shade = m_shade;
-    const PipelineHandle pathTrace = m_pathTrace;
+    const PipelineHandle primary = useHw ? m_primaryHw : m_primary;
+    const PipelineHandle shade = useHw ? m_shadeHw : m_shade;
+    const PipelineHandle pathTrace = useHw ? m_pathTraceHw : m_pathTrace;
     const PipelineHandle denoisePrep = m_denoisePrep;
     const PipelineHandle atrous = m_atrous;
     const PipelineHandle remodulate = m_remodulate;
@@ -1035,6 +1083,26 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const uint32_t cacheGroups = (m_cacheCapacity + kCacheGroupSize - 1) / kCacheGroupSize;
     const VkDeviceSize cacheEntryBytes =
         static_cast<VkDeviceSize>(m_cacheCapacity) * sizeof(GpuCacheEntry);
+
+    if (useHw) {
+        // Records the BLAS builds and the slot's TLAS build (with their barriers) before any pass
+        // traces, then writes the addresses the CPU could not know before recording. The
+        // uniform buffer is host-visible and the frame is submitted after graph.execute.
+        const uint32_t hwSlot = m_slot;
+        const uint64_t frameNumber = m_frameNumber;
+        uint8_t* uniformBytes = static_cast<uint8_t*>(slot.uniforms.mapped());
+        graph.addPass(
+            "hw_build", [](PassBuilder&) {},
+            [this, hwSlot, frameNumber, uniformBytes](PassContext& ctx) {
+                m_hwScene->buildFrame(ctx.cmd(), hwSlot, m_lastSlots, m_deletions, frameNumber);
+                const uint64_t tlas = m_hwScene->tlas(hwSlot);
+                const uint64_t prims = m_hwScene->prims();
+                std::memcpy(uniformBytes + offsetof(FrameUniforms, hwTlas), &tlas, sizeof tlas);
+                std::memcpy(uniformBytes + offsetof(FrameUniforms, hwPrims), &prims, sizeof prims);
+                m_lastUniforms.hwTlas = tlas;
+                m_lastUniforms.hwPrims = prims;
+            });
+    }
 
     if (counting) {
         graph.addPass(
@@ -1225,7 +1293,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         // Refresh (mode 0: visible entries, mode 1: background window), then commit, each with
         // the dispatch the counters give (indirect). Counters are written (inserts, resets) and
         // read as dispatch arguments in the same pass.
-        const PipelineHandle refreshPipe = m_cacheRefresh;
+        const PipelineHandle refreshPipe = useHw ? m_cacheRefreshHw : m_cacheRefresh;
         const PipelineHandle commitPipe = m_cacheCommit;
         // Dispatch order: visible (mode 0), carry (mode 2), background (mode 1).
         const auto argsOffsetOf = [](uint32_t mode) {

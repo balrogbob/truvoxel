@@ -36,6 +36,12 @@ struct TvSceneHit {
 vec3 tvXformPoint(vec4 m[3], vec3 p);
 vec3 tvXformVector(vec4 m[3], vec3 v);
 
+// M11: the hardware scene walk (ray query over the TLAS, per-candidate boxes and objects;
+// hw_traverse.glsl). Only in the "hw" variant (TV_HW_RT); the plain shaders never see it.
+#if defined(TV_HW_RT)
+#include "common/hw_traverse.glsl"
+#endif
+
 // Slab test of the segment origin + dir * [0, tMax] against box [bmin, bmax] (inclusive),
 // written to give the same answer as the CPU's slab test in object.cpp: per axis with
 // dir != 0: t0 = (bmin - o) * inv, t1 = (bmax - o) * inv (inv = 1 / dir, `precise`), sorted;
@@ -201,8 +207,17 @@ TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint
 // world or an object). Water hits have instance 0 and the water material. Shadow queries skip it.
 TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                             TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+#if defined(TV_HW_RT)
+    // hw variant with the TLAS in use (hwCullMask != 0): the ray query walk. Otherwise the compute walk.
+    TvSceneHit s = f.hwCullMask != 0u
+                       ? tvTraceSceneObjectsHw(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
+                                               stopAtFirst)
+                       : tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
+                                             stopAtFirst);
+#else
     TvSceneHit s = tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
                                        stopAtFirst);
+#endif
     if (!stopAtFirst && f.waterWidth != 0u) {
         const float wMax = s.hit.hit ? s.hit.t : tMax;
         const TvHit wh = tvTraceWater(f, origin, dir, wMax);

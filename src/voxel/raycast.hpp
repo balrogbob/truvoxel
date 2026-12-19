@@ -83,4 +83,25 @@ RayHit raycastReference(TreeView tree, const Ray& ray, float tMax,
 // Any-hit query for shadow rays: true if any solid voxel (cell) is hit with t in [0, tMax].
 bool occluded(TreeView tree, const Ray& ray, float tMax, const LodView* lod = nullptr);
 
+// M11: raycast() restricted to one box of the hardware backend (hw_boxes.hpp): the aligned
+// cell [boxMin, boxMin + 2^boxExp)^3 (inside the tree; boxExp <= 2 * rootLevel). It is
+// raycast() line for line (GLSL tvTraceRayBox mirrors it op for op) with these changes only:
+//  - enterTree clips against the box instead of [0, extent)^3: the same slab loop with
+//    lo/hi = float(boxMin[a]) / float(boxMin[a] + size) in place of 0 / extent, `inside`
+//    meaning inside the box, the entry voxel clamped to [boxMin[a], boxMin[a] + size - 1]
+//    (voxelCoord with that range: floor(clamp(p, float(lo), float(hi)))), entry normal from
+//    the box's entry axis when the origin is outside the box.
+//  - The descent starts at the root (node 0 at rootLevel) as in raycast(); the pop rule is
+//    unchanged. When the descent stops at a cell larger than the box (size > 2^boxExp: the
+//    box lies inside a LOD leaf), the result is a miss.
+//  - kind kHwBoxCell: after the first descent, a miss unless the cell is the box's own cell
+//    (cellMin == boxMin and size == 2^boxExp); then a hit (t = the entry t, the entry
+//    normal) iff it is solid, else a miss. No walk.
+//  - The walk ends (miss) when the next voxel leaves the box on the exit axis (in place of
+//    leaving the tree). Iteration cap 3 * 2^boxExp + 8.
+// Steps are counted as in raycast(). With the box = the whole tree (boxMin 0, boxExp =
+// 2 * rootLevel) and kind kHwBoxWalk the result is bit-identical to raycast().
+RayHit raycastInBox(TreeView tree, const Ray& ray, float tMax, ivec3 boxMin, uint32_t boxExp,
+                    uint32_t kind, const LodView* lod = nullptr);
+
 } // namespace tv::voxel

@@ -10,6 +10,16 @@ inline constexpr bool kDefaultValidation = false;
 inline constexpr bool kDefaultValidation = true;
 #endif
 
+// Ray tracing backend (M11, render/voxel_renderer.hpp TraceBackend). --backend compute|hw|auto:
+// Compute (default) traces with the compute traversal; Hardware traces the world and the objects
+// with ray queries on the TLAS (HwScene); Auto is Hardware when hardwareRtAvailable(), else
+// Compute. Hardware without hardware RT warns once and renders with Compute; in a check run
+// (--verify, any check mode, --backend-check) it is a skip: the app exits with 77 (CTest's
+// SKIP_RETURN_CODE). In the window F9 toggles between Compute and Hardware (no toggle when the
+// hardware is unavailable; scripted runs and --verify lock it). The overlay shows the backend in
+// use and, for Hardware, the HwSceneStats.
+enum class BackendOption : uint8_t { Compute, Hardware, Auto };
+
 struct AppOptions {
     uint32_t width = 1280;   // window size in screen coordinates (framebuffer may differ on HiDPI)
     uint32_t height = 720;
@@ -263,6 +273,21 @@ struct AppOptions {
     // rock rests on the ground; no body is killed; and the --verify traversal check of the last frame
     // (with the water) passes. Mutually exclusive with the other checks.
     uint32_t waterCheck = 0;
+    // M11 hardware ray tracing (render/hw_scene.hpp). --backend compute|hw|auto (default compute,
+    // see BackendOption above). Under --backend-check the --backend option is ignored.
+    BackendOption backend = BackendOption::Compute;
+    // --backend-check F (8..256; needs --render-size; --frames is 2 F): still camera, shaded view,
+    // F frames with the compute backend, then F frames with the hardware backend. The visibility
+    // buffer of each backend's last frame is read back and compared per pixel (hit, instance,
+    // voxel, normal, lodLevel and t; t within 1e-4 relative), and the GPU time of the "primary"
+    // pass of each backend is logged (profiler timestamps; the first frame of each phase is not
+    // timed). The --verify traversal check runs on the hardware frame (--verify is implied). Passes
+    // iff that verify passes and the differing pixels are at most 0.5 % of all pixels. Exit code
+    // 1 on failure; 77 (skip) without hardware ray tracing. Mutually exclusive with the other checks.
+    uint32_t backendCheck = 0;
+    // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
+    // skips, exit code 77, when hardware ray tracing is unavailable).
+    bool checkRun = false;
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };
@@ -275,7 +300,9 @@ AppOptions parseOptions(int argc, char** argv);
 // Runs the app. Escape or closing the window quits. Returns the process exit code:
 // 0 on success; 1 if --verify or --pt-reference failed, if --screenshot could not be written, if validation was requested but is not active (layer or debug_utils
 // missing), or if any validation error was reported during the run, including during
-// teardown (counts are read after the Window/Context/Swapchain are destroyed).
+// teardown (counts are read after the Window/Context/Swapchain are destroyed). Returns 77 (skip)
+// when a check run asked for --backend hw (or --backend-check) and hardware ray tracing is
+// unavailable; nothing is rendered then.
 int runApp(const AppOptions& options);
 
 } // namespace tv

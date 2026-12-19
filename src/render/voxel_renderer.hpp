@@ -6,6 +6,12 @@
 //   "stats_clear"  (only if countUnique) vkCmdFillBuffer(0) on the stats buffer, and on the
 //                  hash set only when it was just (re)created or the epoch wrapped
 //                  (TransferDst)
+//   "hw_build"     (Hardware backend only, first pass) HwScene::buildFrame records the pending
+//                  BLAS builds and this slot's TLAS build (barriers around them, see
+//                  render/hw_scene.hpp), then writes FrameUniforms::hwTlas / hwPrims into the
+//                  slot's uniform buffer. The hardware variant pipelines (variant "hw") replace
+//                  primary, shade, pathtrace and cache_refresh; hwCullMask (set in addPasses)
+//                  selects the traced scene. Nothing else is recorded for it.
 //   "primary"      shaders/primary.comp: one ray per pixel -> visibility image
 //                  (R32G32B32A32_UINT, transient "visibility", ComputeWrite); with countUnique,
 //                  inserts each hit voxel into the hash set and accumulates FrameStats
@@ -44,7 +50,7 @@
 // (TAA) uvec2 per pixel. All are (re)created together at the render size, imported with
 // initial = final = ComputeWrite (the read side as ComputeRead in the passes that read it).
 // Each slot's uniform buffer holds two FrameUniforms: this frame's and, right after it, a
-// copy of the previous path-traced frame's (prevFrame address = uniforms + 288), so no frame
+// copy of the previous path-traced frame's (prevFrame address = uniforms + 320), so no frame
 // reads another slot's buffer.
 //   kPtResetHistory: the buffers were just created, the previous frame was not path traced
 //     (any other view, History counting as path traced), or anything other than the camera
@@ -88,9 +94,9 @@
 // two recreated with the render size; that alone is not a reset). All are imported into each
 // cache frame's graph with initial = final = ComputeWrite (counters: their last use), so
 // frames in flight are ordered by the graph like the M5 history.
-// GpuCacheParams (96 bytes) of the frame is written at offset 576 of the slot's uniform
+// GpuCacheParams (96 bytes) of the frame is written at offset 640 of the slot's uniform
 // buffer (budget = cacheBudget, showFootprint = cacheShowFootprint); GpuCacheRebuild after
-// it (672); the uniform buffer is 704 bytes. The cache's reset key includes the LOD fields
+// it (736); the uniform buffer is 768 bytes. The cache's reset key includes the LOD fields
 // like the history's (a bias change alters the scene the entries describe). Counters: 96 bytes, indirect
 // arguments at 16 (visible), 28 (background), 60 (carry).
 // backgroundMax = cacheBackground if non-zero, else max(256, w*h/16) (idle entries only).
@@ -108,6 +114,7 @@
 // counted frame (1..65535, then wraps with a clear). Recreated (old buffer through the DeletionQueue) when the render
 // size needs a larger capacity.
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -116,6 +123,7 @@
 #include "render/camera.hpp"
 #include "render/gpu_types.hpp"
 #include "render/graph.hpp"
+#include "render/hw_scene.hpp"
 #include "voxel/object.hpp"
 #include "voxel/water_surface.hpp"
 
@@ -173,8 +181,15 @@ struct LodSettings {
                          // (0.25..8)
 };
 
+// Ray tracing backend of a frame (M11). Hardware: the "hw" shader variants trace the world and
+// the objects with ray queries on HwScene's TLAS (FrameUniforms::hwCullMask != 0); water,
+// shading and everything else are shared. Hardware falls back to Compute (one warning) when
+// hardwareRtAvailable() is false.
+enum class TraceBackend : uint8_t { Compute, Hardware };
+
 struct VoxelFrameParams {
     Camera camera;
+    TraceBackend backend = TraceBackend::Compute;
     // Moving voxel objects (M8, voxel/object.hpp): slot s = objects[s] (persistent slots; at
     // most kMaxObjectSlots are used, the rest ignored with a one-time warning). Every shape
     // must be resident in objectPool (GpuObjectPool::sync before addPasses); a slot whose
@@ -240,6 +255,18 @@ public:
     // The scene buffers were updated in place (GpuVoxelScene::recordUpdate) since the last
     // addPasses: the next path-traced frame sets kPtEdited (see top of file).
     void sceneEdited();
+    // M11 hardware ray tracing. Available iff the Context has ray tracing enabled and the hw
+    // pipelines built. The caller reports scene changes so HwScene stays in step (whatever the
+    // backend of the frame, so switching backends needs no rebuild):
+    //   after GpuVoxelScene::upload (full): hwSceneUploaded(tree view of the uploaded data);
+    //   after a World::commit with non-empty chunksChanged: hwChunksChanged(world view, ...).
+    // No-ops when unavailable.
+    bool hardwareRtAvailable() const;
+    void hwSceneUploaded(voxel::TreeView tree, uint32_t rootLevel);
+    void hwChunksChanged(voxel::TreeView tree, uint32_t rootLevel, std::span<const ivec3> chunks);
+    // Stats of the hardware scene (zeros when unavailable); backend of the last addPasses.
+    HwSceneStats hwStats() const;
+    TraceBackend lastBackend() const { return m_lastBackend; }
 
     // Declares this frame's passes (see top of file) into `graph`, writing the shaded image
     // into `hdr` (which must be renderExtent-sized, R16G16B16A16_SFLOAT). `scene` must be
@@ -313,6 +340,13 @@ private:
     PipelineHandle m_cacheCommit = kInvalidPipeline;
     PipelineHandle m_cacheRebuild = kInvalidPipeline;
     PipelineHandle m_cacheRebuildFinish = kInvalidPipeline;
+    // M11 hardware variants (variant "hw"); created with m_hwScene, kInvalidPipeline otherwise.
+    PipelineHandle m_primaryHw = kInvalidPipeline;
+    PipelineHandle m_shadeHw = kInvalidPipeline;
+    PipelineHandle m_pathTraceHw = kInvalidPipeline;
+    PipelineHandle m_cacheRefreshHw = kInvalidPipeline;
+    std::unique_ptr<HwScene> m_hwScene; // null when the Context has no ray tracing
+    bool m_warnedHwUnavailable = false;
     Buffer m_history[2];           // GpuHistory per pixel, GpuOnly, STORAGE | TRANSFER_SRC
     Buffer m_visHistory[2];        // VisibilityTexel per pixel
     Buffer m_taaHistory[2];        // uvec2 per pixel
@@ -322,6 +356,7 @@ private:
     uint32_t m_stillSamples = 0;   // frames traced since the last reset or camera change
     bool m_sceneEdited = false;    // sceneEdited() since the last path-traced frame (kPtEdited)
     bool m_lastPathTraced = false;
+    TraceBackend m_lastBackend = TraceBackend::Compute;
     bool m_taaValid = false;
     FrameUniforms m_accumKey{};    // uniforms of the last path traced frame (reset detection)
     FrameUniforms m_prevUniforms{};

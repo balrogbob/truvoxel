@@ -17,6 +17,10 @@ class DeletionQueue;
 
 struct ComputePipelineDesc {
     std::string shader; // e.g. "test_pattern.comp"
+    // M11 shader variant: "" (the plain shader) or "hw" (hardware ray tracing). Variant v of
+    // "<stem>.comp" is "<stem>_<v>.comp.spv", compiled from the same source "<stem>.comp" with
+    // -DTV_HW_RT=1 (cmake/Shaders.cmake, HW_SOURCES; hot reload rebuilds it the same way).
+    std::string variant;
 };
 
 struct GraphicsPipelineDesc {
@@ -40,7 +44,9 @@ inline constexpr PipelineHandle kInvalidPipeline = ~0u;
 // source directory TV_SHADER_SOURCE_DIR (compile definition) at most every 250 ms. When the
 // mtime of any .vert/.frag/.comp/.glsl file there (recursively) changes, it recompiles every
 // shader source that has a .spv in shaderDirectory() with TV_GLSLANG_EXECUTABLE, using the
-// same flags as the build (-V --target-env vulkan1.3 -I<source dir>), into temporary files,
+// same flags as the build (-V --target-env vulkan1.3 -I<source dir>), into temporary files.
+// Every "hw" variant pipeline's "<stem>_hw.comp.spv" is recompiled too, from "<stem>.comp" with
+// -DTV_HW_RT=1 (it is a job like any other: installed and swapped in atomically with the rest),
 // capturing the compiler output. If any compile fails it logs the output, keeps every
 // current pipeline and stops. Otherwise it builds every pipeline from the temporary SPIR-V;
 // only if all of them build does it install the new .spv files (atomic replace: rename on

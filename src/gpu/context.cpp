@@ -419,13 +419,49 @@ Context::Context(const ContextDesc& desc, const Window& window) {
                 m_timestampValidBits == 0 ? " (unsupported)" : "",
                 static_cast<double>(m_properties.limits.timestampPeriod));
 
-    // Ray tracing: detect only, not enabled.
+    // Ray tracing (M11). Supported = the three extensions plus their features are present.
+    // Enabled = supported, requested by the ContextDesc and not disabled by TV_NO_RT. The device
+    // choice above never looks at any of this.
     const std::vector<VkExtensionProperties> deviceExtensions = enumerateDeviceExtensions(m_physicalDevice);
-    m_rayTracingSupported = hasName(deviceExtensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
-                            hasName(deviceExtensions, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
-                            hasName(deviceExtensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-    TV_LOG_INFO("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): %s",
-                m_rayTracingSupported ? "supported (not enabled)" : "not supported");
+    const bool rtExtensions = hasName(deviceExtensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                              hasName(deviceExtensions, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                              hasName(deviceExtensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    bool rtFeatures = false;
+    if (rtExtensions) {
+        VkPhysicalDeviceRayQueryFeaturesKHR rayQueryQuery{};
+        rayQueryQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR accelQuery{};
+        accelQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        accelQuery.pNext = &rayQueryQuery;
+        VkPhysicalDeviceFeatures2 query2{};
+        query2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        query2.pNext = &accelQuery;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &query2);
+        rtFeatures = accelQuery.accelerationStructure == VK_TRUE && rayQueryQuery.rayQuery == VK_TRUE;
+    }
+    m_rayTracingSupported = rtExtensions && rtFeatures;
+
+    const char* noRt = std::getenv("TV_NO_RT");
+    const bool disabledByEnv = noRt != nullptr && *noRt != '\0' && std::strcmp(noRt, "0") != 0;
+    m_rayTracingEnabled = m_rayTracingSupported && desc.enableRayTracing && !disabledByEnv;
+    if (m_rayTracingEnabled) {
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR accelProps{};
+        accelProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &accelProps;
+        vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
+        m_accelScratchAlignment = static_cast<uint32_t>(accelProps.minAccelerationStructureScratchOffsetAlignment);
+        TV_LOG_INFO("ray tracing: ENABLED (VK_KHR_acceleration_structure + VK_KHR_ray_query, scratch alignment %u)",
+                    m_accelScratchAlignment);
+    } else {
+        const char* reason = disabledByEnv              ? "disabled by TV_NO_RT"
+                             : !desc.enableRayTracing   ? "not requested"
+                             : !rtExtensions            ? "extensions missing"
+                             : !rtFeatures              ? "features missing"
+                                                        : "unknown";
+        TV_LOG_INFO("ray tracing: disabled (%s)", reason);
+    }
 
     // Logical device: one universal queue, exactly the required features.
     const float queuePriority = 1.0f;
@@ -446,15 +482,28 @@ Context::Context(const ContextDesc& desc, const Window& window) {
     features2.pNext = &enabled13;
     enableRequiredFeatures(features2, enabled12, enabled13);
 
-    const char* const requiredDeviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> deviceExtensionNames = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR enabledAccel{};
+    enabledAccel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    VkPhysicalDeviceRayQueryFeaturesKHR enabledRayQuery{};
+    enabledRayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    if (m_rayTracingEnabled) {
+        deviceExtensionNames.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        deviceExtensionNames.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        deviceExtensionNames.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        enabledAccel.accelerationStructure = VK_TRUE;
+        enabledAccel.pNext = &enabledRayQuery;
+        enabledRayQuery.rayQuery = VK_TRUE;
+        enabled12.pNext = &enabledAccel; // features2 -> 1.3 -> 1.2 -> acceleration -> ray query
+    }
 
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     deviceInfo.pNext = &features2;
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
-    deviceInfo.enabledExtensionCount = 1;
-    deviceInfo.ppEnabledExtensionNames = requiredDeviceExtensions;
+    deviceInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensionNames.size());
+    deviceInfo.ppEnabledExtensionNames = deviceExtensionNames.data();
     TV_VK_CHECK(vkCreateDevice(m_physicalDevice, &deviceInfo, nullptr, &m_device));
     volkLoadDevice(m_device);
     vkGetDeviceQueue(m_device, m_queueFamily, 0, &m_queue);

@@ -13,6 +13,10 @@ inline constexpr uint32_t kFramesInFlight = 2;
 struct ContextDesc {
     const char* appName = "TruVoxel";
     bool enableValidation = false; // VK_LAYER_KHRONOS_validation + debug messenger if available
+    // M11: enable VK_KHR_acceleration_structure, VK_KHR_ray_query and
+    // VK_KHR_deferred_host_operations (features accelerationStructure and rayQuery) when the
+    // chosen device supports them; ignored (logged) otherwise. Never affects the device choice.
+    bool enableRayTracing = true;
 };
 
 // Instance, surface, physical device, logical device and the single universal queue.
@@ -49,8 +53,14 @@ public:
     const VkPhysicalDeviceProperties& properties() const { return m_properties; }
 
     // True if VK_KHR_acceleration_structure + VK_KHR_ray_query (+ deferred_host_operations)
-    // are supported. Detected and logged only; not enabled until milestone M7.
+    // and their features (accelerationStructure, rayQuery) are supported by the device.
     bool rayTracingSupported() const { return m_rayTracingSupported; }
+    // M11: supported and requested (ContextDesc::enableRayTracing): the extensions and
+    // features are enabled on the device. Env var TV_NO_RT=1 forces false.
+    bool rayTracingEnabled() const { return m_rayTracingEnabled; }
+    // VkPhysicalDeviceAccelerationStructurePropertiesKHR::minAccelerationStructureScratchOffsetAlignment
+    // (0 when not enabled).
+    uint32_t accelScratchAlignment() const { return m_accelScratchAlignment; }
 
     void waitIdle() const;
 
@@ -87,6 +97,8 @@ private:
     uint32_t m_queueFamily = 0;
     VkPhysicalDeviceProperties m_properties{};
     bool m_rayTracingSupported = false;
+    bool m_rayTracingEnabled = false;
+    uint32_t m_accelScratchAlignment = 0;
     bool m_validationActive = false;
     bool m_debugUtils = false;
     uint32_t m_timestampValidBits = 0;

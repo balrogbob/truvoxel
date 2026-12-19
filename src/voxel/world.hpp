@@ -127,6 +127,12 @@ struct CommitResult {
     bool attrsGrown = false;
     bool lodRecordsGrown = false; // lodNodes grow with nodes (same length)
     bool lightsChanged = false;
+    // M11: min corners of the chunks whose voxels this commit integrated (the dirty chunks
+    // rebuilt, emptied chunks included; not LOD-dirty-only chunks), sorted by z, y, x, no
+    // duplicates. Their fine boxes (hw_boxes.hpp) may have changed; the coarse boxes may have
+    // changed iff this is non-empty. A full world upload after construction is not a commit:
+    // consumers rebuild everything then.
+    std::vector<ivec3> chunksChanged;
     uint32_t chunksRebuilt = 0;      // results integrated in this commit (voxels changed)
     uint32_t chunksLodRebuilt = 0;   // integrated results of LOD-dirty-only chunks
     uint32_t chunksPending = 0;      // dirty or LOD-dirty chunks not yet submitted

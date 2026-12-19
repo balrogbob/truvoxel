@@ -120,16 +120,28 @@ VkShaderModule makeModule(VkDevice device, const std::string& name,
     return loadShaderModule(device, name);
 }
 
+// Name (without ".spv") of the module file of a compute pipeline: "<stem>.comp" for the plain
+// shader, "<stem>_<variant>.comp" for a variant (ComputePipelineDesc::variant).
+std::string computeModuleName(const ComputePipelineDesc& desc)
+{
+    if (desc.variant.empty())
+        return desc.shader;
+    const size_t dot = desc.shader.rfind('.');
+    if (dot == std::string::npos)
+        return desc.shader + "_" + desc.variant;
+    return desc.shader.substr(0, dot) + "_" + desc.variant + desc.shader.substr(dot);
+}
+
 // Returns VK_NULL_HANDLE (after logging) on failure. `staged` is null outside hot reload.
 VkPipeline buildCompute(const Context& context, const BindlessHeap& heap,
                         const ComputePipelineDesc& desc, const char* debugName,
                         const StagedShaders* staged)
 {
     const VkDevice device = context.device();
-    const VkShaderModule module = makeModule(device, desc.shader, staged);
+    const VkShaderModule module = makeModule(device, computeModuleName(desc), staged);
     if (module == VK_NULL_HANDLE) {
         TV_LOG_ERROR("pipeline '%s': shader '%s.spv' is missing or invalid", debugName,
-                     desc.shader.c_str());
+                     computeModuleName(desc).c_str());
         return VK_NULL_HANDLE;
     }
 
@@ -387,11 +399,33 @@ bool runCapturing(const std::string& command, std::string& output)
 }
 
 struct ShaderJob {
-    std::string name;             // e.g. "fullscreen.vert"
-    std::filesystem::path source; // <srcdir>/<name>
+    std::string name;             // e.g. "fullscreen.vert" or the variant file "primary_hw.comp"
+    std::filesystem::path source; // <srcdir>/<name>, or <srcdir>/<stem>.comp for a variant
     std::filesystem::path spv;    // <shaderDirectory()>/<name>.spv (installed target)
     std::filesystem::path tmp;    // <spv>.tmp (compiler output)
+    bool hwRt = false;            // compile with -DTV_HW_RT=1 (the "hw" variant)
 };
+
+// Adds the variant job of a compute pipeline (once per file name) so that hot reload rebuilds
+// "<stem>_<variant>.comp.spv" from the base source with the variant's defines.
+void addVariantJob(std::vector<ShaderJob>& jobs, const std::filesystem::path& sourceDir,
+                   const ComputePipelineDesc& desc)
+{
+    if (desc.variant.empty())
+        return;
+    const std::string name = computeModuleName(desc);
+    for (const ShaderJob& job : jobs) {
+        if (job.name == name)
+            return;
+    }
+    ShaderJob job;
+    job.name = name;
+    job.source = sourceDir / desc.shader;
+    job.spv = shaderDirectory() / (name + ".spv");
+    job.tmp = std::filesystem::path(job.spv.string() + ".tmp");
+    job.hwRt = desc.variant == "hw";
+    jobs.push_back(std::move(job));
+}
 
 // Top-level .vert/.frag/.comp sources (subdirectories are includes) that already have a .spv.
 std::vector<ShaderJob> collectShaderJobs(const std::filesystem::path& sourceDir)
@@ -427,8 +461,9 @@ std::vector<ShaderJob> collectShaderJobs(const std::filesystem::path& sourceDir)
 bool compileShader(const std::string& glslang, const std::string& sourceDir, const ShaderJob& job,
                    std::string& output)
 {
+    const std::string defines = job.hwRt ? " -DTV_HW_RT=1" : "";
     const std::string command = quoteArg(glslang) + " -V --target-env vulkan1.3 -I" +
-                                quoteArg(sourceDir) + " -o " + quoteArg(job.tmp.string()) + " " +
+                                quoteArg(sourceDir) + defines + " -o " + quoteArg(job.tmp.string()) + " " +
                                 quoteArg(job.source.string()) + " 2>&1";
     return runCapturing(command, output);
 }
@@ -519,10 +554,12 @@ PipelineManager::~PipelineManager()
 
 PipelineHandle PipelineManager::createCompute(const ComputePipelineDesc& desc)
 {
+    TV_ASSERT(desc.variant.empty() || desc.variant == "hw", "unknown shader variant '%s' for '%s'",
+              desc.variant.c_str(), desc.shader.c_str());
     auto entry = std::make_unique<Entry>();
     entry->compute = true;
     entry->computeDesc = desc;
-    entry->debugName = desc.shader;
+    entry->debugName = desc.variant.empty() ? desc.shader : desc.shader + " [" + desc.variant + "]";
     entry->pipeline =
         buildCompute(m_context, m_heap, entry->computeDesc, entry->debugName.c_str(), nullptr);
     if (entry->pipeline == VK_NULL_HANDLE)
@@ -601,7 +638,11 @@ uint32_t PipelineManager::pollHotReload([[maybe_unused]] DeletionQueue& deletion
 
     const std::string glslang = TV_GLSLANG_EXECUTABLE;
     const std::string sourceDirString = sourceDir.string();
-    const std::vector<ShaderJob> jobs = collectShaderJobs(sourceDir);
+    std::vector<ShaderJob> jobs = collectShaderJobs(sourceDir);
+    for (const std::unique_ptr<Entry>& entry : m_entries) {
+        if (entry->compute)
+            addVariantJob(jobs, sourceDir, entry->computeDesc);
+    }
 
     // Compile every shader to a temporary. Any compile failure keeps everything as it is.
     std::vector<std::string> compileFailed;

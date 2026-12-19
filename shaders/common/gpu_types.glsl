@@ -71,6 +71,12 @@ struct TvFrameUniforms {
     int waterMaxY;
     uint waterMaterial;    // 0 = none
     uint waterPad;
+    // Hardware ray tracing (M11; render/gpu_types.hpp has the rules). hwCullMask == 0: compute.
+    uint64_t hwTlas;       // accelerationStructureEXT(hwTlas)
+    uint64_t hwPrims;      // TvHwPrimRef: uvec2 per box (HwBox::pack)
+    uint hwCullMask;
+    uint hwPad0;
+    uint64_t hwPad1;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
@@ -363,6 +369,21 @@ uint64_t tvVoxelKey(ivec3 v) {
 uint64_t tvHashSlotValue(ivec3 v, uint epoch) {
     return tvVoxelKey(v) | (uint64_t(epoch & 0xFFFFu) << 48);
 }
+
+// Hardware ray tracing (M11, voxel/hw_boxes.hpp, render/hw_scene.hpp): GpuHwPrim[] = uvec2 per
+// box (HwBox::pack: x = min.x | min.y << 16; y = min.z | e << 16 | kind << 24).
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer TvHwPrimRef {
+    uvec2 p[];
+};
+// Box kinds (voxel_traverse.glsl tvTraceRayBox; hw_scene.hpp kHwKind*): the instance SBT record
+// offset of a candidate. Walk and cell are the world kinds, object is an instance (slot).
+#define TV_HW_BOX_WALK 0u
+#define TV_HW_BOX_CELL 1u
+#define TV_HW_KIND_OBJECT 2u
+// Cull masks (hw_scene.hpp kHwMask*).
+#define TV_HW_MASK_FINE 1u
+#define TV_HW_MASK_COARSE 2u
+#define TV_HW_MASK_OBJECT 4u
 
 // Large finite stand-in for +infinity: the shaders avoid inf arithmetic (no SPIR-V float
 // controls are declared, so some compilers may assume finite math).

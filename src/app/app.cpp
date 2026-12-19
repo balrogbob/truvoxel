@@ -132,6 +132,11 @@ constexpr double kLodBiasMin = 0.25;
 constexpr double kLodBiasMax = 8.0;
 constexpr uint32_t kLodCheckMinFrames = 16;    // --lod-check F: F frames per phase
 constexpr uint32_t kLodCheckMaxFrames = 256;
+constexpr uint32_t kBackendCheckMinFrames = 8;   // --backend-check F: F frames per backend
+constexpr uint32_t kBackendCheckMaxFrames = 256;
+constexpr double kBackendCheckTolerance = 1e-4;  // relative: t of two hits (both backends)
+constexpr double kBackendCheckMaxDiffFraction = 0.005; // differing pixels / all pixels
+constexpr int kSkipReturnCode = 77;              // CTest SKIP_RETURN_CODE: hardware RT unavailable
 constexpr uint32_t kLodCheckPhases = 2;        // LOD off, then LOD on
 constexpr uint32_t kStabilityFrames = 64;      // --stability-check: frames rendered
 constexpr uint32_t kLodImageTile = 8;          // tile size of the LOD image comparison
@@ -354,6 +359,12 @@ void printUsage(std::FILE* out) {
                  "                     --frames is N\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
+                 "  --backend compute|hw|auto  ray tracing backend (default compute): hw = hardware ray queries\n"
+                 "                     on the TLAS, auto = hw when available; hw without hardware RT renders\n"
+                 "                     with compute (a check run skips with exit code 77); F9 toggles in the window\n"
+                 "  --backend-check F  F frames (8..256; needs --render-size) with compute, then F with hw: the\n"
+                 "                     visibility of each last frame compared per pixel (0.5 %% may differ), the\n"
+                 "                     primary pass GPU time of each, and the --verify check on the hw frame\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
                  "                     --object-check, --physics-check and --water-check are mutually exclusive\n"
@@ -423,6 +434,14 @@ bool parseOnOff(const char* flag, const char* value) {
     if (std::strcmp(value, "on") == 0) return true;
     if (std::strcmp(value, "off") == 0) return false;
     usageError(std::string(flag) + " expects on or off, got '" + value + "'");
+}
+
+// --backend: compute, hw or auto (M11).
+BackendOption parseBackend(const char* flag, const char* value) {
+    if (std::strcmp(value, "compute") == 0) return BackendOption::Compute;
+    if (std::strcmp(value, "hw") == 0) return BackendOption::Hardware;
+    if (std::strcmp(value, "auto") == 0) return BackendOption::Auto;
+    usageError(std::string(flag) + " expects compute, hw or auto, got '" + value + "'");
 }
 
 // Half float (binary16) to float, for the RGBA16F hdr readback of --denoise-check.
@@ -537,6 +556,9 @@ struct OverlayInfo {
     uint32_t waterSubsteps;   // substeps of the last water step
     double waterStepMs;       // wall time of the last water step
     bool hullOn;              // the hull (B)
+    TraceBackend backend;     // M11: the backend of this frame (renderer.lastBackend())
+    bool hwAvailable;         // hardwareRtAvailable()
+    HwSceneStats hw;          // renderer.hwStats()
 };
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
@@ -566,6 +588,18 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                "stored voxels: %llu  live nodes: %llu  GPU scene: %.1f MiB",
                static_cast<unsigned long long>(o.voxels), static_cast<unsigned long long>(o.nodes),
                static_cast<double>(o.gpuSceneBytes) / kMiB);
+    // M11: the backend of this frame and, for hardware, the hardware scene (render/hw_scene.hpp).
+    if (o.backend == TraceBackend::Hardware) {
+        text.print(1, row++, DebugText::Green, "backend: hardware ray queries (F9)");
+        text.print(1, row++, DebugText::White,
+                   "hw: chunk BLASes %u  fine boxes %u  coarse boxes %u  instances %u  BLAS built last frame %u  %.1f MB",
+                   o.hw.chunkBlases, o.hw.fineBoxes, o.hw.coarseBoxes, o.hw.instances, o.hw.blasBuiltLastFrame,
+                   static_cast<double>(o.hw.bytes) / kMiB);
+    } else if (o.hwAvailable) {
+        text.print(1, row++, DebugText::White, "backend: compute traversal (F9: hardware ray queries)");
+    } else {
+        text.print(1, row++, DebugText::Grey, "backend: compute traversal (hardware ray tracing not available)");
+    }
 
     if (o.editing) {
         text.print(1, row++, DebugText::White,
@@ -677,7 +711,7 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                    o.hullOn ? "on" : "off");
     }
     text.print(1, row++, DebugText::Grey, "WASD move  Q/E down/up  Shift fast  Ctrl slow  click to capture mouse (look, edit)");
-    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  O spawn  P pause  B hull  Esc release mouse / quit");
+    text.print(1, row++, DebugText::Grey, "1-9, 0 view  Tab count  F1 overlay  F5 denoise  F6 TAA  F7 cache  F8 LOD  F9 backend  O spawn  P pause  B hull  Esc release mouse / quit");
 
     text.setBackground(false);
 }
@@ -853,6 +887,86 @@ bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>
     TV_LOG_INFO("edit-check: %zu edits, %u across a chunk plane, commit %.3f ms in total, %.1f KiB uploaded",
                 records.size(), crossing, commitTotal, static_cast<double>(bytesTotal) / 1024.0);
     TV_LOG_INFO("edit-check: %s", passed ? "PASSED" : "FAILED");
+    return passed;
+}
+
+// M11 --backend-check. The compute and hardware frames' visibility (VisibilityTexel) is compared
+// per pixel on the decoded fields; the GPU times of the "primary" pass are sampled per phase.
+struct BackendCheckRecord {
+    bool recorded = false;                // the compute frame's readback was scheduled
+    double primarySumMs[2] = {0.0, 0.0};  // primary pass GPU ms: [0] compute, [1] hardware
+    uint32_t primaryCount[2] = {0, 0};
+};
+
+// True when the two decoded texels agree: hit, instance, voxel, face normal and lodLevel exactly,
+// t within kBackendCheckTolerance (relative to max(1, t)). steps and the material fields are not
+// compared (the hardware walk visits different boxes). maxRel receives the largest relative t
+// difference of the pixels compared (both hit).
+bool sameVisibility(const DecodedVisibility& a, const DecodedVisibility& b, double& maxRel) {
+    if (a.hit != b.hit) return false;
+    if (!a.hit) return true;
+    if (a.instance != b.instance || a.voxel != b.voxel || a.normal != b.normal ||
+        a.lodLevel != b.lodLevel)
+        return false;
+    const double dt = std::fabs(static_cast<double>(a.t) - static_cast<double>(b.t));
+    const double rel = dt / std::max(1.0, std::fabs(static_cast<double>(a.t)));
+    maxRel = std::max(maxRel, rel);
+    return rel <= kBackendCheckTolerance;
+}
+
+// Compares the two readbacks (compute frame, hardware frame), logs the counts and the primary
+// pass times, and returns true when at most kBackendCheckMaxDiffFraction of the pixels differ and
+// the hardware frame's verify passed (hwVerifyOk).
+bool runBackendCheck(const ImageReadback& computeReadback, const ImageReadback& hardwareReadback,
+                     const BackendCheckRecord& record, bool hwVerifyOk) {
+    const VkExtent2D extent = hardwareReadback.extent();
+    const uint64_t pixels = static_cast<uint64_t>(extent.width) * extent.height;
+    const auto* compute = static_cast<const VisibilityTexel*>(computeReadback.data());
+    const auto* hardware = static_cast<const VisibilityTexel*>(hardwareReadback.data());
+    uint64_t different = 0;
+    uint64_t hits = 0;
+    uint64_t firstDifferent = pixels;
+    double maxRel = 0.0;
+    for (uint64_t i = 0; i < pixels; ++i) {
+        const DecodedVisibility a = unpackVisibility(compute[i]);
+        const DecodedVisibility b = unpackVisibility(hardware[i]);
+        if (a.hit) ++hits;
+        if (!sameVisibility(a, b, maxRel)) {
+            if (different == 0) firstDifferent = i;
+            ++different;
+        }
+    }
+    const double fraction = pixels != 0 ? static_cast<double>(different) / static_cast<double>(pixels) : 1.0;
+    const bool pixelsOk = fraction <= kBackendCheckMaxDiffFraction;
+    TV_LOG_INFO("backend-check: %llu pixels (%ux%u): identical %llu, different %llu (%.4f %%, limit %.1f %%), "
+                "%llu compute hits, max relative t difference %.2e",
+                static_cast<unsigned long long>(pixels), extent.width, extent.height,
+                static_cast<unsigned long long>(pixels - different), static_cast<unsigned long long>(different),
+                100.0 * fraction, 100.0 * kBackendCheckMaxDiffFraction, static_cast<unsigned long long>(hits),
+                maxRel);
+    if (different != 0) {
+        const uint64_t x = firstDifferent % extent.width;
+        const uint64_t y = firstDifferent / extent.width;
+        const DecodedVisibility a = unpackVisibility(compute[firstDifferent]);
+        const DecodedVisibility b = unpackVisibility(hardware[firstDifferent]);
+        TV_LOG_INFO("backend-check: first different pixel (%llu, %llu): compute hit %d instance %u voxel (%d, %d, %d) "
+                    "normal (%d, %d, %d) lod %u t %.6f; hardware hit %d instance %u voxel (%d, %d, %d) "
+                    "normal (%d, %d, %d) lod %u t %.6f",
+                    static_cast<unsigned long long>(x), static_cast<unsigned long long>(y), a.hit ? 1 : 0,
+                    a.instance, a.voxel.x, a.voxel.y, a.voxel.z, a.normal.x, a.normal.y, a.normal.z,
+                    a.lodLevel, static_cast<double>(a.t), b.hit ? 1 : 0, b.instance, b.voxel.x, b.voxel.y,
+                    b.voxel.z, b.normal.x, b.normal.y, b.normal.z, b.lodLevel, static_cast<double>(b.t));
+    }
+    if (record.primaryCount[0] != 0 && record.primaryCount[1] != 0) {
+        TV_LOG_INFO("backend-check: primary pass GPU time compute %.3f ms (%u frames), hardware %.3f ms (%u frames)",
+                    record.primarySumMs[0] / record.primaryCount[0], record.primaryCount[0],
+                    record.primarySumMs[1] / record.primaryCount[1], record.primaryCount[1]);
+    } else {
+        TV_LOG_INFO("backend-check: primary pass GPU time not measured (no timestamps)");
+    }
+    if (!hwVerifyOk) TV_LOG_ERROR("backend-check: the traversal check of the hardware frame failed");
+    const bool passed = pixelsOk && hwVerifyOk;
+    TV_LOG_INFO("backend-check: %s", passed ? "PASSED" : "FAILED");
     return passed;
 }
 
@@ -2637,6 +2751,11 @@ AppOptions parseOptions(int argc, char** argv) {
         } else if (std::strcmp(arg, "--water-check") == 0) {
             opts.waterCheck = parseUnsigned(arg, takeValue(argc, argv, i), kWaterCheckMinFrames,
                                             kWaterCheckMaxFrames);
+        } else if (std::strcmp(arg, "--backend") == 0) {
+            opts.backend = parseBackend(arg, takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--backend-check") == 0) {
+            opts.backendCheck = parseUnsigned(arg, takeValue(argc, argv, i), kBackendCheckMinFrames,
+                                              kBackendCheckMaxFrames);
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -2651,11 +2770,12 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
                       (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0) +
                       (opts.objectCheck != 0 ? 1 : 0) + (opts.physicsCheck != 0 ? 1 : 0) +
-                      (opts.waterCheck != 0 ? 1 : 0);
+                      (opts.waterCheck != 0 ? 1 : 0) + (opts.backendCheck != 0 ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
                    "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check, "
-                   "--physics-check and --water-check are mutually exclusive");
+                   "--physics-check, --water-check and --backend-check are mutually exclusive");
+    opts.checkRun = modes != 0;
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
     if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
@@ -2875,6 +2995,16 @@ AppOptions parseOptions(int argc, char** argv) {
     if (needsLastFrame && !framesGiven && opts.ptReference == 0 && !opts.temporalCheck &&
         opts.denoiseCheck == 0 && !cacheChecks)
         opts.frames = kVerifyFrames;
+    // M11 --backend-check: 2 F frames, still, shaded; the verify check runs on the last (hardware)
+    // frame. Set here, after the defaults above, which would otherwise pick --frames for verify.
+    if (opts.backendCheck != 0) {
+        if (framesGiven) usageError("--backend-check runs 2 F frames; --frames is not allowed");
+        if (opts.renderWidth == 0 || opts.renderHeight == 0)
+            usageError("--backend-check needs --render-size WxH");
+        opts.frames = 2 * opts.backendCheck; // F compute frames, then F hardware frames
+        opts.view = static_cast<uint32_t>(DebugView::Shaded);
+        opts.verify = true;
+    }
     // --verify always counts unique voxels so the GPU count can be compared (--no-count does not
     // turn that off).
     if (opts.verify) opts.countUnique = true;
@@ -2894,8 +3024,9 @@ static bool framebufferDiffers(const Window& window, VkExtent2D extent) {
 // (in reverse declaration order), so validation messages emitted during teardown are counted by
 // the caller. validationActive receives Context::validationActive(). runFailed is set when
 // --verify found a mismatch or could not run, when --screenshot could not be written, or when
-// the last frame of a verify/screenshot run was not rendered.
-static void runScoped(const AppOptions& options, bool& validationActive, bool& runFailed) {
+// the last frame of a verify/screenshot run was not rendered. skipped is set (and nothing is
+// rendered) when a check run needs hardware ray tracing that the device does not have.
+static void runScoped(const AppOptions& options, bool& validationActive, bool& runFailed, bool& skipped) {
     // Declaration order matters for destruction: the render-side objects declared last go first,
     // then Swapchain, Context and Window.
     WindowDesc windowDesc;
@@ -2963,6 +3094,23 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     ImageReadback hdrA(context, allocator); // --stability-check, --lod-check: frames period-2
     ImageReadback hdrB(context, allocator); // ... and period-1 (the HDR image, after TAA)
     VoxelRenderer renderer(context, allocator, heap, pipelines, deletions, kFramesInFlight);
+    // M11: --backend-check and a check run with --backend hw need hardware ray tracing; without it
+    // they skip (exit code 77). Other runs warn and render with compute (see hwOn below).
+    const bool hwAvailable = renderer.hardwareRtAvailable();
+    const bool hwRequired = options.backendCheck != 0 ||
+                            (options.checkRun && options.backend == BackendOption::Hardware);
+    if (hwRequired && !hwAvailable) {
+        TV_LOG_WARN("skipped: hardware ray tracing is not available (--backend hw or --backend-check)");
+        skipped = true;
+        deletions.flush();
+        for (FrameSync& frame : frames) {
+            vkDestroySemaphore(device, frame.imageAvailable, nullptr);
+            vkDestroyFence(device, frame.inFlight, nullptr);
+            vkDestroyCommandPool(device, frame.pool, nullptr);
+        }
+        frames.clear();
+        return;
+    }
 
     std::array<GpuMaterial, kMaxMaterials> materials{};
     defaultMaterials(materials);
@@ -2972,6 +3120,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     voxel::World voxelWorld = voxel::World::fromTree(tree, lodMaterials(materials), options.editWorkers);
     LightList lights = buildLightList(voxelWorld.view(), materials);
     gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
+    // M11: the hardware scene follows every full upload and every commit with chunksChanged.
+    renderer.hwSceneUploaded(voxelWorld.view(), voxelWorld.view().rootLevel);
     TV_LOG_INFO("GPU scene: %.2f MiB (%llu voxels, %llu live nodes)",
                 static_cast<double>(gpuScene.bytes()) / kMiB,
                 static_cast<unsigned long long>(gpuScene.voxelCount()),
@@ -3073,17 +3223,28 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool physicsChecking = options.physicsCheck != 0;
     // M10: --water-check is scripted (one physics and water step per frame, its own setup).
     const bool waterChecking = options.waterCheck != 0;
+    // M11: --backend-check runs compute then hardware (scripted, still). Otherwise the backend is
+    // --backend (Auto: hardware when available), and F9 toggles it in the window.
+    const bool backendChecking = options.backendCheck != 0;
     // M10: --water is on in the window, under --verify and --pt-reference (with --water-still), and
     // in --water-check; parseOptions turns it off for the other checks.
     const bool waterOn = options.water;
     const bool waterFrozen = options.waterStill;
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
                           cacheChecking || stabilityChecking || lodChecking || editChecking ||
-                          objectChecking || physicsChecking || waterChecking;
+                          objectChecking || physicsChecking || waterChecking || backendChecking;
     const bool objectsEnabled = options.objects != 0 &&
                                 !(temporalChecking || denoiseChecking || taaChecking || cacheChecking ||
                                   stabilityChecking || lodChecking || editChecking || physicsChecking ||
-                                  waterChecking);
+                                  waterChecking || backendChecking);
+    // M11: the hardware backend when the frame is hardware (--backend, F9 in the window; --backend-check
+    // switches from compute to hardware at frame F). hwOn is the window's choice.
+    bool hwOn = options.backend == BackendOption::Hardware ||
+                (options.backend == BackendOption::Auto && hwAvailable);
+    if (options.backend == BackendOption::Hardware && !hwAvailable)
+        TV_LOG_WARN("--backend hw: hardware ray tracing is not available; rendering with the compute backend");
+    BackendCheckRecord backendRecord;
+    ImageReadback backendReadback(context, allocator); // --backend-check: the compute frame
     const bool denoiseLocked = referencing || denoiseChecking || taaChecking || cacheChecking ||
                                stabilityChecking || lodChecking;
     const bool taaLocked = referencing || temporalChecking || denoiseChecking || taaChecking ||
@@ -3317,8 +3478,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // --cache-shadow-check: the occluder moves to variant 1 before frame kCacheShadowChangeFrame.
         // The upload blocks until it is on the GPU; the previous buffers may still be read by the
         // frames before this one.
-        if (cacheShadowing && frameNumber == kCacheShadowChangeFrame)
+        if (cacheShadowing && frameNumber == kCacheShadowChangeFrame) {
             gpuScene.upload(movedTree, movedMaterials, movedLights, uploader, deletions, frameNumber - 1);
+            renderer.hwSceneUploaded(movedTree, movedTree.rootLevel()); // M11
+        }
 
         uint32_t imageIndex = 0;
         const VkResult acquired = swapchain.acquire(frame.imageAvailable, imageIndex);
@@ -3415,6 +3578,11 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (!scripted && window.keyPressed(Key::F7)) lightCacheOn = !lightCacheOn;
         if (!scripted && window.keyPressed(Key::F8)) lodOn = !lodOn;
         if (window.keyPressed(Key::F1)) showOverlay = !showOverlay;
+        // M11: F9 toggles the backend (the scripted runs and --verify keep their backend).
+        if (!scripted && !options.verify && window.keyPressed(Key::F9)) {
+            if (hwAvailable) hwOn = !hwOn;
+            else TV_LOG_WARN("F9: hardware ray tracing is not available; the backend stays compute");
+        }
         if (editing && window.keyPressed(Key::P)) {
             // Bodies and water pause together (physicsPaused); the demo objects have their own pause.
             if (physicsOn || waterOn) physicsPaused = !physicsPaused;
@@ -3498,6 +3666,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             commitOptions.wait = physicsChecking || waterChecking || bakedThisFrame;
             const auto commitStart = std::chrono::steady_clock::now();
             const voxel::CommitResult commit = voxelWorld.commit(commitOptions);
+            // M11: the hardware scene follows the chunks this commit integrated (whatever the backend).
+            if (!commit.chunksChanged.empty())
+                renderer.hwChunksChanged(voxelWorld.view(), voxelWorld.view().rootLevel, commit.chunksChanged);
             const auto updateStart = std::chrono::steady_clock::now();
             CommitRecord record;
             record.valid = commit.changed() || commit.lightsChanged;
@@ -3515,6 +3686,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 if (!inPlace) {
                     context.waitIdle();
                     gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, frameNumber);
+                    renderer.hwSceneUploaded(voxelWorld.view(), voxelWorld.view().rootLevel); // M11
                 }
                 renderer.sceneEdited();
                 record.bytes = commitBytes(commit);
@@ -3546,6 +3718,21 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         }
 
         profiler.beginFrame(frame.cmd, slot);
+        // M11 --backend-check: this call resolved the slot's previous frame (frameNumber - kFramesInFlight).
+        // Its primary pass time goes to that frame's backend; the first frame of each phase is not
+        // timed (it builds the pipelines' first use and, for hardware, the first BLASes).
+        if (backendChecking && profiler.supported() && frameNumber >= kFramesInFlight) {
+            const uint64_t resolved = frameNumber - kFramesInFlight;
+            if (resolved != 0 && resolved != options.backendCheck) {
+                const uint32_t phase = resolved > options.backendCheck ? 1u : 0u;
+                for (const GpuTiming& timing : profiler.timings()) {
+                    if (timing.name == "primary") {
+                        backendRecord.primarySumMs[phase] += timing.lastMs;
+                        ++backendRecord.primaryCount[phase];
+                    }
+                }
+            }
+        }
         graph.reset(frameNumber);
 
         const VkExtent2D extent = swapchain.extent();
@@ -3603,6 +3790,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // M10: the water and its hull. The hull is the last object (slot = the other objects' count).
         params.water = waterOn ? &waterSurface : nullptr;
         params.waterMoved = waterOn && waterMoved;
+        // M11: the frame's backend (--backend-check: compute for frames below F, hardware from F on).
+        const bool hwFrame = backendChecking ? frameNumber >= options.backendCheck : hwOn;
+        params.backend = hwFrame && hwAvailable ? TraceBackend::Hardware : TraceBackend::Compute;
         const std::vector<voxel::SceneObject>* base = nullptr;
         if (physicsOn) {
             physicsScene.sceneObjects(bodyObjects);
@@ -3644,6 +3834,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 denoiseReadback.addPass(graph, "denoise_readback", hdr, renderExtent, 8);
             if (taaChecking)
                 taaReadback.addPass(graph, "taa_readback", hdr, renderExtent, 8);
+        }
+        // M11 --backend-check: the compute phase's last frame (frame F - 1); the hardware phase's
+        // last frame is the verify readback above.
+        if (backendChecking && frameNumber + 1 == options.backendCheck) {
+            backendReadback.addPass(graph, "backend_readback", visibility, renderExtent,
+                                    static_cast<uint32_t>(sizeof(VisibilityTexel)));
+            backendRecord.recorded = true;
         }
         if (temporalFrame) {
             temporalRecorded = true;
@@ -3713,7 +3910,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    waterWave,
                                    waterSubsteps,
                                    waterStepMs,
-                                   hull.on};
+                                   hull.on,
+                                   renderer.lastBackend(),
+                                   hwAvailable,
+                                   renderer.hwStats()};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -3880,6 +4080,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         voxel::CommitOptions drain;
         drain.wait = true;
         const voxel::CommitResult drained = voxelWorld.commit(drain);
+        if (!drained.chunksChanged.empty()) // M11: keep the hardware scene in step (no frame follows)
+            renderer.hwChunksChanged(voxelWorld.view(), voxelWorld.view().rootLevel, drained.chunksChanged);
         if (drained.changed() || drained.lightsChanged) {
             TV_LOG_ERROR("edit-check: the drain integrated changes after the last frame (not uploaded)");
             runFailed = true;
@@ -3914,6 +4116,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         }
     }
 
+    // M11 --backend-check: compute frame against hardware frame (the hardware frame's verify ran above).
+    if (backendChecking) {
+        if (!backendRecord.recorded || !lastFrameRecorded) {
+            TV_LOG_ERROR("backend-check: the frames were not rendered (the window closed early?)");
+            runFailed = true;
+        } else if (!runBackendCheck(backendReadback, verifyReadback, backendRecord, !runFailed)) {
+            runFailed = true;
+        }
+    }
     if (referencing &&
         !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded,
                         waterOn ? &waterSurface : nullptr))
@@ -3981,7 +4192,9 @@ int runApp(const AppOptions& options) {
 
     bool validationActive = false;
     bool runFailed = false;
-    runScoped(options, validationActive, runFailed);
+    bool skipped = false;
+    runScoped(options, validationActive, runFailed, skipped);
+    if (skipped) return kSkipReturnCode;
 
     // Read the counters only now: teardown messages (leaked objects reported by vkDestroyDevice /
     // vkDestroyInstance) are emitted while the render objects, Swapchain, Context and Window are

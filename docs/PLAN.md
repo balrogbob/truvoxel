@@ -104,6 +104,22 @@ Both backends share the GLSL traversal code (`voxel_traverse.glsl`) so results a
 bit-identical, and the benchmark can compare them. Choosing which backend to use is a
 runtime capability check.
 
+As built (M11, src/voxel/hw_boxes.hpp, src/render/hw_scene.hpp, shaders/common/hw_traverse.glsl):
+`VK_KHR_ray_query` from the existing compute passes (no ray tracing pipeline or SBT): the
+"hw" variants of primary, shade, pathtrace and cache_refresh are the same shaders compiled with
+`TV_HW_RT`. The world is cut into boxes: every non-empty L2 node (16³, "walk" boxes) and,
+for LOD, every non-empty group or node larger than 16 below the root ("cell" boxes, because a
+LOD leaf can be larger than an L2 node and cover empty space). One BLAS of AABBs per chunk
+(L4, 256³; rebuilt when an edit changes the chunk), one BLAS for the cell boxes, and a
+TLAS per frame with the chunks, the cell boxes (masked off while LOD is off) and one
+instance per active object. For each candidate box the ray query loop runs the compute DDA
+restricted to that box (`tvTraceRayBox`, mirrored on the CPU by `voxel::raycastInBox`), or the
+object's own DDA, and keeps the nearest hit with an order-independent rule. Results equal the
+compute backend except where a ray grazes a cell edge or corner (a walk that starts at a box
+face can round into the neighbouring cell); `--verify` checks the hw frame against the CPU
+with the same grazing rules, and `--backend-check` compares the two backends. Water stays a
+DDA after the query. `--backend compute|hw|auto` (default compute; F9 toggles).
+
 ### 3.2 Frame graph (per frame)
 
 1. **Upload**: apply edit/stream deltas from staging ring buffer; update node masks upward; mark dirty sectors.
@@ -335,6 +351,10 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
 - Rigid bodies (M9): step cost (12-19 ms on the check scene; a parallel or cached world
   query, fewer samples for large bodies), rotate stored normals when baking, bake snapping that
   closes gaps to the contact surface.
+- Hardware RT (M11): a per-frame BLAS rebuild budget with the compute walk as fallback for
+  chunks not yet rebuilt; device-local prim and AABB buffers (they are host-visible now);
+  TLAS update/refit instead of a rebuild per frame; choosing `auto` as the default once the
+  benchmark shows the hw backend faster on real GPUs.
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
   reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)

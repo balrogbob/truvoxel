@@ -349,6 +349,7 @@ struct World::Impl {
         bool materials = false; // LOD of every chunk changed (setMaterials)
         std::vector<Chunk*> integrated;   // chunks whose results were placed
         std::vector<uint64_t> erasable;   // integrated chunks that may now be dropped
+        std::vector<ivec3> changed;       // M11: coords of the chunks whose voxels were integrated
         uint32_t voxelResults = 0;
         uint32_t lodResults = 0;
         bool emissive = false;
@@ -736,9 +737,10 @@ void World::Impl::integrate(std::vector<JobResult>& results, Batch& b) {
             addRange(rRec, recBase, nrec);
             b.integrated.push_back(&c);
         }
-        if (r.voxels)
+        if (r.voxels) {
+            b.changed.push_back(chunkOrigin(c.coord));
             ++b.voxelResults;
-        else
+        } else
             ++b.lodResults;
         b.emissive = b.emissive || r.emissive;
     }
@@ -1050,6 +1052,16 @@ CommitResult World::Impl::runCommit(const CommitOptions& opt) {
     res.lightsChanged = b.emissive || matChanged;
     res.chunksRebuilt = b.voxelResults;
     res.chunksLodRebuilt = b.lodResults;
+    // M11: min corners of the chunks whose voxels were integrated, sorted by z, y, x, unique.
+    std::sort(b.changed.begin(), b.changed.end(), [](ivec3 a, ivec3 c) {
+        if (a.z != c.z)
+            return a.z < c.z;
+        if (a.y != c.y)
+            return a.y < c.y;
+        return a.x < c.x;
+    });
+    b.changed.erase(std::unique(b.changed.begin(), b.changed.end()), b.changed.end());
+    res.chunksChanged = std::move(b.changed);
     // Dirty chunks (dirtyKeys, after filterLists) and LOD-dirty ones not also dirty.
     uint32_t pending = uint32_t(dirtyKeys.size());
     for (uint64_t key : lodKeys)

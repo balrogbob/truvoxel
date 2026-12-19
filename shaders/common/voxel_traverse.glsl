@@ -98,18 +98,23 @@ bool tvSameCell(ivec3 a, ivec3 b, int level) {
     return (a.x >> sh) == (b.x >> sh) && (a.y >> sh) == (b.y >> sh) && (a.z >> sh) == (b.z >> sh);
 }
 
-// Voxel coordinate of a tree-space point along one axis, clamped to [0, hi] (C++ voxelCoord).
-int tvVoxelCoord(float p, int hi) {
-    return int(floor(clamp(p, 0.0, float(hi))));
+// Voxel coordinate of a tree-space point along one axis, clamped to [lo, hi] (C++ voxelCoord
+// for the tree: lo = 0, hi = extent - 1; raycastInBox: the box's first and last voxel).
+int tvVoxelCoord(float p, int lo, int hi) {
+    return int(floor(clamp(p, float(lo), float(hi))));
 }
 
-// Traces one ray through the tree rooted at node 0 at level rootLevel, with the LOD state lod
-// (tvLodFromFrame, or tvLodOff()). Returns the first solid voxel, or with LOD on the first
-// solid cell (lod.hpp), with t <= tMax. origin/dir are tree space; dir need not be normalized.
-// Returns a miss with steps = 0 for a non-finite input, a zero direction or an empty entry, as
-// the CPU does.
-TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
-                 vec3 dir, float tMax) {
+// Traces one ray through the aligned box [boxMin, boxMin + 2^boxExp)^3 of the tree rooted at
+// node 0 at level rootLevel (C++ raycastInBox, raycast.hpp; the tree itself is the box
+// (0, 2 * rootLevel)). kind TV_HW_BOX_WALK walks the cells inside the box; TV_HW_BOX_CELL
+// reports only the box's own cell, when the descent from the root stops exactly there and it
+// is solid. A descent that stops at a cell larger than the box is a miss. The box is inside the
+// tree (boxExp <= 2 * rootLevel). Returns the first solid voxel (cell with LOD on) of the box
+// with t <= tMax; origin/dir are tree space; dir need not be normalized. A miss with steps = 0
+// for a non-finite input, a zero direction or an empty entry, as the CPU does.
+// tvTraceRay is this with the whole tree as the box, so the two are the same code.
+TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                    vec3 dir, float tMax, ivec3 boxMin, uint boxExp, uint kind) {
     rootLevel = min(rootLevel, 8u);   // nodeAt[9] holds levels 0..8
     TvHit r;
     r.hit = false;
@@ -141,9 +146,9 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
         return r;
     }
 
-    // ---- enterTree(): clip against the half-open box [0, extent)^3.
-    const int extI = int(1u << (2u * rootLevel));
-    const float extent = float(extI);
+    // ---- enterTree(): clip against the half-open box [boxMin, boxMin + size)^3.
+    const int boxSize = int(1u << boxExp);
+    const bool cellKind = kind == TV_HW_BOX_CELL;
     precise float tEntry = -TV_FAR; // largest entry parameter over the axes
     precise float tBoxExit = TV_FAR; // smallest exit parameter over the axes
     int entryAxis = -1;
@@ -151,18 +156,20 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
     for (int a = 0; a < 3; ++a) {
         const float oa = o[a];
         const float da = d[a];
-        if (oa < 0.0 || oa >= extent) {
+        const float slabLo = float(boxMin[a]);            // 0 for the tree
+        const float slabHi = float(boxMin[a] + boxSize);  // extent for the tree
+        if (oa < slabLo || oa >= slabHi) {
             inside = false;
         }
         if (da == 0.0) {
             // Parallel to this slab: must lie inside it, else never entered.
-            if (oa < 0.0 || oa >= extent) {
+            if (oa < slabLo || oa >= slabHi) {
                 return r;
             }
             continue;
         }
-        const float lo = da > 0.0 ? 0.0 : extent;
-        const float hi = da > 0.0 ? extent : 0.0;
+        const float lo = da > 0.0 ? slabLo : slabHi;
+        const float hi = da > 0.0 ? slabHi : slabLo;
         precise float tIn = (lo - oa) * invD[a];
         precise float tOut = (hi - oa) * invD[a];
         if (tIn > tEntry) {   // strict: lowest axis index wins ties
@@ -180,17 +187,17 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
     }
 
     // Entry voxel and entry normal (C++ enterTree tail).
-    const int hiVox = extI - 1;
     precise vec3 pEntry = o + d * tStart;
-    ivec3 vox = ivec3(tvVoxelCoord(pEntry.x, hiVox), tvVoxelCoord(pEntry.y, hiVox),
-                      tvVoxelCoord(pEntry.z, hiVox));
+    ivec3 vox = ivec3(tvVoxelCoord(pEntry.x, boxMin.x, boxMin.x + boxSize - 1),
+                      tvVoxelCoord(pEntry.y, boxMin.y, boxMin.y + boxSize - 1),
+                      tvVoxelCoord(pEntry.z, boxMin.z, boxMin.z + boxSize - 1));
     ivec3 normal = ivec3(0);
     if (!inside && entryAxis >= 0) {
         normal[entryAxis] = d[entryAxis] > 0.0 ? -1 : 1;
     }
 
     // ---- raycast(): hierarchical DDA.
-    const uint cap = 3u * uint(extI) + 8u;   // iterationCap
+    const uint cap = 3u * uint(boxSize) + 8u;   // iterationCap
     uint nodeAt[9] = uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); // kMaxRootLevel + 1
     const int root = int(rootLevel);
     int level = root;
@@ -212,6 +219,10 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
         // 2. the child of v: at L == 1 the voxel itself;
         // 3. at L >= 2 the child if it is a leaf: solid iff its mask bit and its collapsed bit;
         // 4. otherwise the child node if its mask bit is set, else an empty child.
+        // Box rules (raycastInBox): a solid cell is a hit only if it fits the box (size <=
+        // boxSize) and, for the cell kind, is the box's own cell (size == boxSize); otherwise a
+        // miss. An empty stop of a cell larger than the box, or of any cell for the cell kind,
+        // is a miss too.
         int size = 0;
         ivec3 cellMin = ivec3(0);
         for (;;) {
@@ -232,6 +243,9 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                     const uint g = (lx >> 1u) | ((ly >> 1u) << 1u) | ((lz >> 1u) << 2u); // childGroup
                     const TvNodeLod ln = lod.nodes.l[nodeIdx];
                     if (((ln.b.x >> g) & 1u) != 0u) {
+                        if (gsize > boxSize || (cellKind && gsize != boxSize)) {
+                            return r;
+                        }
                         r.hit = true;
                         r.t = t;
                         r.voxel = gmin;
@@ -254,6 +268,9 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                     size = sc;
                     break;
                 }
+                if (cellKind && boxSize != 1) {
+                    return r;
+                }
                 const uint slot = n.z + tvMaskRank(n, i);   // childBase + rankBelow
                 r.hit = true;
                 r.t = t;
@@ -272,6 +289,9 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                 if (tvLodIsLeaf(lod, childMin, sc)) {
                     const uvec4 collapsedWords = lod.nodes.l[nodeIdx].a;   // collapsed lo, hi
                     if (tvMaskBit(n, i) && tvMaskBit(collapsedWords, i)) {
+                        if (sc > boxSize || (cellKind && sc != boxSize)) {
+                            return r;
+                        }
                         const uint slot = n.z + tvMaskRank(n, i);
                         r.hit = true;
                         r.t = t;
@@ -296,6 +316,10 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
             const uint slot = n.z + tvMaskRank(n, i);   // childBase + rankBelow
             nodeAt[level - 1] = slot;
             --level;
+        }
+        // An empty stop: the cell kind never walks; the walk misses a cell larger than the box.
+        if (cellKind || size > boxSize) {
+            return r;
         }
 
         // Exit the cell through the nearest face (ties x, y, z: strict <).
@@ -337,8 +361,8 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
                 nxt[a] = int(floor(clamp(p, float(lo), float(hi))));
             }
         }
-        if (nxt[axis] < 0 || nxt[axis] >= extI) {
-            return r;
+        if (nxt[axis] < boxMin[axis] || nxt[axis] >= boxMin[axis] + boxSize) {
+            return r;   // leaves the box (the tree, for tvTraceRay)
         }
 
         // Pop to the deepest level whose cell holds both the old and the new voxel.
@@ -352,6 +376,18 @@ TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, ve
         normal[axis] = d[axis] > 0.0 ? -1 : 1;
     }
     return r;   // cap reached: miss
+}
+
+// Traces one ray through the whole tree (rootLevel) with the LOD state lod (tvLodFromFrame, or
+// tvLodOff()): tvTraceRayBox over the tree's box [0, 4^rootLevel)^3. Returns the first solid
+// voxel, or with LOD on the first solid cell (lod.hpp), with t <= tMax. origin/dir are tree
+// space; dir need not be normalized. Returns a miss with steps = 0 for a non-finite input, a
+// zero direction or an empty entry, as the CPU does.
+TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                 vec3 dir, float tMax) {
+    const uint root = min(rootLevel, 8u);
+    return tvTraceRayBox(nodes, attrs, lod, root, origin, dir, tMax, ivec3(0), 2u * root,
+                         TV_HW_BOX_WALK);
 }
 
 #endif // TV_VOXEL_TRAVERSE_GLSL

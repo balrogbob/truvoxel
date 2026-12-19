@@ -80,6 +80,7 @@ add_library(tv_voxel STATIC
     src/voxel/world.cpp
     src/voxel/object.cpp
     src/voxel/water_surface.cpp
+    src/voxel/hw_boxes.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -146,6 +147,8 @@ add_library(tv_gpu STATIC
     src/render/graph.cpp
     src/render/debug_text.cpp
     src/gpu/upload.cpp
+    src/gpu/accel.cpp
+    src/render/hw_scene.cpp
     src/render/voxel_scene.cpp
     src/render/readback.cpp
     src/render/voxel_renderer.cpp
@@ -191,6 +194,12 @@ tv_add_shaders(TARGET truvoxel
         shaders/cache_commit.comp
         shaders/cache_rebuild.comp
         shaders/cache_rebuild_finish.comp
+    # M11: also compiled as "<stem>_hw.comp.spv" with -DTV_HW_RT=1 (gpu/pipelines.hpp).
+    HW_SOURCES
+        shaders/primary.comp
+        shaders/shade.comp
+        shaders/pathtrace.comp
+        shaders/cache_refresh.comp
 )
 
 # ---------------------------------------------------------------------------
@@ -224,6 +233,7 @@ if(BUILD_TESTING)
         tests/physics_scene_test.cpp
         tests/physics_islands_test.cpp
         tests/water_surface_test.cpp
+        tests/hw_boxes_test.cpp
         tests/water_sim_test.cpp
         tests/buoyancy_test.cpp
         tests/water_optics_test.cpp
@@ -385,4 +395,26 @@ if(BUILD_TESTING)
     add_test(NAME gpu_pt_water COMMAND truvoxel ${_pt_common} --scene terrain --scene-size 256
              --water --water-still --pt-reference 64 --camera 32740,30125,32600,0,-30)
     set_tests_properties(gpu_water_check gpu_verify_water gpu_pt_water PROPERTIES LABELS gpu TIMEOUT 300)
+
+    # M11 hardware ray tracing (--backend hw, render/hw_scene.hpp): the traversal check on the
+    # hardware backend (terrain; LOD cells at bias 2 pixels on the larger scene; still
+    # demo objects), the compute-vs-hardware visibility comparison (--backend-check 8), the path
+    # tracer reference (as gpu_pt_terrain) and the edit check (chunk BLASes rebuilt on edits). Each
+    # test exits 77 (skipped) when the device has no hardware ray tracing.
+    add_test(NAME gpu_verify_hw COMMAND truvoxel --backend hw --verify --scene terrain
+             --scene-size 256 --render-size 96x54 --validation --frames 3)
+    add_test(NAME gpu_verify_hw_lod COMMAND truvoxel --backend hw --verify --scene terrain
+             --scene-size 1024 --lod on --lod-bias 2 --render-size 96x54 --validation --frames 3)
+    add_test(NAME gpu_verify_hw_objects COMMAND truvoxel --backend hw --verify --scene terrain
+             --scene-size 256 --objects 8 --objects-still --render-size 96x54 --validation --frames 3)
+    add_test(NAME gpu_backend_check COMMAND truvoxel --backend-check 8 --scene terrain
+             --scene-size 256 --render-size 240x135 --validation)
+    add_test(NAME gpu_pt_hw COMMAND truvoxel --backend hw --render-size 96x54 --validation
+             --scene terrain --scene-size 256 --pt-reference 64)
+    add_test(NAME gpu_edit_check_hw COMMAND truvoxel --backend hw --render-size 240x135 --validation
+             --scene terrain --scene-size 512 --edit-check)
+    set_tests_properties(gpu_verify_hw gpu_verify_hw_lod gpu_verify_hw_objects
+                         PROPERTIES LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)
+    set_tests_properties(gpu_backend_check gpu_pt_hw gpu_edit_check_hw
+                         PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
