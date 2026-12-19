@@ -49,6 +49,7 @@
 // defaults; roughness and metallic clamped to [0, 1]; emission to [0, 1e4] per channel;
 // transmission to [0, 1]; ior to [1, 4]. Bounds (boundsMetres, layout) use the vertices of
 // non-degenerate triangles only.
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -141,6 +142,13 @@ public:
     bool mayHaveContent(ivec3 chunkMin) const override;
     bool contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const override;
     void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const override;
+    // Coarse generation (M13e): coarseLevels(k) = k - 1; a coarse voxel is solid iff the LOD
+    // collapse (lod.hpp, 2f recursive 2x2x2 majorities, at least 4 of 8) of its 4^f cube is, evaluated
+    // exactly for the box [min, max): a ground thinner than half a cube survives wherever the
+    // collapse of the full chunk keeps it, as the full chunk's truncated tree does.
+    uint32_t coarseLevels(uint32_t keepLevel) const override;
+    void generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                        voxel::VoxelTree& coarse) const override;
 
 private:
     ivec3 m_min{}, m_max{};
@@ -157,6 +165,14 @@ private:
 class ModelSceneSource : public voxel::ChunkSource {
 public:
     ModelSceneSource(std::shared_ptr<const voxel::ChunkSource> ground, std::vector<ModelInstance> instances);
+    // Coarse generation (M13e, stream.hpp): coarseLevels(k) = k - 1. generateCoarse: the
+    // ground by the exact LOD collapse of the box (FlatGroundSource), and each model voxelized
+    // from its soup scaled by 1 / 4^f about the world origin (coarse voxel space = world / 4^f;
+    // one extra Voxelizer per placed model and f, built on first use, thread-safe), same
+    // settings with shellDepth divided by 4^f (a shell of a few voxels is only the surface
+    // voxels at that size). Memory: each placed
+    // model keeps a scaled copy of its soup plus a Voxelizer per f used (up to 3 x the soup),
+    // never freed while the source lives.
     // mayHaveContent / contentRange / generate skip a model in a chunk when its Voxelizer's
     // mayHaveVoxels says the chunk is certainly empty of it (M13d; results unchanged).
     ivec3 boundsMin() const override;
@@ -164,6 +180,11 @@ public:
     bool mayHaveContent(ivec3 chunkMin) const override;
     bool contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const override;
     void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const override;
+    uint32_t coarseLevels(uint32_t keepLevel) const override;
+    void generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                        voxel::VoxelTree& coarse) const override;
+    // Diagnostics (tests): number of coarse voxelizers built so far, over all models and levels.
+    size_t coarseBuilds() const;
 
     size_t instanceCount() const;
     // The instance's voxel bounds [min, max).
@@ -176,6 +197,7 @@ private:
     std::shared_ptr<const voxel::ChunkSource> m_ground;
     std::vector<std::shared_ptr<const Placed>> m_placed;
     ivec3 m_min{}, m_max{};
+    mutable std::atomic<size_t> m_coarseBuilds{0};
 };
 
 // The `models` demo/benchmark scene: the models in `files` (loaded with `settings`, palettes

@@ -944,3 +944,25 @@ TV_TEST(WorldStreamWaitWorkerCountsMatchFromTree) {
         TV_CHECK(sameWorld(w, ref));
     }
 }
+
+// M13e: a source without coarse support (coarseLevels 0) streams the same whether coarse
+// generation is on (the default) or off.
+TV_TEST(WorldStreamNoCoarseSupportUnaffectedByCoarseGeneration) {
+    auto src = std::make_shared<TestTerrain>();
+    const std::vector<LodMaterial> mats = testMaterials();
+    World a(kRoot, mats, 2);
+    World b(kRoot, mats, 2);
+    b.setCoarseGeneration(false);
+    a.setSource(src);
+    b.setSource(src);
+    for (World* w : {&a, &b}) {
+        for (int32_t cz = 0; cz < 4; ++cz)
+            for (int32_t cx = 0; cx < 4; ++cx)
+                w->requestTier(chunkOriginOf(cx, 0, cz), tierForCell(cx, cz), 0.0f);
+        CommitOptions opt;
+        opt.wait = true;
+        w->commit(opt);
+        TV_CHECK(w->validate());
+    }
+    TV_CHECK(sameWorld(a, b));
+}

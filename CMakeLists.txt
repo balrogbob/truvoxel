@@ -258,6 +258,7 @@ if(BUILD_TESTING)
         tests/truncate_test.cpp
         tests/stream_test.cpp
         tests/world_stream_test.cpp
+        tests/coarse_gen_test.cpp
         tests/water_sim_test.cpp
         tests/buoyancy_test.cpp
         tests/water_optics_test.cpp
@@ -581,4 +582,19 @@ if(BUILD_TESTING)
              --model ${_content}/car_sedan.glb --model-vpm 32 --model-palette-vpm 8 --scene-size 2048
              --stream-check --detail 4 --render-size 96x54 --validation)
     set_tests_properties(gpu_stream_check_detail_models PROPERTIES LABELS gpu TIMEOUT 300)
+
+    # M13e --coarse-check: the streamed world with coarse generation against the same source generated exactly,
+    # both settled at the start camera and rendered on the CPU; the tolerances are in src/app/app.cpp. Only the
+    # models source has coarse generation (32 voxels/m, the same scene as gpu_models_stream_check).
+    add_test(NAME gpu_models_coarse_check COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model ${_content}/tree_oak.glb --model ${_content}/street_light.glb
+             --model-vpm 32 --model-palette-vpm 8 --scene-size 2048 --coarse-check
+             --render-size 96x54 --validation)
+    add_test(NAME gpu_models_coarse_check_hw COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model ${_content}/tree_oak.glb --model ${_content}/street_light.glb
+             --model-vpm 32 --model-palette-vpm 8 --scene-size 2048 --coarse-check
+             --backend hw --render-size 96x54 --validation)
+    set_tests_properties(gpu_models_coarse_check PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_models_coarse_check_hw PROPERTIES LABELS gpu TIMEOUT 300
+                         SKIP_RETURN_CODE 77)
 endif()

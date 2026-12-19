@@ -68,6 +68,28 @@ public:
     // world voxel = chunkMin + local). Voxels of `chunk` outside the box are left alone.
     // World uses sub-boxes to read a neighbour's border layer without generating it whole.
     virtual void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, VoxelTree& chunk) const = 0;
+
+    // Coarse generation (M13e, optional). A source that returns f >= 1 from
+    // coarseLevels(keepLevel) can produce the chunk at a reduced resolution for a coarse tier:
+    // generateCoarse(chunkMin, f, localMin, localMax, coarse) writes a tree of rootLevel
+    // kChunkLevel - f whose voxel (x, y, z) stands for the cube 4^f (x, y, z) + [0, 4^f)^3 of
+    // the chunk (chunk-local), over the coarse box [localMin, localMax) (coarse units,
+    // within [0, 256 / 4^f)^3; outside the box left alone, as generate). Its content is the
+    // source's own approximation of the chunk at that size (e.g. a mesh voxelized at
+    // 1/4^f density; a box-shaped ground: a coarse voxel is the LOD collapse of its cube, which
+    // is computable exactly). The closer a coarse voxel is to the collapse (lod.hpp: recursive
+    // majority) of the full content the closer the drawn chunk is to the truncated full chunk,
+    // but only a source that can evaluate the collapse exactly gets the identical one; so a
+    // coarse-generated chunk is drawn close to, not necessarily identical with, the truncated
+    // full chunk (docs/PLAN.md §6.5 "Coarse
+    // generation"). f must satisfy 1 <= f <= keepLevel - 1 (keepLevel = the tier: L2 2, L3 3,
+    // L4 4), so the truncated nodes' groups still come from coarse level-1 nodes. Default: 0
+    // (not supported; World generates at full resolution). Thread-safe like generate.
+    virtual uint32_t coarseLevels(uint32_t keepLevel) const { (void)keepLevel; return 0; }
+    virtual void generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                                VoxelTree& coarse) const {
+        (void)chunkMin; (void)levels; (void)localMin; (void)localMax; (void)coarse;
+    }
 };
 
 struct StreamSettings {

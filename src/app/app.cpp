@@ -93,6 +93,17 @@ constexpr uint32_t kStreamExactMaxSize = 2048;   // (b) builds the full world up
 constexpr uint32_t kStreamValidateMaxSize = 1024; // World::validate() at the settle points up to this
 constexpr double kStreamExactLimit = 0.001;      // (b) grazing rays: at most 0.1 %
 constexpr uint64_t kStreamTierHits = 50;         // (b) a tier with hits in view: at least this many
+constexpr uint32_t kCoarseCheckFrames = 2;       // --coarse-check: frame 0 settles, frame 1 compares
+constexpr uint32_t kCoarseRaysX = 320;           // --coarse-check: shaded primary rays (the image)
+constexpr uint32_t kCoarseRaysY = 180;
+// Measured at the default stream bias (2) on the 32 voxels/m test scenes (--scene models, 3 or 5 models, scene
+// 2048): mean 1.51 and 1.50, pixels above the threshold 1.43 % and 1.17 %. The limits are about twice those.
+// Bias 4 gives mean ~4-5 (not a test point); a model's content missing from the coarse tiers gives mean 10.8
+// and 11 % (the failing case in the notes). The 400 voxels/m 5-model scene is over the limits (mean 7.1, 8.5 %).
+constexpr double kCoarseChannelThreshold = 32.0; // a pixel differs when a channel differs by more (0..255)
+constexpr double kCoarseMeanLimit = 3.0;         // mean absolute per-channel difference (0..255): at most
+constexpr double kCoarseFractionLimit = 0.03;    // fraction of pixels above the threshold: at most
+constexpr double kCoarseHitFraction = 0.01;      // the exact image hits at least this fraction (not vacuous)
 constexpr uint32_t kVerifyFrames = 3;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRadToDeg = 180.0 / kPi;
@@ -423,16 +434,24 @@ void printUsage(std::FILE* out) {
                  "  --stream           M12: stream the terrain (--scene terrain only; the chunks are made as the\n"
                  "                     camera moves and tiered by distance, coarse tiers L2..L4 beyond the Full\n"
                  "                     radius); refused with --water, --physics, --water-check, --physics-check and\n"
-                 "                     every check but --verify and --stream-check\n"
+                 "                     every check but --verify, --stream-check and --coarse-check\n"
                  "  --stream-bias PX   pixels per truncated cell, 0.25..16 (default 2; needs --stream)\n"
                  "  --stream-distance M  view distance in metres, 0..1000; 0 = unlimited (default 0; needs --stream)\n"
                  "  --stream-budget N  tier results per commit, 1..65536 (default 16; needs --stream); while edits\n"
                  "                     wait, the commit budget is this plus --edit-budget\n"
                  "  --stream-wait      at startup, settle the tiers before the first frame (needs --stream)\n"
+                 "  --stream-exact     with --stream: the coarse tiers (L2..L4) are generated at full resolution\n"
+                 "                     (exact, as M12) instead of approximately (M13e, on by default); --stream-check\n"
+                 "                     and --verify run exact in any case; not with --coarse-check\n"
                  "  --stream-check     scripted, 42 frames (implies --stream; --lod-bias is set to --stream-bias):\n"
                  "                     the settled tiers against the policy, the traversal check, the streamed image\n"
                  "                     against the resident world (--scene-size up to 2048), a fly across the\n"
                  "                     terrain and a settle; mutually exclusive with the other checks\n"
+                 "  --coarse-check     scripted, 2 frames (implies --stream; --lod-bias is set to --stream-bias):\n"
+                 "                     the streamed world with coarse generation against the same source generated\n"
+                 "                     exactly, both settled at the start camera and rendered on the CPU; the mean\n"
+                 "                     per-channel difference and the fraction of pixels above a threshold must be\n"
+                 "                     within the tolerances; mutually exclusive with the other checks\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --backend compute|hw|auto  ray tracing backend (default auto): hw = hardware ray queries\n"
@@ -450,7 +469,7 @@ void printUsage(std::FILE* out) {
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
                  "                     --object-check, --physics-check, --water-check, --backend-check and\n"
-                 "                     --stream-check are mutually exclusive\n"
+                 "                     --stream-check and --coarse-check are mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxStreamSceneSize, kMinExposure,
@@ -1238,6 +1257,109 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
     if (fraction > kStreamExactLimit)
         TV_LOG_ERROR("stream-check (b): the streamed image differs from the resident one; first: %s", first.c_str());
     return enoughHits && tiersCovered && fraction <= kStreamExactLimit;
+}
+
+// Settles `target` at (camera, scale): the policy's requests, then waiting commits, until nothing is requested
+// and nothing is dirty (at most kStreamSettleRounds rounds). Returns the rounds used. The policy and the commits
+// are the frame loop's (settleStream); the GPU copy is the caller's.
+uint32_t settleStreamAt(voxel::World& target, const voxel::ChunkSource& source, const voxel::StreamSettings& settings,
+                        vec3 camera, float scale) {
+    uint32_t round = 0;
+    for (; round < kStreamSettleRounds; ++round) {
+        const std::vector<voxel::StreamRequest> requests = voxel::StreamPolicy::update(
+            source, camera, scale, settings, [&](ivec3 c) { return target.requestedTier(c); });
+        for (const voxel::StreamRequest& r : requests) target.requestTier(r.chunkMin, r.tier, r.distance);
+        if (requests.empty() && !target.dirty()) break;
+        voxel::CommitOptions drain;
+        drain.wait = true;
+        target.commit(drain);
+    }
+    return round;
+}
+
+// M13e --coarse-check (frame 1): `coarse` is the streamed world with coarse generation, settled by the frame loop
+// at (camera, scale). `exact` is the same source generated at full resolution (coarse generation off), settled
+// here from empty at the same camera, scale and settings. Both worlds' tiers must match the policy (checkStreamTiers).
+// Both are rendered on the CPU: a kCoarseRaysX x kCoarseRaysY grid of primary rays from `camera` (LOD on at
+// `scale`, the detail floor `minCell`). A hit is shaded with its albedo (a LOD cell: its record; a voxel: its
+// material) times a fixed Lambert term from the hit's face normal; a miss is black. The image difference: the
+// mean absolute per-channel difference on the 0..255 scale, and the fraction of pixels whose largest channel
+// difference is above kCoarseChannelThreshold. Fails above kCoarseMeanLimit or kCoarseFractionLimit, or when
+// the exact image hits fewer than kCoarseHitFraction of its pixels.
+bool runCoarseCheck(const voxel::World& coarse, const std::shared_ptr<voxel::ChunkSource>& sourcePtr,
+                    const voxel::StreamSettings& settings, const Camera& camera, float scale,
+                    std::span<const GpuMaterial> materials, const std::vector<voxel::LodMaterial>& lodMats,
+                    uint32_t workers, int32_t minCell) {
+    const voxel::ChunkSource& source = *sourcePtr;
+    voxel::World exact(8, lodMats, workers);
+    exact.setCoarseGeneration(false);
+    exact.setSource(sourcePtr);
+    const uint32_t exactRounds = settleStreamAt(exact, source, settings, camera.position, scale);
+    if (exactRounds == kStreamSettleRounds)
+        TV_LOG_ERROR("coarse-check: the exact world did not settle in %u rounds", kStreamSettleRounds);
+    bool passed = exactRounds < kStreamSettleRounds;
+    passed = checkStreamTiers(coarse, source, settings, camera.position, scale, /*strict*/ true,
+                              "coarse-check (coarse world)") && passed;
+    passed = checkStreamTiers(exact, source, settings, camera.position, scale, /*strict*/ true,
+                              "coarse-check (exact world)") && passed;
+
+    const voxel::LodView coarseLod{coarse.lodNodes(), camera.position, scale, minCell, coarse.lodRecords()};
+    const voxel::LodView exactLod{exact.lodNodes(), camera.position, scale, minCell, exact.lodRecords()};
+    const float aspect = static_cast<float>(kCoarseRaysX) / static_cast<float>(kCoarseRaysY);
+    const float inf = std::numeric_limits<float>::infinity();
+    const vec3 light = normalize(vec3(0.4f, 1.0f, 0.3f));
+    // The shaded colour (0..1, linear) of a hit, black for a miss.
+    auto shade = [&](const voxel::World& w, const voxel::RayHit& h) {
+        if (!h.hit) return vec3(0.0f, 0.0f, 0.0f);
+        vec3 albedo(0.5f, 0.5f, 0.5f);
+        if (h.lodLevel > 0) {
+            albedo = voxel::unpackLodAlbedo(w.lodRecords()[h.lodRecord].albedo);
+        } else if (h.attr.material < materials.size()) {
+            albedo = materials[h.attr.material].albedo;
+        }
+        const vec3 n = normalize(vec3(static_cast<float>(h.normal.x), static_cast<float>(h.normal.y),
+                                      static_cast<float>(h.normal.z)));
+        const float lambert = std::max(0.0f, dot(n, light));
+        return albedo * (0.3f + 0.7f * lambert);
+    };
+    uint64_t pixels = 0;
+    uint64_t exactHits = 0;
+    uint64_t overThreshold = 0;
+    double sumAbs = 0.0;
+    for (uint32_t y = 0; y < kCoarseRaysY; ++y) {
+        for (uint32_t x = 0; x < kCoarseRaysX; ++x) {
+            const float nx = 2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(kCoarseRaysX) - 1.0f;
+            const float ny = 1.0f - 2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(kCoarseRaysY);
+            const voxel::Ray ray = screenRay(camera, nx, ny, aspect);
+            const voxel::RayHit a = voxel::raycast(coarse.view(), ray, inf, &coarseLod);
+            const voxel::RayHit b = voxel::raycast(exact.view(), ray, inf, &exactLod);
+            ++pixels;
+            if (b.hit) ++exactHits;
+            const vec3 ca = shade(coarse, a) * 255.0f;
+            const vec3 cb = shade(exact, b) * 255.0f;
+            const float d[3] = {std::abs(ca.x - cb.x), std::abs(ca.y - cb.y), std::abs(ca.z - cb.z)};
+            sumAbs += static_cast<double>(d[0]) + d[1] + d[2];
+            if (std::max({d[0], d[1], d[2]}) > kCoarseChannelThreshold) ++overThreshold;
+        }
+    }
+    const double mean = sumAbs / (3.0 * static_cast<double>(pixels));
+    const double fraction = static_cast<double>(overThreshold) / static_cast<double>(pixels);
+    const double hitFraction = static_cast<double>(exactHits) / static_cast<double>(pixels);
+    TV_LOG_INFO("coarse-check: %llu pixels, %llu hit the exact world (%.1f %%); mean |diff| %.3f per channel "
+                "(limit %.3f); %.3f %% of the pixels differ by more than %.0f (limit %.3f %%)",
+                static_cast<unsigned long long>(pixels), static_cast<unsigned long long>(exactHits),
+                100.0 * hitFraction, mean, kCoarseMeanLimit, 100.0 * fraction, kCoarseChannelThreshold,
+                100.0 * kCoarseFractionLimit);
+    if (hitFraction < kCoarseHitFraction) {
+        TV_LOG_ERROR("coarse-check: only %.2f %% of the pixels hit the exact world (at least %.1f %% needed)",
+                     100.0 * hitFraction, 100.0 * kCoarseHitFraction);
+        passed = false;
+    }
+    if (mean > kCoarseMeanLimit || fraction > kCoarseFractionLimit) {
+        TV_LOG_ERROR("coarse-check: the coarse image differs from the exact one beyond the tolerance");
+        passed = false;
+    }
+    return passed;
 }
 
 // M11 --backend-check. The compute and hardware frames' visibility (VisibilityTexel) is compared
@@ -3248,6 +3370,11 @@ AppOptions parseOptions(int argc, char** argv) {
             streamOptionGiven = true;
         } else if (std::strcmp(arg, "--stream-check") == 0) {
             opts.streamCheck = true;
+        } else if (std::strcmp(arg, "--stream-exact") == 0) {
+            opts.streamExact = true;
+            streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--coarse-check") == 0) {
+            opts.coarseCheck = true;
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
@@ -3256,11 +3383,16 @@ AppOptions parseOptions(int argc, char** argv) {
     // M12: --stream-check implies --stream. The streamed scene is terrain only, and the scene size
     // above kMaxSceneSize is streamed only (the whole tree is never built for it).
     if (opts.streamCheck) opts.stream = true;
+    if (opts.coarseCheck) opts.stream = true;
     if (opts.models) opts.stream = true; // M13: --scene models is streamed (as the terrain)
     if (!opts.stream && streamOptionGiven)
-        usageError("--stream-bias, --stream-distance, --stream-budget and --stream-wait need --stream");
+        usageError("--stream-bias, --stream-distance, --stream-budget, --stream-wait and --stream-exact need --stream");
     if (opts.streamWait && opts.streamCheck)
         usageError("--stream-wait cannot be combined with --stream-check (it settles at its own frames)");
+    if (opts.streamWait && opts.coarseCheck)
+        usageError("--stream-wait cannot be combined with --coarse-check (it settles at its own frames)");
+    if (opts.streamExact && opts.coarseCheck)
+        usageError("--stream-exact cannot be combined with --coarse-check (it compares coarse with exact generation)");
     // M13: --scene models is streamed (as the terrain); its ground and models need 1024 voxels or more.
     if (opts.models) {
         if (opts.modelFiles.empty())
@@ -3313,11 +3445,12 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0) +
                       (opts.objectCheck != 0 ? 1 : 0) + (opts.physicsCheck != 0 ? 1 : 0) +
                       (opts.waterCheck != 0 ? 1 : 0) + (opts.backendCheck != 0 ? 1 : 0) +
-                      (opts.streamCheck ? 1 : 0);
+                      (opts.streamCheck ? 1 : 0) + (opts.coarseCheck ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
                    "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check, "
-                   "--physics-check, --water-check, --backend-check and --stream-check are mutually exclusive");
+                   "--physics-check, --water-check, --backend-check, --stream-check and --coarse-check are "
+                   "mutually exclusive");
     // The checks that spawn no demo objects (see objectsEnabled in the run). --objects is warned about
     // below; --model-objects follows the same rule, and its parts are dropped here (not loaded).
     const bool objectsIgnored = opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck ||
@@ -3356,8 +3489,8 @@ AppOptions parseOptions(int argc, char** argv) {
         // M13: the models scene also runs --object-check and --backend-check (they read the streamed world
         // through its view; the other checks read the whole tree, which a streamed scene does not build).
         const bool modelChecks = opts.models && (opts.objectCheck != 0 || opts.backendCheck != 0);
-        if (modes != 0 && !opts.verify && !opts.streamCheck && !modelChecks)
-            usageError("--stream allows only --verify and --stream-check among the check modes");
+        if (modes != 0 && !opts.verify && !opts.streamCheck && !opts.coarseCheck && !modelChecks)
+            usageError("--stream allows only --verify, --stream-check and --coarse-check among the check modes");
         if (opts.verify && !opts.lod)
             usageError("--stream --verify needs --lod on (the CPU check traverses the truncated nodes with LOD)");
         // --verify is checked on a settled world: the startup settle runs first (as --stream-wait).
@@ -3594,6 +3727,15 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.countUnique = true;  // the traversal check compares the unique count on its frames
         opts.lod = true;          // the exact comparison is with LOD on ...
         opts.lodBias = opts.streamBias; // ... at the streaming bias (a streamed view is exact then)
+    }
+    if (opts.coarseCheck) {
+        if (framesGiven && opts.frames != kCoarseCheckFrames)
+            usageError("--coarse-check runs " + std::to_string(kCoarseCheckFrames) + " frames; --frames " +
+                       std::to_string(kCoarseCheckFrames) + " or none");
+        opts.frames = kCoarseCheckFrames;
+        opts.view = static_cast<uint32_t>(DebugView::Shaded);
+        opts.lod = true;                // the image is rendered with LOD on ...
+        opts.lodBias = opts.streamBias; // ... at the streaming bias, as the CPU rays are
     }
     if (opts.editCheck) {
         if (framesGiven) usageError("--edit-check runs its script to the end; --frames is not allowed");
@@ -4179,7 +4321,12 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     voxel::World voxelWorld = streaming
                                   ? voxel::World(8, lodMaterials(materials), options.editWorkers)
                                   : voxel::World::fromTree(tree, lodMaterials(materials), options.editWorkers);
-    if (streaming) voxelWorld.setSource(streamSource);
+    if (streaming) {
+        voxelWorld.setSource(streamSource);
+        // M13e: coarse generation is on (the default) unless --stream-exact. The checks that compare the streamed
+        // world with the resident one, or read its GPU copy against the CPU traversal (--verify), run exact.
+        voxelWorld.setCoarseGeneration(!(options.streamExact || options.streamCheck || options.verify));
+    }
     LightList lights = buildLightList(voxelWorld.view(), materials);
     gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
     // M11: the hardware scene follows the world. It is built by the first frame whose backend is
@@ -4276,6 +4423,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     // run, when a tier changed in the last commit, or every kStreamPolicyFrames frames. --stream-check
     // settles the world at its frames kStreamSettleFrame and kStreamFinalFrame (below).
     const bool streamChecking = options.streamCheck;
+    const bool coarseChecking = options.coarseCheck; // M13e: settles at frame 0, compares at frame 1
     voxel::StreamSettings streamSettings;
     streamSettings.streamBias = options.streamBias;
     streamSettings.viewDistance = static_cast<float>(options.streamDistance / kMetresPerVoxel); // 0 = unlimited
@@ -4308,15 +4456,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     // kStreamSettleRounds rounds). The commits are not recorded: the caller uploads the GPU copy whole.
     // Returns the rounds used.
     auto settleStream = [&](const Camera& at, uint32_t renderHeight) -> uint32_t {
-        uint32_t round = 0;
-        for (; round < kStreamSettleRounds; ++round) {
-            const size_t requested = requestStreamTiers(at, renderHeight);
-            if (requested == 0 && !voxelWorld.dirty()) break;
-            voxel::CommitOptions drain;
-            drain.wait = true;
-            voxelWorld.commit(drain);
-        }
-        return round;
+        const float scale = voxel::lodScale(options.streamBias, std::tan(0.5f * at.verticalFov), renderHeight);
+        return settleStreamAt(voxelWorld, *streamSource, streamSettings, at.position, scale);
     };
     // Logs the streaming state after a settle or an upload (the GPU copy is current).
     auto logStreamState = [&](const char* label, double ms) {
@@ -4845,7 +4986,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         double streamSettleMs = 0.0; // the settle of this frame (logged after its upload)
         if (streaming) {
             const uint32_t renderHeight = streamRenderHeight(options, swapchain.extent());
-            if (streamChecking && (frameNumber == kStreamSettleFrame || frameNumber == kStreamFinalFrame)) {
+            const bool settleHere = streamChecking ? (frameNumber == kStreamSettleFrame || frameNumber == kStreamFinalFrame)
+                                                   : (coarseChecking && frameNumber == kStreamSettleFrame);
+            if (settleHere) {
                 context.waitIdle(); // the GPU copy is replaced whole below; nothing may still read it
                 const auto settleStart = std::chrono::steady_clock::now();
                 const uint32_t rounds = settleStream(camera, renderHeight);
@@ -4936,7 +5079,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                 gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, frameNumber);
                 renderer.sceneEdited();
                 inPlace = false;
-                logStreamState("settle (stream-check)", streamSettleMs);
+                logStreamState(streamChecking ? "settle (stream-check)" : "settle (coarse-check)", streamSettleMs);
             }
             // M11: the hardware scene follows the world. While the hardware backend is active it is
             // updated here: a full build when it is stale (the first hardware frame, or a change made
@@ -5365,6 +5508,22 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                                  renderer.lastObjectSlots(), nullptr))
                 passed = false;
             TV_LOG_INFO("stream-check frame 0: %s", passed ? "PASSED" : "FAILED");
+            if (!passed) runFailed = true;
+        }
+        // --coarse-check, frame 1 (the coarse world settled at frame 0 and not changed since): the coarse world's
+        // World::validate() at the small sizes, then the exact world and the CPU images of both (runCoarseCheck).
+        if (coarseChecking && frameNumber == kStreamSettleFrame + 1) {
+            context.waitIdle();
+            const uint32_t renderHeight = streamRenderHeight(options, swapchain.extent());
+            const float scale = voxel::lodScale(options.streamBias, std::tan(0.5f * camera.verticalFov), renderHeight);
+            bool passed = true;
+            if (options.sceneSize <= kStreamValidateMaxSize && !voxelWorld.validate()) {
+                TV_LOG_ERROR("coarse-check: World::validate failed on the coarse world");
+                passed = false;
+            }
+            passed = runCoarseCheck(voxelWorld, streamSource, streamSettings, camera, scale, materials,
+                                    lodMaterials(materials), options.editWorkers, detailMinCell(options)) && passed;
+            TV_LOG_INFO("coarse-check: %s", passed ? "PASSED" : "FAILED");
             if (!passed) runFailed = true;
         }
         if (temporalFrame) {

@@ -419,7 +419,35 @@ a slab a few voxels thick; voxelizing was ~850 ns per voxel against ~55 ns to in
 removes that waste without changing any committed voxel. Generating coarse tiers directly (a
 source producing the truncated chunk and its LOD records without enumerating voxels) would
 cut the rest, but the LOD records come from voxel-exact sums, so for models it needs a
-redefinition shared with the resident reference; it stays future work.
+redefinition shared with the resident reference.
+
+Coarse generation (M13e). Coarse tiers only stand where their cells are about a pixel or
+less (the streaming policy and bias), so they are generated as an approximation instead of
+from every voxel: for tier L2/L3/L4 (keepLevel k) the source produces the chunk at 4^f-voxel
+resolution with f = k - 1 (L2: 4-voxel, L3: 16-voxel, L4: 64-voxel cells), the World builds
+the LOD of that coarse tree, renames its levels (coarse level j is chunk level j + f) and
+truncates it at k, so the kept nodes and their groups come from the coarse voxels' majority
+votes. Models: each placed model keeps one extra Voxelizer per f over its soup scaled by
+1/4^f (built on first use, shared by the workers) with the shell depth divided by 4^f
+(only the surface voxels at that size); a coarse voxel holds whatever the voxelizer gives at
+that density (surfaces never thin out to nothing, unlike the full collapse, so models are a
+little fatter and some chunks the exact path keeps are empty here); the scaled soup copy and
+voxelizer per f stay for the source's lifetime (up to 3x the soup's memory per model: f =
+1..3). Flat ground: a coarse voxel is the exact LOD collapse of its cube (2f recursive 2x2x2
+majorities, at least 4 of 8, evaluated in closed form for a box). Not "at least half the cube
+is solid": the collapse is a half-up majority at every level, so a 4-voxel slab survives it
+at every tier (its group cell is 2 * 4^f thick) while a one-shot half-cube rule drops it
+(measured: 5 models at 400 voxels/m, the plain rule dropped 1128 of the 3231 ground and model
+L4 chunks and the image differed by mean 7.2 / 8.9 % of pixels above 32; exact ground alone
+brought it to 1.7 / 1.3 %, and an exact collapse of the models too to 1.2 / 0.1 %, so the
+ground was the cause and the models' thickening is a minor part). Borders: a coarse chunk takes the face of an unedited sourced neighbour from
+generateCoarse and, once the neighbour is edited, a 4-voxel-deep majority from its tree; so an
+edit that unsources a chunk, or touches within 4 voxels of a face, marks the neighbours for
+rebuild. The f a chunk was built with is kept (toggling `setCoarseGeneration` applies to later
+builds only; validate() uses the stored f). Sums are rescaled to full-resolution units so coarse and full chunks blend in the
+levels above. It is on by default (full density is still generated wherever a chunk is Full,
+i.e. near the camera); `--stream-exact` turns it off, and the stream and verify checks run
+exact. A tolerance check compares the coarse-generated image with the exact one.
 
 ---
 
@@ -445,6 +473,7 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M13 | Content (§6.5): glTF/GLB import (own JSON and PNG readers), windowed mesh voxelizer, `.vox` import, 4096-entry material table storing roughness/metal/transmission, articulated models as moving objects | Procibattle test assets voxelized at 2.5 mm, streamed as a `models` scene and animated as objects, in the benchmark suite |
 | M13c | Voxelizer speed and density settings (§6.5): exact (bit-identical) voxelizer speed-ups and a multithreaded whole-model path; object scale (parts voxelized at 1/2, 1/4 or 1/8 density keep their size, `--model-objects-scale`); a world detail floor (`--detail N`: nothing finer than 2^N voxels is drawn, coarser streaming tiers allowed), full density stays the default | Car at 400 voxels/m voxelized several times faster with identical voxels; `--detail` and object scale pass the GPU/CPU verify and stream checks; lower-end settings cut part build time and GPU memory |
 | M13d | Streaming speed, exact (§6.5 "Streaming cost"): skip border faces of empty chunks, a per-model emptiness test (`Voxelizer::mayHaveVoxels`) in the model source's content queries and generation, window-clipped sampling for border slabs, bulk tree writes, the calling thread working during a wait settle | The 5-model 400 voxels/m scene settles at least 2x faster with the identical committed world (stream checks, counts) |
+| M13e | Coarse chunk generation (§6.5 "Coarse generation"): ChunkSource::generateCoarse for coarse tiers (models voxelized at 1/4^f density, flat ground exact by majority), World builds LOD from the coarse tree with level and sum remapping; on by default for streaming, off for exactness checks; a tolerance check against the exact path | The 5-model 400 voxels/m scene settles several times faster again; the coarse-generated image stays within the tolerance check of the exact one (`--coarse-check`). Done: settle 74 s → 0.32 s; image diff mean 1.5 / 1.2 % pixels over 32 (limits 3.0 / 3 %) |
 | M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass |
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 

@@ -9,7 +9,8 @@
 // that became node i, with recordBase rebased into `records`, which holds the kept nodes'
 // records (each node's own record, then its groups', contiguous, in node order) and at least
 // one entry. attrs is empty.
-//   keepLevel in [2, tree.rootLevel]; keepLevel == rootLevel keeps only the root, truncated
+//   keepLevel in [1, tree.rootLevel] (1: M13e, a coarse-generated chunk's tree, whose level-1
+//   nodes become the truncated nodes of the chunk's level >= 2; World relabels it); keepLevel == rootLevel keeps only the root, truncated
 //   (an empty root stays an empty, untruncated root).
 //   lod must be buildLod(tree) or equal to it entry for entry (a World chunk's subtree LOD
 //   with its border included).

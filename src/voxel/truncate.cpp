@@ -39,8 +39,8 @@ void layout(TreeView tree, uint32_t src, uint32_t dst, uint32_t level, uint32_t 
 
 TruncatedTree truncateTree(TreeView tree, const LodData& lod, uint32_t keepLevel) {
     TV_ASSERT(!tree.nodes.empty(), "truncateTree of an empty node array");
-    TV_ASSERT(keepLevel >= 2 && keepLevel <= tree.rootLevel,
-              "keep level %u outside [2, rootLevel %u]", keepLevel, tree.rootLevel);
+    TV_ASSERT(keepLevel >= 1 && keepLevel <= tree.rootLevel,
+              "keep level %u outside [1, rootLevel %u]", keepLevel, tree.rootLevel);
     TV_ASSERT(lod.nodes.size() == tree.nodes.size(),
               "truncateTree: %zu LOD entries for a tree of %zu nodes", lod.nodes.size(),
               tree.nodes.size());

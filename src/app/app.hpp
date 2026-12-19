@@ -305,7 +305,7 @@ struct AppOptions {
     // keep their budget; the commit's budget is --stream-budget N tier results per commit, plus
     // --edit-budget while an edit waits (World has one maxChunks for both). Refused with --water,
     // --physics, --water-check and --physics-check (they read the world far from the camera), and
-    // with every check mode but --verify and --stream-check. The overlay shows the tier counts, the
+    // with every check mode but --verify, --stream-check and --coarse-check. The overlay shows the tier counts, the
     // pending and retained chunks, the content voxels (streamStats().contentVoxels) and the GPU bytes.
     // --stream-bias PX (0.25..16, default 2): pixels per truncated cell (a larger bias coarsens
     // more at mid distance, for less memory). --stream-distance M (0..1000 m, default 0 =
@@ -339,6 +339,18 @@ struct AppOptions {
     // (the verified frame runs on a settled world; the end drain settles too).
     // Logs tier counts, content voxels, GPU MiB, generated chunks and the settle times. Exit 1 on failure.
     bool streamCheck = false;
+    // --stream-exact (needs --stream; M13e): the streamed coarse tiers (L2..L4) are generated at full
+    // resolution, as in M12, instead of by ChunkSource::generateCoarse (World::setCoarseGeneration off).
+    // --stream-check and --verify always run exact: they compare the streamed world with the resident
+    // one or with its CPU traversal.
+    bool streamExact = false;
+    // --coarse-check (implies --stream; 2 frames; M13e): the streamed world with coarse generation, settled
+    // at the start camera (frame 0), against the same source generated exactly (a second World, coarse off,
+    // settled from empty at the same camera, scale and settings). Both are rendered on the CPU (shaded
+    // primary rays on a grid) at frame 1: the mean absolute per-channel difference and the fraction of
+    // pixels whose largest channel difference exceeds a threshold must be within the tolerances. Also the
+    // tier checks of both worlds. Mutually exclusive with the other check modes.
+    bool coarseCheck = false;
     // M13 content (src/content, docs/PLAN.md M13). --scene models: the models in modelFiles (--model
     // FILE, repeatable, at least one) in a row on a flat ground (content::modelScene), streamed like the
     // terrain (so it implies --stream). --model-vpm V (8..400, default 400) is the voxels per metre of

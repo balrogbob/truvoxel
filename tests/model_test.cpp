@@ -1,6 +1,7 @@
 // M13: model tests (content/model.hpp): palettes and material ids, the soup, the voxelized car
 // against Procibattle's count, parts and their transforms, the streamed model scene (exact
-// sub-box generation, ground contact, layout) and the flat ground source. Low densities keep
+// sub-box generation, ground contact, layout), the flat ground source and coarse generation
+// (M13e: generateCoarse against the majority of the full generation, threads). Low densities keep
 // every test fast; the 400 voxels/m numbers are measured outside the tests.
 #include <algorithm>
 #include <bit>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -1021,4 +1023,326 @@ TV_TEST(model_scene_content_queries_visit_fewer_chunks_than_the_boxes) {
             }
     TV_CHECK(checkedEmpty > 0);
     TV_CHECK_EQ(bad, size_t(0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coarse generation (M13e, generateCoarse)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Solid voxels of a chunk-local full tree per coarse cell of side 4^f (f >= 1: a brick of 4
+// lies inside one cell), indexed (z * n + y) * n + x with n = 256 / 4^f.
+std::vector<int32_t> fullCounts(const VoxelTree& full, uint32_t f) {
+    const int32_t side = tv::voxel::levelSize(f);
+    const int32_t n = 256 / side;
+    std::vector<int32_t> counts(static_cast<size_t>(n) * n * n, 0);
+    std::vector<VoxelAttr> attrs;
+    for (int32_t z = 0; z < 256; z += 4)
+        for (int32_t y = 0; y < 256; y += 4)
+            for (int32_t x = 0; x < 256; x += 4) {
+                attrs.clear();
+                const uint64_t mask = full.readBrick(ivec3(x, y, z), &attrs);
+                if (mask == 0) continue;
+                const size_t idx = (static_cast<size_t>(z / side) * n + static_cast<size_t>(y / side)) * n +
+                                   static_cast<size_t>(x / side);
+                counts[idx] += std::popcount(mask);
+            }
+    return counts;
+}
+
+// The LOD collapse of the full chunk (lod.hpp): a coarse cell (side 4^f) is solid iff, halving 2f
+// times, at least 4 of the 8 sub-cells of each level are (a voxel is solid as itself). Returned
+// as (z * n + y) * n + x, n = 256 / 4^f.
+std::vector<uint8_t> collapsedCells(const VoxelTree& full, uint32_t f) {
+    int32_t n = 256;
+    std::vector<uint8_t> cur(static_cast<size_t>(n) * n * n, 0);
+    std::vector<VoxelAttr> attrs;
+    for (int32_t z = 0; z < 256; z += 4)
+        for (int32_t y = 0; y < 256; y += 4)
+            for (int32_t x = 0; x < 256; x += 4) {
+                attrs.clear();
+                const uint64_t mask = full.readBrick(ivec3(x, y, z), &attrs);
+                for (int i = 0; i < 64; ++i)
+                    if (mask >> i & 1)
+                        cur[(static_cast<size_t>(z + (i >> 4)) * n + static_cast<size_t>(y + ((i >> 2) & 3))) * n +
+                            static_cast<size_t>(x + (i & 3))] = 1;
+            }
+    for (uint32_t h = 0; h < 2 * f; ++h) {
+        const int32_t m = n / 2;
+        std::vector<uint8_t> next(static_cast<size_t>(m) * m * m, 0);
+        for (int32_t z = 0; z < m; ++z)
+            for (int32_t y = 0; y < m; ++y)
+                for (int32_t x = 0; x < m; ++x) {
+                    int c = 0;
+                    for (int k = 0; k < 8; ++k)
+                        c += cur[(static_cast<size_t>(2 * z + (k >> 2)) * n + static_cast<size_t>(2 * y + ((k >> 1) & 1))) *
+                                     n + static_cast<size_t>(2 * x + (k & 1))];
+                    next[(static_cast<size_t>(z) * m + y) * m + x] = c >= 4 ? 1 : 0;
+                }
+        cur = std::move(next);
+        n = m;
+    }
+    return cur;
+}
+
+// Every chunk-local cell of a coarse tree as its material (0 = empty), in index order.
+std::vector<VoxelAttr> coarseCells(const VoxelTree& coarse, int32_t n) {
+    std::vector<VoxelAttr> out;
+    out.reserve(static_cast<size_t>(n) * n * n);
+    for (int32_t z = 0; z < n; ++z)
+        for (int32_t y = 0; y < n; ++y)
+            for (int32_t x = 0; x < n; ++x) {
+                const auto a = coarse.get(ivec3(x, y, z));
+                out.push_back(a ? *a : VoxelAttr{});
+            }
+    return out;
+}
+
+// Chunks of the scene (chunk grid, z then y then x) whose generation holds voxels, first `want`.
+std::vector<ivec3> contentChunks(const ModelSceneSource& scene, size_t want) {
+    std::vector<ivec3> out;
+    const ivec3 bmin = scene.boundsMin(), bmax = scene.boundsMax();
+    for (int32_t z = (bmin.z / 256) * 256; z < bmax.z; z += 256)
+        for (int32_t y = (bmin.y / 256) * 256; y < bmax.y; y += 256)
+            for (int32_t x = (bmin.x / 256) * 256; x < bmax.x; x += 256) {
+                const ivec3 c(x, y, z);
+                bool inBox = false;
+                for (size_t i = 0; i < scene.instanceCount(); ++i) {
+                    ivec3 a, b;
+                    scene.instanceBounds(i, a, b);
+                    inBox = inBox || bboxMeets(a, b, c);
+                }
+                if (!inBox) continue;
+                // Model voxels (not only the ground's slab) in the chunk.
+                VoxelTree t(tv::voxel::kChunkLevel);
+                scene.generate(c, ivec3(0), ivec3(256), t);
+                bool imported = false;
+                std::vector<VoxelAttr> attrs;
+                for (int32_t bz = 0; bz < 256 && !imported; bz += 4)
+                    for (int32_t by = 0; by < 256 && !imported; by += 4)
+                        for (int32_t bx = 0; bx < 256 && !imported; bx += 4) {
+                            attrs.clear();
+                            t.readBrick(ivec3(bx, by, bz), &attrs);
+                            for (const VoxelAttr& a : attrs) imported = imported || a.material >= kFirstImportedMaterial;
+                        }
+                if (!imported) continue;
+                out.push_back(c);
+                if (out.size() >= want) return out;
+            }
+    return out;
+}
+
+// A source without coarse generation (the default): the scene must not claim it.
+class NoCoarseGround : public tv::voxel::ChunkSource {
+public:
+    ivec3 boundsMin() const override { return ivec3(0, 0, 0); }
+    ivec3 boundsMax() const override { return ivec3(256, 256, 256); }
+    bool mayHaveContent(ivec3) const override { return false; }
+    void generate(ivec3, ivec3, ivec3, VoxelTree&) const override {}
+};
+
+} // namespace
+
+TV_TEST(model_coarse_levels_follow_the_keep_level) {
+    const FlatGroundSource ground(ivec3(0, 0, 0), ivec3(512, 8, 512), tv::world::kStone);
+    TV_CHECK_EQ(ground.coarseLevels(2), 1u);
+    TV_CHECK_EQ(ground.coarseLevels(3), 2u);
+    TV_CHECK_EQ(ground.coarseLevels(4), 3u);
+    TV_CHECK_EQ(ground.coarseLevels(1), 0u);
+
+    auto groundPtr = std::make_shared<FlatGroundSource>(ivec3(0, 0, 0), ivec3(512, 8, 512), tv::world::kStone);
+    ModelSceneSource withGround(groundPtr, {});
+    TV_CHECK_EQ(withGround.coarseLevels(2), 1u);
+    TV_CHECK_EQ(withGround.coarseLevels(4), 3u);
+    // A ground without coarse generation makes the scene without it too (0 = not supported).
+    ModelSceneSource noCoarse(std::make_shared<NoCoarseGround>(), {});
+    TV_CHECK_EQ(noCoarse.coarseLevels(4), 0u);
+    ModelSceneSource noGround(nullptr, {});
+    TV_CHECK_EQ(noGround.coarseLevels(3), 2u);
+}
+
+TV_TEST(model_coarse_flat_ground_is_the_lod_collapse) {
+    // An odd box (edges inside cells, a thin top, negative y) against the LOD collapse (recursive
+    // majority) of the full generation, for f = 1, 2, 3 and a sub-box of the chunk. The box is 47
+    // thick, so for f = 3 the 64-voxel cells it fills only partly are decided by the collapse
+    // (a plain "half the cube" rule would drop most of them).
+    const ivec3 gMin(3, -10, 5), gMax(700, 37, 301);
+    auto ground = std::make_shared<FlatGroundSource>(gMin, gMax, static_cast<uint16_t>(tv::world::kStone));
+    ModelSceneSource scene(ground, {});
+    const ivec3 chunks[] = {ivec3(0, -256, 0), ivec3(0, 0, 0), ivec3(256, 0, 0), ivec3(256, -256, 256),
+                            ivec3(512, 0, 256)};
+    size_t solidCells = 0;
+    for (uint32_t f : {1u, 2u, 3u}) {
+        const int32_t n = 256 / tv::voxel::levelSize(f);
+        for (const ivec3& c : chunks) {
+            VoxelTree full(tv::voxel::kChunkLevel);
+            ground->generate(c, ivec3(0), ivec3(256), full);
+            const std::vector<uint8_t> collapsed = collapsedCells(full, f);
+            VoxelTree coarse(tv::voxel::kChunkLevel - f);
+            ground->generateCoarse(c, f, ivec3(0), ivec3(n), coarse);
+            VoxelTree viaScene(tv::voxel::kChunkLevel - f);
+            scene.generateCoarse(c, f, ivec3(0), ivec3(n), viaScene);
+            size_t bad = 0;
+            for (int32_t z = 0; z < n; ++z)
+                for (int32_t y = 0; y < n; ++y)
+                    for (int32_t x = 0; x < n; ++x) {
+                        const bool want = collapsed[(static_cast<size_t>(z) * n + y) * n + x] != 0;
+                        const auto got = coarse.get(ivec3(x, y, z));
+                        const auto gotScene = viaScene.get(ivec3(x, y, z));
+                        if (want) ++solidCells;
+                        if (got.has_value() != want || gotScene.has_value() != want) ++bad;
+                        if (got && got->material != static_cast<uint16_t>(tv::world::kStone)) ++bad;
+                    }
+            TV_CHECK_EQ(bad, size_t(0));
+
+            // A sub-box writes exactly the whole box's cells inside it and nothing else.
+            VoxelTree sub(tv::voxel::kChunkLevel - f);
+            const ivec3 lo(n / 4, 0, n / 3), hi(n - 1, n / 2, n);
+            ground->generateCoarse(c, f, lo, hi, sub);
+            size_t subBad = 0;
+            for (int32_t z = 0; z < n; ++z)
+                for (int32_t y = 0; y < n; ++y)
+                    for (int32_t x = 0; x < n; ++x) {
+                        const bool inside = x >= lo.x && x < hi.x && y >= lo.y && y < hi.y && z >= lo.z && z < hi.z;
+                        const auto got = sub.get(ivec3(x, y, z));
+                        const auto whole = coarse.get(ivec3(x, y, z));
+                        if (inside ? got != whole : got.has_value()) ++subBad;
+                    }
+            TV_CHECK_EQ(subBad, size_t(0));
+        }
+    }
+    TV_CHECK(solidCells > 0);
+}
+
+TV_TEST(model_coarse_scene_agrees_with_full_generation) {
+    // Two models at 64 voxels/m. Per coarse cell (chunk-local, inside the chunk): the LOD collapse
+    // (recursive majority) of its cube from generate(); the coarse occupancy from generateCoarse()
+    // (the ground is exact, the models are voxelized at 1/4^f density).
+    //  - Near-surface cells of the mixed kind (the 3x3x3 collapse neighbourhood has solid and
+    //    empty cells): f = 1 must agree on >= 85%. At f = 2 this set is empty here: a 3-voxel
+    //    shell never reaches half of a 16^3 cube.
+    //  - Surface-adjacent cells (a full solid voxel in the 3x3x3 neighbourhood): agreement >= 85%
+    //    for both levels. At f = 2 those agreements are mostly empty-empty; the coarse model
+    //    solids there are where the collapse is empty (the voxelizer's surface is kept thicker
+    //    than the collapse, as docs/PLAN.md §6.5 describes).
+    //  - No spurious content: every coarse solid cell (inside the chunk) has a full solid voxel
+    //    in its 3x3x3 neighbourhood.
+    auto scene = twoModelScene(64.0);
+    TV_REQUIRE(scene != nullptr);
+    TV_CHECK_EQ(scene->coarseLevels(2), 1u);
+    TV_CHECK_EQ(scene->coarseLevels(3), 2u);
+    TV_CHECK_EQ(scene->coarseLevels(4), 3u);
+    const std::vector<ivec3> chunks = contentChunks(*scene, 4);
+    TV_REQUIRE(!chunks.empty());
+    for (uint32_t f : {1u, 2u}) {
+        const int32_t n = 256 / tv::voxel::levelSize(f);
+        size_t mixedCells = 0, mixedAgree = 0, nearCells = 0, nearAgree = 0, spurious = 0, solidCells = 0;
+        for (const ivec3& c : chunks) {
+            VoxelTree full(tv::voxel::kChunkLevel);
+            scene->generate(c, ivec3(0), ivec3(256), full);
+            const std::vector<int32_t> counts = fullCounts(full, f);
+            const std::vector<uint8_t> collapsed = collapsedCells(full, f);
+            VoxelTree coarse(tv::voxel::kChunkLevel - f);
+            scene->generateCoarse(c, f, ivec3(0), ivec3(n), coarse);
+            for (int32_t z = 0; z < n; ++z)
+                for (int32_t y = 0; y < n; ++y)
+                    for (int32_t x = 0; x < n; ++x) {
+                        const bool occupied = coarse.isSolid(ivec3(x, y, z));
+                        const bool want = collapsed[(static_cast<size_t>(z) * n + y) * n + x] != 0;
+                        bool inside = true, anyMajSolid = false, anyMajEmpty = false, anyFull = false;
+                        for (int32_t dz = -1; dz <= 1; ++dz)
+                            for (int32_t dy = -1; dy <= 1; ++dy)
+                                for (int32_t dx = -1; dx <= 1; ++dx) {
+                                    const int32_t X = x + dx, Y = y + dy, Z = z + dz;
+                                    if (X < 0 || Y < 0 || Z < 0 || X >= n || Y >= n || Z >= n) {
+                                        inside = false;
+                                        continue;
+                                    }
+                                    const bool m = collapsed[(static_cast<size_t>(Z) * n + Y) * n + X] != 0;
+                                    anyMajSolid = anyMajSolid || m;
+                                    anyMajEmpty = anyMajEmpty || !m;
+                                    anyFull = anyFull || counts[(static_cast<size_t>(Z) * n + Y) * n + X] > 0;
+                                }
+                        if (occupied) ++solidCells;
+                        if (!inside) continue;
+                        if (anyMajSolid && anyMajEmpty) {
+                            ++mixedCells;
+                            if (occupied == want) ++mixedAgree;
+                        }
+                        if (anyFull) {
+                            ++nearCells;
+                            if (occupied == want) ++nearAgree;
+                        }
+                        if (occupied && !anyFull) ++spurious;
+                    }
+        }
+        TV_CHECK(solidCells > 0);
+        TV_CHECK_EQ(spurious, size_t(0));
+        TV_REQUIRE(nearCells > 0);
+        TV_CHECK(nearAgree * 100 >= nearCells * 85);
+        if (f == 1) {
+            TV_REQUIRE(mixedCells > 0);
+            TV_CHECK(mixedAgree * 100 >= mixedCells * 85);
+        }
+    }
+}
+
+TV_TEST(model_coarse_thread_safe_and_builds_once) {
+    // Serial reference on one scene, then four threads on a fresh scene, each walking every
+    // chunk (in its own rotation) so the first use of each model's coarse voxelizer is raced.
+    const std::vector<ivec3> chunkList = contentChunks(*twoModelScene(64.0), 6);
+    TV_REQUIRE(!chunkList.empty());
+    const uint32_t levels[] = {1u, 2u};
+
+    auto serialScene = twoModelScene(64.0);
+    TV_REQUIRE(serialScene != nullptr);
+    std::vector<std::vector<VoxelAttr>> serial; // (level, chunk) order
+    for (uint32_t f : levels) {
+        const int32_t n = 256 / tv::voxel::levelSize(f);
+        for (const ivec3& c : chunkList) {
+            VoxelTree coarse(tv::voxel::kChunkLevel - f);
+            serialScene->generateCoarse(c, f, ivec3(0), ivec3(n), coarse);
+            serial.push_back(coarseCells(coarse, n));
+        }
+    }
+    const size_t serialBuilds = serialScene->coarseBuilds();
+    TV_CHECK(serialBuilds > 0);
+    TV_CHECK(serialBuilds <= 2 * serialScene->instanceCount());
+
+    auto scene = twoModelScene(64.0);
+    TV_REQUIRE(scene != nullptr);
+    const size_t total = serial.size();
+    constexpr size_t kThreads = 4;
+    std::vector<std::vector<std::vector<VoxelAttr>>> got(kThreads, std::vector<std::vector<VoxelAttr>>(total));
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            const size_t per = chunkList.size();
+            for (size_t li = 0; li < 2; ++li) {
+                const uint32_t f = levels[li];
+                const int32_t n = 256 / tv::voxel::levelSize(f);
+                for (size_t k = 0; k < per; ++k) {
+                    const size_t i = (k + t * 3) % per; // a different starting chunk per thread
+                    const ivec3& c = chunkList[i];
+                    VoxelTree coarse(tv::voxel::kChunkLevel - f);
+                    scene->generateCoarse(c, f, ivec3(0), ivec3(n), coarse);
+                    got[t][li * per + i] = coarseCells(coarse, n);
+                }
+            }
+        });
+    }
+    for (std::thread& th : threads) th.join();
+
+    for (size_t t = 0; t < kThreads; ++t) {
+        bool same = true;
+        for (size_t i = 0; i < total; ++i) same = same && got[t][i] == serial[i];
+        TV_CHECK(same);
+    }
+    // The build of each model's coarse voxelizer happened exactly once per (model, level).
+    TV_CHECK_EQ(scene->coarseBuilds(), serialBuilds);
+    // Later calls build nothing.
+    VoxelTree again(tv::voxel::kChunkLevel - 1);
+    scene->generateCoarse(chunkList[0], 1, ivec3(0), ivec3(64), again);
+    TV_CHECK_EQ(scene->coarseBuilds(), serialBuilds);
 }

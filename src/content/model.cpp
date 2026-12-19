@@ -2,16 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "core/log.hpp"
 #include "render/camera.hpp"
 #include "voxel/format.hpp"
 #include "voxel/tree.hpp"
@@ -28,6 +32,15 @@ constexpr double kDegenerateArea = 1e-12;
 // Models stand a hair above the ground top: a model's lowest vertex at exactly y = 30000 can
 // round to 29999.999... and sample into the ground's voxel row. 1e-3 voxel is invisible.
 constexpr double kGroundBias = 1e-3;
+// Coarse generation (M13e): the largest f (coarse cube side 4^f) a source is asked for; tiers
+// L2..L4 keep f = 1..3, and a chunk is 4^4 voxels, so f = 4 is the one-cell limit.
+constexpr uint32_t kMaxCoarseLevels = 4;
+
+// Coarse level f as a keepLevel rule: coarseLevels(k) = k - 1 when 1 <= k - 1 <= kMaxCoarseLevels.
+uint32_t coarseLevelsFor(uint32_t keepLevel) {
+    if (keepLevel < 2 || keepLevel - 1 > kMaxCoarseLevels) return 0;
+    return keepLevel - 1;
+}
 
 // The rest-pose / animated world matrix of a node, and the mesh nodes inside the scene's
 // trees (node index order).
@@ -557,11 +570,132 @@ void FlatGroundSource::generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, 
     chunk.fillBox(wMin - chunkMin, wMax - chunkMin, voxel::VoxelAttr{m_material, 0});
 }
 
+uint32_t FlatGroundSource::coarseLevels(uint32_t keepLevel) const { return coarseLevelsFor(keepLevel); }
+
+
+namespace {
+// The exact recursive majority of an axis-aligned box. A cube of side 2^halvings holds the box
+// [lo, hi) (cube-local voxel coordinates; clipped to the cube); the cube's value is its 8
+// octants' values, solid iff at least 4 of them are (the LOD collapse rule, lod.hpp), down to a
+// voxel (solid iff inside the box). Empty and full cubes answer at once; octants with the same
+// box relative to their own cube (the usual case, a box edge crosses at most a few of them) are
+// evaluated once, so a slab costs O(2^halvings) calls.
+bool boxMajority(uint32_t halvings, const int64_t lo[3], const int64_t hi[3]) {
+    const int64_t side = int64_t(1) << halvings;
+    int64_t l[3], h[3];
+    int64_t vol = 1;
+    for (int a = 0; a < 3; ++a) {
+        l[a] = std::max<int64_t>(lo[a], 0);
+        h[a] = std::min<int64_t>(hi[a], side);
+        if (l[a] >= h[a]) return false;
+        vol *= h[a] - l[a];
+    }
+    if (halvings == 0 || vol == side * side * side) return true;
+    const int64_t half = side / 2;
+    int64_t rel[2][3][2]; // [child index along the axis][axis][lo, hi], relative to the child cube
+    for (int a = 0; a < 3; ++a)
+        for (int c = 0; c < 2; ++c) {
+            rel[c][a][0] = l[a] - c * half;
+            rel[c][a][1] = h[a] - c * half;
+        }
+    bool value[8];
+    int solid = 0;
+    for (int k = 0; k < 8; ++k) {
+        int64_t cLo[3], cHi[3];
+        for (int a = 0; a < 3; ++a) {
+            const int c = (k >> a) & 1;
+            cLo[a] = rel[c][a][0];
+            cHi[a] = rel[c][a][1];
+        }
+        int same = -1;
+        for (int j = 0; j < k && same < 0; ++j) {
+            bool eq = true;
+            for (int a = 0; a < 3; ++a) {
+                const int c = (j >> a) & 1;
+                if (rel[c][a][0] != cLo[a] || rel[c][a][1] != cHi[a]) eq = false;
+            }
+            if (eq) same = j;
+        }
+        value[k] = same >= 0 ? value[same] : boxMajority(halvings - 1, cLo, cHi);
+        solid += value[k] ? 1 : 0;
+    }
+    return solid >= 4;
+}
+} // namespace
+
+namespace {
+// Length of the overlap of [c, c + s) with [a, b).
+int64_t overlapLength(int64_t c, int64_t s, int64_t a, int64_t b) {
+    return std::max<int64_t>(0, std::min(c + s, b) - std::max(c, a));
+}
+} // namespace
+
+void FlatGroundSource::generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                                      voxel::VoxelTree& coarse) const {
+    TV_ASSERT(levels >= 1 && levels <= kMaxCoarseLevels, "levels=%u", levels);
+    const int64_t s = int64_t(1) << (2 * levels);      // cube side in voxels
+    // Coarse world voxel = world / s (chunkMin is a multiple of 256, so of s); the tree's voxel =
+    // coarse world - base.
+    const int64_t bx = chunkMin.x / s, by = chunkMin.y / s, bz = chunkMin.z / s;
+    const int64_t x0 = bx + localMin.x, x1 = bx + localMax.x;
+    const int64_t y0 = by + localMin.y, y1 = by + localMax.y;
+    const int64_t z0 = bz + localMin.z, z1 = bz + localMax.z;
+    const voxel::VoxelAttr attr{m_material, 0};
+    // A coarse voxel is solid iff the exact LOD collapse of its cube is (boxMajority over 2f
+    // halvings), so the coarse tree's groups equal those of the full chunk's truncated tree: a
+    // ground thinner than half a cube survives wherever the collapse keeps it. Per row (fixed y, z)
+    // the solid cells form runs in x, each written as one box. A cell fully inside the x range
+    // has the value of the row's interior cell (cached); only the (at most two) edge cells and the
+    // cells with a partial y or z extent need their own evaluation.
+    const uint32_t halvings = 2 * levels;
+    for (int64_t cz = z0; cz < z1; ++cz) {
+        const int64_t oz = overlapLength(cz * s, s, m_min.z, m_max.z);
+        if (oz == 0) continue;
+        for (int64_t cy = y0; cy < y1; ++cy) {
+            if (overlapLength(cy * s, s, m_min.y, m_max.y) == 0) continue;
+            int8_t interior = -1; // value of a cell inside the x range (-1: not evaluated yet)
+            int64_t runStart = -1;
+            for (int64_t cx = x0; cx <= x1; ++cx) {
+                bool solid = false;
+                if (cx < x1 && overlapLength(cx * s, s, m_min.x, m_max.x) > 0) {
+                    const bool inside = cx * s >= m_min.x && (cx + 1) * s <= m_max.x;
+                    if (inside && interior >= 0) {
+                        solid = interior != 0;
+                    } else {
+                        const int64_t lo[3] = {m_min.x - cx * s, m_min.y - cy * s, m_min.z - cz * s};
+                        const int64_t hi[3] = {m_max.x - cx * s, m_max.y - cy * s, m_max.z - cz * s};
+                        solid = boxMajority(halvings, lo, hi);
+                        if (inside) interior = solid ? 1 : 0;
+                    }
+                }
+                if (solid && runStart < 0) runStart = cx;
+                if (!solid && runStart >= 0) {
+                    coarse.fillBox(ivec3(static_cast<int32_t>(runStart - bx), static_cast<int32_t>(cy - by),
+                                         static_cast<int32_t>(cz - bz)),
+                                   ivec3(static_cast<int32_t>(cx - bx), static_cast<int32_t>(cy - by + 1),
+                                         static_cast<int32_t>(cz - bz + 1)),
+                                   attr);
+                    runStart = -1;
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // ModelSceneSource
 // ---------------------------------------------------------------------------------------------
 
 struct ModelSceneSource::Placed {
+    // One coarse voxelizer (M13e): the soup scaled by 1 / 4^f with the model's settings. The
+    // soup is declared before the voxelizer, which keeps a reference to it (destroyed after).
+    struct Coarse {
+        TriangleSoup soup;
+        std::unique_ptr<Voxelizer> vox;
+        ivec3 min{};
+        ivec3 max{};
+        bool active = false;
+    };
     // Keeps the model alive: the soup's group colours point into its images.
     ModelInstance instance;
     TriangleSoup soup;
@@ -569,6 +703,39 @@ struct ModelSceneSource::Placed {
     ivec3 min{};
     ivec3 max{};
     bool active = false;
+    // Coarse voxelizers per level f (index f, 1..kMaxCoarseLevels), built on first use.
+    mutable std::array<std::once_flag, kMaxCoarseLevels + 1> coarseOnce;
+    mutable std::array<std::unique_ptr<Coarse>, kMaxCoarseLevels + 1> coarseSlots;
+
+    // The coarse voxelizer for level f (1 <= f <= kMaxCoarseLevels); built once (call_once), so
+    // concurrent callers share it. Requires active.
+    const Coarse& coarseOf(uint32_t f, std::atomic<size_t>& builds) const {
+        std::call_once(coarseOnce[f], [&] {
+            auto c = std::make_unique<Coarse>();
+            const double side = static_cast<double>(voxel::levelSize(f)); // 4^f, exact in double
+            c->soup.groups = soup.groups;
+            c->soup.triangles = soup.triangles;
+            for (SoupTriangle& tri : c->soup.triangles)
+                for (auto& corner : tri.p)
+                    for (double& v : corner) v /= side;
+            VoxelizeSettings settings = instance.model->settings().voxelize;
+            // The shell depth is in voxels of the grid: a coarse voxel is `side` voxels, so the
+            // kept depth shrinks with it (below half a voxel only the surface voxels stay: the
+            // shell of the full density is a few voxels, far less than a coarse voxel). A depth of
+            // 0 (every interior voxel kept) stays 0.
+            if (settings.fill == Fill::Solid && settings.shellDepth > 0.0)
+                settings.shellDepth /= side;
+            c->vox = std::make_unique<Voxelizer>(c->soup, settings);
+            if (!c->vox->empty()) {
+                c->active = true;
+                c->min = c->vox->boundsMin();
+                c->max = c->vox->boundsMax();
+            }
+            coarseSlots[f] = std::move(c);
+            builds.fetch_add(1, std::memory_order_relaxed);
+        });
+        return *coarseSlots[f];
+    }
 };
 
 ModelSceneSource::ModelSceneSource(std::shared_ptr<const voxel::ChunkSource> ground,
@@ -684,6 +851,44 @@ void ModelSceneSource::generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, 
         p->vox->voxelizeInto(wMin, wMax, offset, chunk);
     }
 }
+
+uint32_t ModelSceneSource::coarseLevels(uint32_t keepLevel) const {
+    const uint32_t f = coarseLevelsFor(keepLevel);
+    // The ground's coarse generation is part of this one: without it, no coarse generation.
+    if (f == 0 || (m_ground && m_ground->coarseLevels(keepLevel) != f)) return 0;
+    return f;
+}
+
+void ModelSceneSource::generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                                      voxel::VoxelTree& coarse) const {
+    TV_ASSERT(levels >= 1 && levels <= kMaxCoarseLevels, "levels=%u", levels);
+    TV_ASSERT(!m_ground || m_ground->coarseLevels(levels + 1) == levels, "levels=%u", levels);
+    if (m_ground) m_ground->generateCoarse(chunkMin, levels, localMin, localMax, coarse);
+    // Coarse world voxel = world / 4^f (chunkMin is a multiple of 256, so of 4^f); the tree's
+    // voxel = coarse world - base, as generate's offset.
+    const int32_t side = voxel::levelSize(levels);
+    const ivec3 base(chunkMin.x / side, chunkMin.y / side, chunkMin.z / side);
+    const ivec3 wMin = base + localMin;
+    const ivec3 wMax = base + localMax;
+    const ivec3 offset = ivec3(0, 0, 0) - base;
+    for (const auto& p : m_placed) {
+        if (!p->active) continue;
+        // Conservative coarse bounds of the model (its coarse voxelizer's bounds lie inside them):
+        // a model whose box misses the window never builds its coarse voxelizer.
+        const ivec3 cLo(floorDivInt(p->min.x, side) - 2, floorDivInt(p->min.y, side) - 2,
+                        floorDivInt(p->min.z, side) - 2);
+        const ivec3 cHi(floorDivInt(p->max.x, side) + 3, floorDivInt(p->max.y, side) + 3,
+                        floorDivInt(p->max.z, side) + 3);
+        if (!(wMin.x < cHi.x && wMax.x > cLo.x && wMin.y < cHi.y && wMax.y > cLo.y && wMin.z < cHi.z &&
+              wMax.z > cLo.z))
+            continue;
+        const Placed::Coarse& c = p->coarseOf(levels, m_coarseBuilds);
+        if (!c.active || !c.vox->mayHaveVoxels(wMin, wMax)) continue;
+        c.vox->voxelizeInto(wMin, wMax, offset, coarse);
+    }
+}
+
+size_t ModelSceneSource::coarseBuilds() const { return m_coarseBuilds.load(std::memory_order_relaxed); }
 
 size_t ModelSceneSource::instanceCount() const { return m_placed.size(); }
 

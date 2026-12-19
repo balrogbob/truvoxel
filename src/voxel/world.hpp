@@ -237,6 +237,28 @@ public:
     // Streaming (see above). setSource before requesting tiers of chunks that have no
     // retained tree. The source is shared with the workers (kept alive by the World).
     void setSource(std::shared_ptr<const ChunkSource> source);
+    // Coarse generation (M13e; default on). A request for a coarse tier (L2/L3/L4) of a chunk
+    // with no retained tree, from a source whose coarseLevels(keepLevel) = f >= 1, is generated
+    // with generateCoarse at 4^f (border faces too, at the same size) instead of generate():
+    // the worker builds the coarse tree's LOD (LodBuilder over the coarse chunk, rootLevel
+    // kChunkLevel - f, the border's coarse level-1 masks from the source), maps coarse level
+    // k to chunk level k + f, and truncates at keepLevel (coarse keepLevel - f). Sums scale to
+    // full-resolution units: weight, albedoW, emissionW, normalW by 16^f (a coarse face is
+    // 16^f voxel faces), count and the unweighted sums by 64^f; records are averages and
+    // unchanged. contentVoxels counts 64^f per coarse voxel. Off: coarse tiers are generated
+    // at full resolution and truncated (exact, M12). Checks that compare a streamed world with
+    // the resident one (--stream-check, --verify on a stream) turn it off.
+    // As built: generateCoarse boxes are multiples of 4 coarse voxels (the chunk: [0, 256 / 4^f);
+    // a border face: the 4-voxel-thick slab touching it). A neighbour the World holds at full
+    // resolution gives its border by majority (a coarse voxel solid iff at least half of its
+    // column of the neighbour's 4 outermost voxel layers is). Truncation happens at coarse level
+    // keepLevel - f >= 1 (truncateTree accepts keepLevel 1 for this), the nodes keep their
+    // structure, so the committed chunk looks like the exact one. A chunk whose coarse tree is
+    // empty commits nothing and keeps its tier but is not "known empty": a later request for
+    // another tier is built, not met at once. validate() rebuilds coarse chunks the same way.
+    // The setting applies to subsequent builds; chunks already committed keep what they were built
+    // with (validate() rebuilds each with its own f).
+    void setCoarseGeneration(bool on);
     void requestTier(ivec3 chunkMin, ChunkTier tier, float priority = 0.0f);
     ChunkTier chunkTier(ivec3 chunkMin) const;          // committed tier (Absent if none)
     ChunkTier requestedTier(ivec3 chunkMin) const;      // pending request, else committed
