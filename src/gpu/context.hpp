@@ -70,6 +70,12 @@ public:
     // while enabled). Also set when vkCreateDevice refused the RT extensions and the context was
     // recreated without them.
     const std::string& rayTracingDisabledReason() const { return m_rayTracingDisabledReason; }
+    // Whether `--backend auto` should trace with the hardware backend on this device (the
+    // user's measured/expected rule, docs/PLAN.md §1): rayTracingEnabled() and an NVIDIA RTX GPU
+    // (vendor 0x10DE and "RTX" in the device name: Vulkan has no query for RT cores). Intel Arc,
+    // AMD, GTX and software devices stay on compute until benchmarks say otherwise. `reason`
+    // (optional) receives a short explanation for the log.
+    bool prefersHardwareRt(std::string* reason = nullptr) const;
 
     void waitIdle() const;
 

@@ -394,8 +394,9 @@ void printUsage(std::FILE* out) {
                  "                     terrain and a settle; mutually exclusive with the other checks\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
-                 "  --backend compute|hw|auto  ray tracing backend (default compute): hw = hardware ray queries\n"
-                 "                     on the TLAS, auto = hw when available; hw without hardware RT renders\n"
+                 "  --backend compute|hw|auto  ray tracing backend (default auto): hw = hardware ray queries\n"
+                 "                     on the TLAS, auto = hw on NVIDIA RTX GPUs, compute elsewhere (Intel Arc\n"
+                 "                     until benchmarked); hw without hardware RT renders\n"
                  "                     with compute (a check run skips with exit code 77); F9 toggles in the window\n"
                  "  --backend-check F  F frames (8..256; needs --render-size; not with --backend) with compute,\n"
                  "                     then F with hw: the visibility of each last frame compared per pixel\n"
@@ -3701,8 +3702,15 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                   waterChecking);
     // M11: the hardware backend when the frame is hardware (--backend, F9 in the window; --backend-check
     // switches from compute to hardware at frame F). hwOn is the window's choice.
+    // Auto (the default): hardware only where the device is expected to be faster with it
+    // (Context::prefersHardwareRt: NVIDIA RTX; Intel Arc and the rest stay on compute).
+    std::string autoReason;
+    const bool autoHw = hwAvailable && context.prefersHardwareRt(&autoReason);
+    if (options.backend == BackendOption::Auto)
+        TV_LOG_INFO("backend auto: %s (%s)", autoHw ? "hardware" : "compute",
+                    hwAvailable ? autoReason.c_str() : "hardware ray tracing is not available");
     bool hwOn = options.backend == BackendOption::Hardware ||
-                (options.backend == BackendOption::Auto && hwAvailable);
+                (options.backend == BackendOption::Auto && autoHw);
     if (options.backend == BackendOption::Hardware && !hwAvailable)
         TV_LOG_WARN("--backend hw: hardware ray tracing is not available; rendering with the compute backend");
     // The frame's resolved backend is hardware (the same rule as params.backend below). The hardware

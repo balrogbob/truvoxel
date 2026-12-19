@@ -336,6 +336,41 @@ void generateTerrainWindow(VoxelTree& tree, const TerrainDesc& desc, ivec3 windo
     }
 }
 
+bool terrainWindowEmpty(const TerrainDesc& desc, ivec3 windowMin, ivec3 windowMax, const TerrainHeights& field) {
+    const Box region{desc.minCorner, desc.maxExclusive};
+    const Box win = intersect(region, Box{windowMin, windowMax});
+    if (win.empty())
+        return true;
+    // The columns of the window and their one-column border (watertight neighbours) must be in
+    // the field; a window it does not cover is not judged.
+    if (!field.covers(win.lo.x, win.lo.z, win.hi.x, win.hi.z))
+        return false;
+    // Largest height of the window's columns, smallest of them with their border. Both bounds are
+    // monotone in the heights (surfaceOf, describeColumn), so they bound every stored voxel.
+    float hMax = std::numeric_limits<float>::lowest();
+    float hMinBorder = std::numeric_limits<float>::max();
+    for (int32_t z = win.lo.z - 1; z <= win.hi.z; ++z)
+        for (int32_t x = win.lo.x - 1; x <= win.hi.x; ++x) {
+            const float h = clampHeight(field.at(x, z));
+            hMinBorder = std::min(hMinBorder, h);
+            if (x >= win.lo.x && x < win.hi.x && z >= win.lo.z && z < win.hi.z)
+                hMax = std::max(hMax, h);
+        }
+    const int32_t regionTop = region.hi.y - region.lo.y - 1;
+    // Local y (region.lo.y = minCorner.y) of the highest and the lowest voxel any column stores.
+    const int32_t topMax = std::min(surfaceOf(hMax), regionTop);
+    int32_t lowMin = 0;
+    if (desc.shell != 0) {
+        const int32_t shell = static_cast<int32_t>(desc.shell);
+        lowMin = std::max(0, std::min(surfaceOf(hMinBorder), regionTop) + 1 - shell);
+    }
+    if (lowMin > topMax)
+        return true;
+    const int32_t wLo = win.lo.y - region.lo.y;
+    const int32_t wHi = win.hi.y - region.lo.y;
+    return topMax < wLo || lowMin >= wHi;
+}
+
 bool terrainStoredRange(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
                         int32_t& lowY, int32_t& highY) {
     const Box region{desc.minCorner, desc.maxExclusive};

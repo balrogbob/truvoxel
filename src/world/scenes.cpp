@@ -6,12 +6,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "core/log.hpp"
@@ -102,8 +104,20 @@ public:
     void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const override {
         TerrainDesc desc = m_desc;
         desc.origin = chunkMin;
+        const ivec3 windowMin = chunkMin + localMin;
+        const ivec3 windowMax = chunkMin + localMax;
+        // A window that is not whole columns (a border layer of a neighbour) takes the heights of
+        // its own tiles: the cached column field would cost a whole column for a few columns, and
+        // evict the columns the chunks of a column group still need. Same heights either way.
+        if (localMin.x != 0 || localMin.z != 0 || localMax.x != kChunk || localMax.z != kChunk) {
+            generateTerrainWindow(chunk, desc, windowMin, windowMax, nullptr);
+            return;
+        }
         const std::shared_ptr<const TerrainHeights> heights = heightsOf(chunkMin.x, chunkMin.z);
-        generateTerrainWindow(chunk, desc, chunkMin + localMin, chunkMin + localMax, heights.get());
+        // An empty window stores nothing: skip the tiles (the chunk stays empty either way).
+        if (terrainWindowEmpty(desc, windowMin, windowMax, *heights))
+            return;
+        generateTerrainWindow(chunk, desc, windowMin, windowMax, heights.get());
     }
 
 private:
@@ -140,33 +154,37 @@ private:
         return e;
     }
 
-    // Heights of the chunk column at (bx, bz): from the LRU, or built (outside the lock; two
-    // threads may build the same column once, with identical results).
+    // Heights of the chunk column at (bx, bz): from the LRU, or built outside the lock. A column
+    // being built by one thread is waited for by the others (the workers ask for the same
+    // column at once when its chunks are submitted together), so each column is built once while
+    // it stays in the LRU.
     std::shared_ptr<const TerrainHeights> heightsOf(int32_t bx, int32_t bz) const {
         bx = alignDown(bx);
         bz = alignDown(bz);
         const uint64_t key = (uint64_t{static_cast<uint32_t>(bx)} << 32) | static_cast<uint32_t>(bz);
-        {
-            std::lock_guard<std::mutex> lock(m_heightMutex);
+        std::unique_lock<std::mutex> lock(m_heightMutex);
+        for (;;) {
             const auto it = m_heightIndex.find(key);
             if (it != m_heightIndex.end()) {
                 m_heightLru.splice(m_heightLru.begin(), m_heightLru, it->second);
                 return it->second->second;
             }
+            if (m_heightBuilding.insert(key).second)
+                break; // this thread builds it
+            m_heightBuilt.wait(lock);
         }
+        lock.unlock();
         auto built = std::make_shared<const TerrainHeights>(m_desc, bx, bz, bx + kChunk, bz + kChunk);
-        std::lock_guard<std::mutex> lock(m_heightMutex);
-        const auto it = m_heightIndex.find(key);
-        if (it != m_heightIndex.end()) {
-            m_heightLru.splice(m_heightLru.begin(), m_heightLru, it->second);
-            return it->second->second;
-        }
+        lock.lock();
+        m_heightBuilding.erase(key);
         m_heightLru.emplace_front(key, built);
         m_heightIndex[key] = m_heightLru.begin();
         if (m_heightLru.size() > kHeightCapacity) {
             m_heightIndex.erase(m_heightLru.back().first);
             m_heightLru.pop_back();
         }
+        lock.unlock();
+        m_heightBuilt.notify_all();
         return built;
     }
 
@@ -177,6 +195,8 @@ private:
     using HeightEntry = std::pair<uint64_t, std::shared_ptr<const TerrainHeights>>;
     mutable std::list<HeightEntry> m_heightLru; // most recently used first
     mutable std::unordered_map<uint64_t, std::list<HeightEntry>::iterator> m_heightIndex;
+    mutable std::unordered_set<uint64_t> m_heightBuilding; // columns being built (m_heightMutex)
+    mutable std::condition_variable m_heightBuilt;
 };
 
 // Writes `material` (no stored normal) over [minCorner, maxExclusive).

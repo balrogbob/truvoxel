@@ -278,7 +278,7 @@ struct AppOptions {
     uint32_t waterCheck = 0;
     // M11 hardware ray tracing (render/hw_scene.hpp). --backend compute|hw|auto (default compute,
     // see BackendOption above). Under --backend-check the --backend option is ignored.
-    BackendOption backend = BackendOption::Compute;
+    BackendOption backend = BackendOption::Auto;
     // --backend-check F (8..256; needs --render-size; --frames is 2 F): still camera, shaded view,
     // F frames with the compute backend, then F frames with the hardware backend. The visibility
     // buffer of each backend's last frame is read back and compared per pixel (hit, instance,

@@ -565,4 +565,23 @@ void Context::setDebugName(VkObjectType type, uint64_t handle, const char* name)
     (void)vkSetDebugUtilsObjectNameEXT(m_device, &info);
 }
 
+bool Context::prefersHardwareRt(std::string* reason) const {
+    auto say = [&](const char* text) {
+        if (reason != nullptr)
+            *reason = text;
+    };
+    if (!m_rayTracingEnabled) {
+        say("hardware ray tracing is not available");
+        return false;
+    }
+    const bool nvidia = m_properties.vendorID == 0x10DEu;
+    const bool rtx = std::strstr(m_properties.deviceName, "RTX") != nullptr;
+    if (nvidia && rtx) {
+        say("NVIDIA RTX GPU");
+        return true;
+    }
+    say("not an NVIDIA RTX GPU: compute until a benchmark shows hw faster");
+    return false;
+}
+
 } // namespace tv

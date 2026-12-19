@@ -15,7 +15,11 @@ whose world representation *is* the acceleration structure for path tracing.
 | From scratch on Vulkan | No engine, no voxel library. Allowed external pieces: windowing (GLFW or SDL3), the Vulkan loader (volk), a GLSL/Slang → SPIR-V compiler at build time. Memory allocation, render graph, voxel structures, denoiser are all ours. |
 
 **Performance targets (first-class, measured in CI-able benchmarks):**
-- 1440p, ≥ 60 fps primary visibility + 1 spp, 2-bounce path tracing on an RTX 3070 / RX 6800 class GPU.
+- Reference GPUs: Intel Arc A770M (16 GB; compute about RTX 4070 class, so the compute
+  backend is the default and is tuned for it) and NVIDIA RTX 3060 12 GB (faster hardware ray
+  tracing; the candidate for the hw backend and `auto`). Both are benchmarked in M14.
+- Floor on both: ≥ 60 fps at 720p and ≥ 30 fps at 1080p, primary visibility + 1 spp,
+  2-bounce path tracing. Goal: ≥ 60 fps at 1440p (headroom at the lower resolutions).
 - ≥ 4 M *unique* voxels hit by primary rays in the benchmark scene (measured, not estimated — see §8).
 - World size: at least 160 m × 160 m × 40 m addressable; ≥ 1 billion stored voxels streamed.
 - Edit latency: a 10 k-voxel edit visible within the next frame.
@@ -119,7 +123,7 @@ object's own DDA, and keeps the nearest hit with an order-independent rule. Resu
 compute backend except where a ray grazes a cell edge or corner (a walk that starts at a box
 face can round into the neighbouring cell); `--verify` checks the hw frame against the CPU
 with the same grazing rules, and `--backend-check` compares the two backends. Water stays a
-DDA after the query. `--backend compute|hw|auto` (default compute; F9 toggles). The box sets
+DDA after the query. `--backend compute|hw|auto` (default auto: hw on NVIDIA RTX GPUs, compute elsewhere, Intel Arc included until a benchmark there says otherwise; F9 toggles). The box sets
 are only kept up to date while the hw backend is in use (a switch rebuilds them once); a tree
 of root level < 2 cannot be cut into boxes and renders with compute. Check runs that ask for
 hw fail unless the hw path ran (`--hw-expect coarse,objects` also requires hits on cell boxes
@@ -383,7 +387,14 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   a persistent prims buffer with per-chunk ranges instead of a full repack per change; move
   the in-place TLAS build from hw_scene.cpp into accel.cpp; skip fine boxes under cells that
   are always coarse LOD leaves (they are walked and miss); choosing `auto` as the default once
-  the benchmark shows the hw backend faster on real GPUs.
+  the benchmark shows the hw backend faster on real GPUs (done for NVIDIA RTX; Arc pending a
+  benchmark on the A770M).
+- Streaming (M12): a GPU memory budget in the stream policy (coarsen the farthest chunks when
+  over it; the GTX 1650 4 GB is the minimum card); coarse-first refinement (an L4 pass over
+  the view before finer tiers, so the horizon fills in seconds); coarse tiers of heightfield
+  terrain computed from column heights without generating voxels (cell occupancy and visible
+  faces follow from the heights, keeping exactness); incremental top-region updates instead of
+  a whole rebuild when the resident set changes; sectors and a disk cache.
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
   reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)

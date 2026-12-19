@@ -86,6 +86,11 @@ private:
 // it; the output is the same with or without it.
 void generateTerrainWindow(voxel::VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
                            ivec3 windowMax, const TerrainHeights* heights = nullptr);
+// M12: true only if generateTerrainWindow(tree, desc, windowMin, windowMax, &field) would store no
+// voxel (a cheap bound on the heights of the window's columns; false when it cannot tell, e.g.
+// when the field does not cover the window). Lets the source skip the work of an empty chunk.
+bool terrainWindowEmpty(const TerrainDesc& desc, ivec3 windowMin, ivec3 windowMax,
+                        const TerrainHeights& field);
 // M12: the y range [lowY, highY] (world voxels, inclusive) of every voxel the columns x in
 // [x0, x1), z in [z0, z1) of the region store; false if those columns store nothing. Exact but
 // costs a height per column (and normals): not for the main thread.

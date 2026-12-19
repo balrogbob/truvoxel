@@ -58,11 +58,15 @@
 // Background workers (rebuilds off the main thread). The heavy part of a chunk rebuild
 // (packing its block and building its LOD) runs on a pool of worker threads:
 //   - Submit (in commit, for each ready chunk, within the budget): the chunk's tree is
-//     copied (tight, compact order) together with a border snapshot: for each of its 6 face
-//     neighbours, the 64 x 64 level-1 masks of the neighbour's layer touching the shared
-//     face (0 where empty or outside the world). The chunk becomes clean (later edits make
-//     it dirty again). At most one job per chunk is in flight; a chunk that is dirty while
-//     its job runs is submitted again after that job's result is integrated.
+//     copied (tight, compact order) together with its border: for each of its 6 face
+//     neighbours the World holds (Full or retained), the 64 x 64 level-1 masks of the
+//     neighbour's layer touching the shared face (0 where empty or outside the world). Only
+//     those masks are copied here; the 6-face snapshot is assembled on the worker, which also
+//     generates the faces the source provides, so a queued job holds no snapshot. The chunk
+//     becomes clean (later edits make it dirty again). At most one job per chunk is in flight;
+//     a chunk that is dirty while its job runs is submitted again after that job's result is
+//     integrated. An unbounded submission (wait) takes the candidates grouped by chunk column,
+//     so a source that caches the terrain heights of a few columns builds each once.
 //   - Worker: packs the copy into a local block (nodes in compact order with chunk-local
 //     childBase: node indices relative to the block, attribute indices relative to the
 //     attribute block), builds the LOD of the copy with LodBuilder::subtree(copy, root 0,
@@ -94,9 +98,9 @@
 //     (setSource) generates it on the worker. A chunk with neither (no source, never had
 //     content) becomes Absent.
 //   - The worker builds the full chunk's block and subtree LOD exactly as for an edit, with
-//     the border taken from the neighbours: a Full neighbour's tree (snapshot on the main
-//     thread, as now), a retained tree, or the source's generate() on the 4-voxel layer
-//     touching the face. For a coarse tier it then truncates the result (truncateTree on
+//     the border taken from the neighbours: a Full neighbour's tree (its layer read on the
+//     main thread at submit, as in an edit), a retained tree, or the source's generate() on
+//     the 4-voxel layer touching the face. For a coarse tier it then truncates the result (truncateTree on
 //     the chunk's tree with keepLevel = tier: L4 keeps only the chunk root, flagged
 //     truncated, and the chunk's block is empty) and returns that instead.
 //   - Integration places the result like a rebuilt chunk; the chunk root's sums are those
