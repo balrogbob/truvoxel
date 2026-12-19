@@ -1,0 +1,136 @@
+Procibattle License, version 1.0
+
+Copyright (c) 2025-2026 balrogbob (https://github.com/balrogbob). All rights reserved except as granted below.
+
+This license is free for non-commercial use, and for commercial use up to the Revenue Threshold. Any other
+commercial use needs a separate commercial license. Games and other programs made with Andopy or TruVoxel
+may use the Assets without royalties or restrictions, apart from the limits in section 5.
+
+1. Definitions
+
+"Software" means Procibattle: its source code, data, recipes, documentation and examples, and any part,
+copy, translation or modified version of them.
+
+"Assets" means anything the Software generates or contains, in any form or format. This includes models,
+meshes, textures, atlases, sprites, animations, levels, maps, terrain, sounds, music, voices, names, text,
+dialogue and exported files, and any modified version of them.
+
+"Licensor" means the copyright holder named above.
+
+"You" means the person or legal entity exercising rights under this license, together with every entity
+that controls it, is controlled by it, or is under common control with it.
+
+"Product" means anything You make, distribute, publish, perform or provide (including as a service) that
+uses or contains the Software or any Asset.
+
+"Commercial Use" means any use that is intended for, or directed toward, commercial advantage or money
+for anyone. A Product is in Commercial Use if anyone receives money or other value in connection with it.
+This includes sales, subscriptions, in-app purchases, advertising, sponsorship, donations or crowdfunding
+tied to the Product, and fees for work done for a client. Use by a for-profit entity in the course of its
+business is Commercial Use.
+
+"Revenue" means the gross amount received, before costs, taxes or store fees, by You and anyone acting
+for You in connection with all of Your Products together.
+
+"Revenue Threshold" means a total of US$1,000 of Revenue (or the equivalent in other currencies),
+counted over the whole lifetime of Your Products, not per product or per year.
+
+"Andopy" means the Andopy application and runtime published by the Licensor at
+https://github.com/balrogbob/Andopy, including Andopy for PC and apps exported by Andopy.
+
+"TruVoxel" means the TruVoxel software published by the Licensor at https://github.com/balrogbob/truvoxel,
+including its runtime and the games, apps and builds it produces or exports.
+
+"Licensor Platform" means Andopy or TruVoxel. Each covers official releases and builds made from its
+official source. A modified version counts as that Licensor Platform only if its changes do not affect how
+the Software or the Assets can be used, extracted or distributed.
+
+"Platform Product" means a game, app or other program authored in a Licensor Platform, as written by You
+with that platform's own editor, game maker, scripting or code, and that runs on that platform (including
+as an app or build exported by it). An "Andopy Product" or a "TruVoxel Product" is a Platform Product of
+that platform.
+
+2. Non-commercial use
+
+You may use, copy, modify and share the Software and the Assets for any purpose that is not Commercial
+Use. This is free of charge.
+
+3. Commercial use up to the Revenue Threshold
+
+You may make Commercial Use of the Software and the Assets free of charge until Your Revenue exceeds the
+Revenue Threshold. Once it does, You need a commercial license from the Licensor for any further
+Commercial Use. That includes continuing to sell or distribute a Product that has already been released.
+You have 30 days from the day the Revenue Threshold is passed to obtain the commercial license or to stop
+that Commercial Use.
+
+Revenue from Platform Products that meet section 4 is not counted toward the Revenue Threshold.
+
+4. Andopy and TruVoxel Products: royalty-free
+
+You may use the Assets, and the Software as bundled with a Licensor Platform, in Platform Products,
+including Platform Products in Commercial Use. This use is royalty-free, has no Revenue Threshold, and
+has no restrictions beyond those in section 5 and section 7.
+
+5. What is never allowed without a separate written license
+
+These limits apply to all use, including use under sections 2, 3 and 4.
+
+(a) Asset packs. You may not sell, license, give away or otherwise distribute the Assets, or the
+    Software, as assets in their own right. This includes asset packs, model or texture libraries, sound
+    or music packs, sprite sheets, level packs, templates, starter kits, game-maker projects or presets
+    whose main value is the Assets, and files exported from the Software.
+
+(b) Wrappers and loopholes. You may not use a Platform Product, or any other Product, as a wrapper for
+    distributing Assets or the Software. Examples include:
+    - a viewer, browser, generator, exporter or "game" whose main purpose or effect is to give people the
+      Assets;
+    - a Product that lets users save, export or extract Assets for use outside that Product;
+    - a thin Product made mainly to qualify for section 4.
+    A Product qualifies for section 4 only if it is a genuine game, app or program with substantial
+    original content or functionality of its own, in which the Assets are used as part of that Product.
+    Assets that are present inside a qualifying Product only because it uses them, in the normal working
+    of that Product, are not a breach of this clause.
+
+(c) Competing generators. You may not offer the Software's generation of Assets to others, as a library,
+    tool, plug-in or service, except within a Product that meets (b).
+
+(d) Circumvention. You may not split a Product, its Revenue or Yourself between entities, or use any
+    other arrangement, to stay under the Revenue Threshold or to qualify for section 4 when the Product
+    would not otherwise qualify. Arrangements with that purpose or effect are treated as if they had not
+    been made.
+
+If it is not clear whether a use is allowed, ask the Licensor before relying on it.
+
+6. Redistributing the Software
+
+When You share the Software or a modified version of it, under section 2 or as part of a Licensor
+Platform, You must:
+- include this license;
+- keep the copyright notice above;
+- state clearly which files You changed.
+
+You may not apply other terms that would limit anyone's rights under this license.
+
+7. Termination
+
+Your rights under this license end automatically if You break it. If You stop breaking it, and fix the
+breach within 30 days of learning about it, Your rights are restored, unless the Licensor has already
+ended them by written notice. Sublicenses are not granted by this license. Products and copies made under
+the license while it was in effect stay licensed if they complied with it.
+
+8. Commercial licenses
+
+To obtain a commercial license, or to ask whether a use is allowed, contact the Licensor through
+https://github.com/balrogbob. A commercial license is a separate written agreement; nothing in this
+license obliges the Licensor to grant one.
+
+9. No warranty
+
+THE SOFTWARE AND THE ASSETS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+10. Limitation of liability
+
+IN NO EVENT SHALL THE LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE, THE ASSETS OR
+THEIR USE.

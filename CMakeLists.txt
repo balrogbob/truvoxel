@@ -136,6 +136,24 @@ target_compile_options(tv_scene PRIVATE
 )
 tv_configure_target(tv_scene)
 
+# M13 content import: JSON, PNG, glTF, .vox, mesh voxelizer, material table. No GPU dependency.
+add_library(tv_content STATIC
+    src/content/json.cpp
+    src/content/png.cpp
+    src/content/gltf.cpp
+    src/content/materials.cpp
+    src/content/voxelize.cpp
+    src/content/vox.cpp
+    src/content/model.cpp
+)
+target_link_libraries(tv_content PUBLIC tv_voxel tv_scene)
+# Voxelizing a window must give exactly the voxels of the whole model: no FMA contraction.
+target_compile_options(tv_content PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>
+    $<$<CXX_COMPILER_ID:MSVC>:/fp:precise>
+)
+tv_configure_target(tv_content)
+
 add_library(tv_gpu STATIC
     src/gpu/vk.cpp
     src/gpu/context.cpp
@@ -159,7 +177,7 @@ add_library(tv_gpu STATIC
     # Window depends on Vulkan types.
     src/platform/window.cpp
 )
-target_link_libraries(tv_gpu PUBLIC tv_core tv_scene tv_physics tv_water volk glfw)
+target_link_libraries(tv_gpu PUBLIC tv_core tv_scene tv_physics tv_water tv_content volk glfw)
 target_compile_definitions(tv_gpu PRIVATE
     GLFW_INCLUDE_NONE
     # Hot reload bakes absolute source/compiler paths into the binary: keep it out of Release.
@@ -242,8 +260,17 @@ if(BUILD_TESTING)
         tests/water_sim_test.cpp
         tests/buoyancy_test.cpp
         tests/water_optics_test.cpp
+        tests/json_test.cpp
+        tests/png_test.cpp
+        tests/gltf_test.cpp
+        tests/materials_test.cpp
+        tests/voxelize_test.cpp
+        tests/vox_test.cpp
+        tests/model_test.cpp
     )
-    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics tv_water)
+    target_link_libraries(tv_tests PRIVATE tv_core tv_voxel tv_scene tv_physics tv_water tv_content)
+    # M13 test assets (Procibattle exports, see tests/data/content/README.md).
+    target_compile_definitions(tv_tests PRIVATE TV_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
     # Four shards (tests by registration index mod 4) so each process stays well inside the
@@ -455,5 +482,49 @@ if(BUILD_TESTING)
              --stream-check --camera 32768,30250,32768,0,-10 --backend hw --render-size 96x54 --validation)
     set_tests_properties(gpu_stream_check gpu_stream_bias gpu_stream_near PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_stream_check_hw gpu_stream_bias_hw gpu_stream_near_hw
+                         PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # M13 content: --scene models (the models in a row, streamed) and --model-objects (one moving voxel
+    # object per part of a glTF). Test assets: tests/data/content (README.md). Low densities keep each run
+    # well under the timeout in a Debug build on lavapipe.
+    set(_content ${PROJECT_SOURCE_DIR}/tests/data/content)
+    # The models stream check: the streamed world against the resident one (--stream-check, the same
+    # checks as gpu_stream_check); the hw variant on the hardware backend (77 without hardware RT).
+    add_test(NAME gpu_models_stream_check COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model ${_content}/tree_oak.glb --model ${_content}/street_light.glb
+             --model-vpm 32 --model-palette-vpm 8 --scene-size 2048 --stream-check
+             --render-size 96x54 --validation)
+    add_test(NAME gpu_models_stream_check_hw COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model ${_content}/tree_oak.glb --model ${_content}/street_light.glb
+             --model-vpm 32 --model-palette-vpm 8 --scene-size 2048 --stream-check
+             --backend hw --render-size 96x54 --validation)
+    # All five models, streamed and settled at startup, then the traversal check of the settled frame.
+    # (The backend check also settles at startup: the tiers must not change between its two phases.)
+    add_test(NAME gpu_models_verify COMMAND truvoxel --frames 3 --render-size 240x135 --verify --validation
+             --scene models --model ${_content}/car_sedan.glb --model ${_content}/excavator.glb
+             --model ${_content}/tree_oak.glb --model ${_content}/building_shop.glb
+             --model ${_content}/street_light.glb --model-vpm 32 --model-palette-vpm 8
+             --scene-size 2048 --stream-wait)
+    # One model in the scene and one moving excavator (the clip work) in front of the row: the
+    # object-check with model parts as object slots (the app requires >= 1 % object pixels and a moving part).
+    # PASS_REGULAR_EXPRESSION: the object-check line says PASSED only when every object-check condition held.
+    add_test(NAME gpu_model_objects COMMAND truvoxel --scene models
+             --model ${_content}/car_sedan.glb --model-vpm 50 --model-palette-vpm 8
+             --model-objects ${_content}/excavator.glb --model-anim work --object-check 8
+             --stream-wait --render-size 240x135 --validation)
+    set_tests_properties(gpu_model_objects PROPERTIES PASS_REGULAR_EXPRESSION "object-check:.*PASSED")
+    # The verify run's app-side models check (some world hit on an imported material) logs PASSED last,
+    # after the traversal check and validate(), so it is the pass marker.
+    set_tests_properties(gpu_models_verify PROPERTIES PASS_REGULAR_EXPRESSION "models-check: PASSED")
+    add_test(NAME gpu_models_backend_check COMMAND truvoxel --backend-check 8 --scene models
+             --model ${_content}/car_sedan.glb --model ${_content}/excavator.glb --model ${_content}/tree_oak.glb
+             --model ${_content}/building_shop.glb --model ${_content}/street_light.glb
+             --model-vpm 32 --model-palette-vpm 8 --scene-size 2048 --stream-wait
+             --render-size 240x135 --validation)
+    # "backend-check: PASSED" is the last line of the check (it needs the models check too, which runs first).
+    set_tests_properties(gpu_models_backend_check PROPERTIES PASS_REGULAR_EXPRESSION "backend-check: PASSED")
+    set_tests_properties(gpu_models_stream_check gpu_models_verify gpu_model_objects
+                         PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_models_stream_check_hw gpu_models_backend_check
                          PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()

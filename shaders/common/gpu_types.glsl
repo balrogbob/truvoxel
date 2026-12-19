@@ -18,7 +18,7 @@
 #define TV_VIEW_HISTORY 8u
 #define TV_VIEW_CACHE 9u
 
-#define TV_MAX_MATERIALS 256u
+#define TV_MAX_MATERIALS 4096u
 
 struct TvFrameUniforms {
     vec3 cameraPosition;
@@ -119,7 +119,7 @@ struct TvMaterial {
     vec3 albedo;
     float roughness;
     vec3 emission;
-    float reserved;
+    float metallic;  // 0..1; stored for the specular milestone, unused by M13 shading
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvMaterialRef {
     TvMaterial m[];

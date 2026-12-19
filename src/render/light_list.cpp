@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "render/light_list.hpp"
 
 #include <cstdint>
@@ -104,7 +105,9 @@ LightList buildLightList(voxel::TreeView tree,
                 if (((mask >> i) & 1u) == 0)
                     continue;
                 const voxel::VoxelAttr attr = attrs[n.childBase + voxel::rankBelow(mask, i)];
-                const float lum = pt::luminance(materials[attr.material].emission);
+                // Ids beyond the table read its last entry, as the surface lookup does.
+                const uint32_t m = std::min<uint32_t>(attr.material, kMaxMaterials - 1);
+                const float lum = pt::luminance(materials[m].emission);
                 if (!(lum > 0.0f))
                     continue;
                 const ivec3 v = f.origin + voxel::childCoord(i);
@@ -117,7 +120,7 @@ LightList buildLightList(voxel::TreeView tree,
                 GpuLight light{};
                 light.voxelXY = static_cast<uint32_t>(v.x) | (static_cast<uint32_t>(v.y) << 16);
                 light.voxelZMat =
-                    static_cast<uint32_t>(v.z) | (static_cast<uint32_t>(attr.material) << 16);
+                    static_cast<uint32_t>(v.z) | (m << 16);
                 found.push_back(light);
                 weights.push_back(static_cast<double>(lum));
             }

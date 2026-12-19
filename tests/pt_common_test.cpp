@@ -18,6 +18,7 @@
 #include "test.hpp"
 #include "voxel/format.hpp"
 #include "voxel/tree.hpp"
+#include "material_table.hpp"
 
 namespace {
 
@@ -25,7 +26,6 @@ using tv::FrameUniforms;
 using tv::GpuLight;
 using tv::GpuMaterial;
 using tv::ivec3;
-using tv::kMaxMaterials;
 using tv::vec3;
 using tv::voxel::VoxelAttr;
 using tv::voxel::VoxelTree;
@@ -44,8 +44,8 @@ bool near(vec3 a, vec3 b, float tol = 1e-5f) {
     return near(a.x, b.x, tol) && near(a.y, b.y, tol) && near(a.z, b.z, tol);
 }
 
-std::array<GpuMaterial, kMaxMaterials> makeMaterials() {
-    std::array<GpuMaterial, kMaxMaterials> m{};
+tvtest::MaterialTable makeMaterials() {
+    tvtest::MaterialTable m;
     m[kGreyMat].albedo = vec3(0.5f);
     m[kLampA].emission = vec3(1.0f);
     m[kLampB].emission = vec3(2.0f);
@@ -417,7 +417,7 @@ namespace {
 // stored material, the total power, and the exact selection probability of every entry
 // (derived from the alias table: P(j) = (prob[j] + sum of 1 - prob[i] over i aliased to j) / n).
 void checkLightList(const std::map<uint64_t, std::pair<ivec3, uint16_t>>& expected,
-                    const tv::LightList& list, const std::array<GpuMaterial, kMaxMaterials>& m) {
+                    const tv::LightList& list, const tvtest::MaterialTable& m) {
     TV_CHECK_EQ(list.lights.size(), expected.size());
     double total = 0.0;
     for (const auto& [key, vm] : expected)

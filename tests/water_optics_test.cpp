@@ -18,13 +18,13 @@
 #include "voxel/format.hpp"
 #include "voxel/tree.hpp"
 #include "voxel/water_surface.hpp"
+#include "material_table.hpp"
 
 namespace {
 
 using tv::FrameUniforms;
 using tv::GpuMaterial;
 using tv::LightList;
-using tv::kMaxMaterials;
 using tv::vec3;
 using tv::voxel::VoxelAttr;
 using tv::voxel::VoxelTree;
@@ -35,7 +35,7 @@ constexpr uint16_t kFloorMat = 1;
 constexpr uint16_t kWaterMat = 3;
 constexpr float kIor = tv::voxel::kWaterIor;
 
-using Materials = std::array<GpuMaterial, kMaxMaterials>;
+using Materials = tvtest::MaterialTable;
 
 bool near(float a, float b, float tol) { return std::fabs(a - b) <= tol; }
 

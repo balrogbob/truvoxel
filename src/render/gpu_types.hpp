@@ -162,15 +162,15 @@ struct GpuHwPrim {
 };
 static_assert(sizeof(GpuHwPrim) == 8);
 
-// Material table entry, indexed by VoxelAttr::material (0..255; entry 0 unused). 32 bytes.
+// Material table entry, indexed by VoxelAttr::material (0..4095; entry 0 unused). 32 bytes.
 struct GpuMaterial {
     vec3 albedo;       // linear
-    float roughness;   // unused (M4 materials are Lambertian)
+    float roughness;   // stored; unused (M4-M13 materials are Lambertian)
     vec3 emission;     // linear radiance emitted by every face; > 0 puts the voxel in the light list
-    float reserved;
+    float metallic;    // 0..1; stored for the specular milestone, unused by M13 shading
 };
 static_assert(sizeof(GpuMaterial) == 32);
-inline constexpr uint32_t kMaxMaterials = 256;
+inline constexpr uint32_t kMaxMaterials = 4096;
 
 // Statistics the primary pass accumulates on the GPU (device buffer, zeroed each frame,
 // copied to a host-visible buffer). 32 bytes.

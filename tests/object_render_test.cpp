@@ -21,6 +21,7 @@
 #include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
+#include "material_table.hpp"
 
 namespace {
 
@@ -41,7 +42,7 @@ using tv::voxel::VoxelAttr;
 using tv::voxel::VoxelTree;
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
-using Materials = std::array<GpuMaterial, tv::kMaxMaterials>;
+using Materials = tvtest::MaterialTable;
 
 GpuMaterial material(vec3 albedo, vec3 emission) {
     GpuMaterial m{};

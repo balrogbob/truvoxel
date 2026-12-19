@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace tv {
 
@@ -284,7 +285,7 @@ struct AppOptions {
     // buffer of each backend's last frame is read back and compared per pixel (hit, instance,
     // voxel, normal, lodLevel and t; t within 1e-4 relative), and the GPU time of the "primary"
     // pass of each backend is logged (profiler timestamps; the first frame of each phase is not
-    // timed). The --verify traversal check runs on the hardware frame (--verify is implied). Passes
+    // timed). The --verify traversal check runs on the hardware frame (--verify is implied; with --stream, --stream-wait is implied too). Passes
     // iff that verify passes and the differing pixels are at most 0.1 % of all pixels. Exit code
     // 1 on failure; 77 (skip) without hardware ray tracing. Mutually exclusive with the other checks
     // and with --backend (the backend is fixed by the check).
@@ -338,6 +339,23 @@ struct AppOptions {
     // (the verified frame runs on a settled world; the end drain settles too).
     // Logs tier counts, content voxels, GPU MiB, generated chunks and the settle times. Exit 1 on failure.
     bool streamCheck = false;
+    // M13 content (src/content, docs/PLAN.md M13). --scene models: the models in modelFiles (--model
+    // FILE, repeatable, at least one) in a row on a flat ground (content::modelScene), streamed like the
+    // terrain (so it implies --stream). --model-vpm V (8..400, default 400) is the voxels per metre of
+    // every model (2.5 mm voxels at 400); --model-palette-vpm V (1..400, default 64) the density of the
+    // palette pass. --model-objects FILE: one moving object per part of that glTF (any scene), placed on
+    // the ground (see below); --model-anim NAME picks its clip (default: the first
+    // clip, or the rest pose without clips; an unknown name is a usage error); --model-objects-still
+    // fixes the pose at 25 % of the clip. The model objects follow the demo objects in the object slots;
+    // with --scene models they stand in front of the row (the camera backs off to 3 m from them), otherwise
+    // 3 m ahead of the camera. Dropped with a warning in the modes that run no objects (as --objects).
+    bool models = false;
+    std::vector<std::string> modelFiles;
+    uint32_t modelVpm = 400;
+    uint32_t modelPaletteVpm = 64;
+    std::string modelObjects;
+    std::string modelAnim;
+    bool modelObjectsStill = false;
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
     // skips, exit code 77, when hardware ray tracing is unavailable).
     bool checkRun = false;

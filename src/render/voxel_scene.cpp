@@ -99,7 +99,7 @@ void defaultMaterials(std::span<GpuMaterial, kMaxMaterials> out) {
         m.albedo = albedo;
         m.roughness = 1.0f;
         m.emission = emission;
-        m.reserved = 0.0f;
+        m.metallic = 0.0f;
     };
     set(world::kGrass, vec3(0.20f, 0.42f, 0.10f));
     set(world::kDirt, vec3(0.36f, 0.25f, 0.15f));

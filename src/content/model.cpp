@@ -1,0 +1,745 @@
+#include "content/model.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "render/camera.hpp"
+#include "voxel/format.hpp"
+#include "voxel/tree.hpp"
+#include "world/generators.hpp"
+
+namespace tv::content {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr int32_t kChunkSize = 256;      // voxels per chunk side (kChunkLevel 4)
+constexpr int32_t kGroundTop = 30000;    // the models' ground: top face at this y
+constexpr int32_t kSceneCentre = 32768;  // x and z centre of the models' scene
+constexpr double kDegenerateArea = 1e-12;
+// Models stand a hair above the ground top: a model's lowest vertex at exactly y = 30000 can
+// round to 29999.999... and sample into the ground's voxel row. 1e-3 voxel is invisible.
+constexpr double kGroundBias = 1e-3;
+
+// The rest-pose / animated world matrix of a node, and the mesh nodes inside the scene's
+// trees (node index order).
+std::vector<uint8_t> sceneNodes(const GltfModel& m) {
+    std::vector<uint8_t> in(m.nodes.size(), 0);
+    std::vector<int32_t> stack;
+    for (int32_t root : m.roots) {
+        if (root < 0 || static_cast<size_t>(root) >= m.nodes.size()) continue;
+        if (in[static_cast<size_t>(root)]) continue;
+        in[static_cast<size_t>(root)] = 1;
+        stack.push_back(root);
+        while (!stack.empty()) {
+            const size_t n = static_cast<size_t>(stack.back());
+            stack.pop_back();
+            for (int32_t c : m.nodes[n].children) {
+                if (c < 0 || static_cast<size_t>(c) >= m.nodes.size() || in[static_cast<size_t>(c)]) continue;
+                in[static_cast<size_t>(c)] = 1;
+                stack.push_back(c);
+            }
+        }
+    }
+    return in;
+}
+
+// Mesh nodes in the scene, in node order: these are the parts.
+std::vector<int32_t> partNodes(const GltfModel& m) {
+    const std::vector<uint8_t> in = sceneNodes(m);
+    std::vector<int32_t> out;
+    for (size_t i = 0; i < m.nodes.size(); ++i) {
+        if (in[i] && m.nodes[i].mesh >= 0) out.push_back(static_cast<int32_t>(i));
+    }
+    return out;
+}
+
+// Per-axis scale S of a rest-pose world matrix: the lengths of its 3x3 columns (1 for rigid
+// content). A negative determinant negates S.x, so the rest rotation W3 * diag(1 / S) stays a
+// proper rotation and a mirrored node's shape is mirrored (model.hpp, parts).
+void restScale(const Affine& w, double s[3]) {
+    for (int c = 0; c < 3; ++c) {
+        s[c] = std::sqrt(w.m[0][c] * w.m[0][c] + w.m[1][c] * w.m[1][c] + w.m[2][c] * w.m[2][c]);
+    }
+    const double det = w.m[0][0] * (w.m[1][1] * w.m[2][2] - w.m[1][2] * w.m[2][1]) -
+                       w.m[0][1] * (w.m[1][0] * w.m[2][2] - w.m[1][2] * w.m[2][0]) +
+                       w.m[0][2] * (w.m[1][0] * w.m[2][1] - w.m[1][1] * w.m[2][0]);
+    if (det < 0.0) s[0] = -s[0];
+}
+
+// Twice the area of triangle (p0, p1, p2) squared: |cross|; degenerate when not above kDegenerateArea.
+bool nonDegenerate(const double p0[3], const double p1[3], const double p2[3]) {
+    const double e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+    const double e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+    const double cx = e1[1] * e2[2] - e1[2] * e2[1];
+    const double cy = e1[2] * e2[0] - e1[0] * e2[2];
+    const double cz = e1[0] * e2[1] - e1[1] * e2[0];
+    return std::sqrt(cx * cx + cy * cy + cz * cz) > kDegenerateArea;
+}
+
+// Per part, computed once at load: the node, its rest scale S (sign included) and its pivot.
+struct PartRest {
+    int32_t node = -1;
+    double scale[3] = {1.0, 1.0, 1.0};
+    vec3 pivot{};
+};
+
+// glTF material values (model.hpp): non-finite takes the fallback, the rest is clamped.
+float sanitizeFactor(float v, float lo, float hi, float fallback) {
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
+
+// Part vertex in voxel units for a shape: vpm * (S ⊙ p), per axis.
+void shapeVertex(const double p[3], const double s[3], double vpm, double out[3]) {
+    for (int c = 0; c < 3; ++c) out[c] = vpm * (s[c] * p[c]);
+}
+
+// Triangle of a mesh primitive: calls f(group, triangle index in primitive, vertex index k,
+// vertex position in glTF metres) for every corner; the soup builders use these.
+template <typename Map>
+void appendMesh(const GltfModel& m, uint32_t materialCount, int32_t node, const Map& map, TriangleSoup& out) {
+    const GltfMesh& mesh = m.meshes[static_cast<size_t>(m.nodes[static_cast<size_t>(node)].mesh)];
+    for (const GltfPrimitive& prim : mesh.primitives) {
+        const uint32_t group = prim.material >= 0 ? static_cast<uint32_t>(prim.material) : materialCount;
+        const size_t triangles = prim.indices.size() / 3;
+        for (size_t t = 0; t < triangles; ++t) {
+            SoupTriangle tri;
+            tri.group = group;
+            for (size_t k = 0; k < 3; ++k) {
+                const size_t v = prim.indices[3 * t + k];
+                const double p[3] = {prim.positions[3 * v], prim.positions[3 * v + 1], prim.positions[3 * v + 2]};
+                map(p, tri.p[k]);
+                if (!prim.uvs.empty()) {
+                    tri.uv[k][0] = prim.uvs[2 * v];
+                    tri.uv[k][1] = prim.uvs[2 * v + 1];
+                }
+                if (!prim.colors.empty()) {
+                    for (size_t c = 0; c < 4; ++c) tri.colour[k][c] = prim.colors[4 * v + c];
+                }
+            }
+            out.triangles.push_back(tri);
+        }
+    }
+}
+
+// floor(min) - 1 over the non-degenerate triangles of a node's shape (the Voxelizer's
+// boundsMin for the same soup), computed without building the soup.
+ivec3 shapeLow(const GltfModel& m, int32_t node, const double s[3], double vpm) {
+    const GltfMesh& mesh = m.meshes[static_cast<size_t>(m.nodes[static_cast<size_t>(node)].mesh)];
+    double mn[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                    std::numeric_limits<double>::infinity()};
+    bool any = false;
+    for (const GltfPrimitive& prim : mesh.primitives) {
+        const size_t triangles = prim.indices.size() / 3;
+        for (size_t t = 0; t < triangles; ++t) {
+            double p[3][3];
+            for (size_t k = 0; k < 3; ++k) {
+                const size_t v = prim.indices[3 * t + k];
+                const double raw[3] = {prim.positions[3 * v], prim.positions[3 * v + 1], prim.positions[3 * v + 2]};
+                shapeVertex(raw, s, vpm, p[k]);
+            }
+            const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+            const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+            const double cx = e1[1] * e2[2] - e1[2] * e2[1];
+            const double cy = e1[2] * e2[0] - e1[0] * e2[2];
+            const double cz = e1[0] * e2[1] - e1[1] * e2[0];
+            if (!(std::sqrt(cx * cx + cy * cy + cz * cz) > kDegenerateArea)) continue;
+            any = true;
+            for (size_t k = 0; k < 3; ++k)
+                for (int c = 0; c < 3; ++c) mn[c] = std::min(mn[c], p[k][c]);
+        }
+    }
+    if (!any) return ivec3(0, 0, 0);
+    return ivec3(static_cast<int32_t>(std::floor(mn[0])) - 1, static_cast<int32_t>(std::floor(mn[1])) - 1,
+                 static_cast<int32_t>(std::floor(mn[2])) - 1);
+}
+
+// Rotation matrix (row-major, unit columns) to a unit quaternion (x, y, z, w), double.
+void quatFromMatrix(const double r[3][3], double q[4]) {
+    const double trace = r[0][0] + r[1][1] + r[2][2];
+    if (trace > 0.0) {
+        const double s = std::sqrt(trace + 1.0) * 2.0;
+        q[3] = 0.25 * s;
+        q[0] = (r[2][1] - r[1][2]) / s;
+        q[1] = (r[0][2] - r[2][0]) / s;
+        q[2] = (r[1][0] - r[0][1]) / s;
+    } else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
+        const double s = std::sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0;
+        q[3] = (r[2][1] - r[1][2]) / s;
+        q[0] = 0.25 * s;
+        q[1] = (r[0][1] + r[1][0]) / s;
+        q[2] = (r[0][2] + r[2][0]) / s;
+    } else if (r[1][1] > r[2][2]) {
+        const double s = std::sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0;
+        q[3] = (r[0][2] - r[2][0]) / s;
+        q[0] = (r[0][1] + r[1][0]) / s;
+        q[1] = 0.25 * s;
+        q[2] = (r[1][2] + r[2][1]) / s;
+    } else {
+        const double s = std::sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0;
+        q[3] = (r[1][0] - r[0][1]) / s;
+        q[0] = (r[0][2] + r[2][0]) / s;
+        q[1] = (r[1][2] + r[2][1]) / s;
+        q[2] = 0.25 * s;
+    }
+    const double len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int c = 0; c < 4; ++c) q[c] /= len;
+}
+
+// Placement rotation as an affine (rotation only) for applying R(q_place) to vectors.
+Affine rotationOf(const double q[4]) {
+    Trs t;
+    for (int c = 0; c < 4; ++c) t.r[c] = q[c];
+    return affineFromTrs(t);
+}
+
+// The parts of a loaded model (partNodes order) with their rest scales and pivots.
+void partRests(const GltfModel& m, double vpm, std::vector<PartRest>& out) {
+    out.clear();
+    const std::vector<Affine> rest = restPose(m);
+    for (int32_t node : partNodes(m)) {
+        PartRest part;
+        part.node = node;
+        restScale(rest[static_cast<size_t>(node)], part.scale);
+        const ivec3 lo = shapeLow(m, node, part.scale, vpm);
+        part.pivot = vec3(static_cast<float>(-lo.x), static_cast<float>(-lo.y), static_cast<float>(-lo.z));
+        out.push_back(part);
+    }
+}
+
+} // namespace
+
+// The load-time part cache (declared in model.hpp as VoxelModel::PartCache).
+struct VoxelModel::PartCache {
+    size_t nodeCount = 0;      // the model's node count at load (a guard against misuse)
+    double voxelsPerMetre = 0.0;
+    std::vector<PartRest> parts;
+};
+
+// ---------------------------------------------------------------------------------------------
+// VoxelModel
+// ---------------------------------------------------------------------------------------------
+
+bool VoxelModel::load(const std::filesystem::path& path, MaterialTable& table, const ModelSettings& settings,
+                      std::string* error) {
+    if (!(settings.voxelsPerMetre > 0.0) || !(settings.paletteVoxelsPerMetre > 0.0)) {
+        if (error) *error = "model: voxels per metre must be positive";
+        return false;
+    }
+    m_groups.clear();
+    m_parts.reset();
+    if (!loadGltf(path, m_gltf, error)) return false;
+    m_settings = settings;
+
+    const size_t nm = m_gltf.materials.size();
+    m_groups.assign(nm + 1, SoupGroup{});
+    std::vector<float> roughness(nm + 1, 1.0f), metallic(nm + 1, 0.0f);
+    std::vector<MaterialInfo> infos(nm + 1, MaterialInfo{});
+    for (size_t g = 0; g < nm; ++g) {
+        const GltfMaterial& gm = m_gltf.materials[g];
+        SoupGroup& sg = m_groups[g];
+        const GltfTextureRef& bt = gm.baseColorTexture;
+        if (bt.image >= 0 && static_cast<size_t>(bt.image) < m_gltf.images.size() &&
+            !m_gltf.images[static_cast<size_t>(bt.image)].empty()) {
+            sg.baseColor = &m_gltf.images[static_cast<size_t>(bt.image)];
+        }
+        sg.wrapS = bt.wrapS;
+        sg.wrapT = bt.wrapT;
+        // Material values are sanitized before anything uses them (model.hpp): non-finite
+        // factors take the glTF defaults, the rest are clamped to their ranges.
+        for (int c = 0; c < 4; ++c) sg.baseColorFactor[c] = sanitizeFactor(gm.baseColorFactor[c], -1e30f, 1e30f, 1.0f);
+        const GltfTextureRef& et = gm.emissiveTexture;
+        if (et.image >= 0 && static_cast<size_t>(et.image) < m_gltf.images.size() &&
+            !m_gltf.images[static_cast<size_t>(et.image)].empty()) {
+            sg.emissive = &m_gltf.images[static_cast<size_t>(et.image)];
+        }
+        sg.emissiveWrapS = et.wrapS;
+        sg.emissiveWrapT = et.wrapT;
+        for (int c = 0; c < 3; ++c) sg.emissiveFactor[c] = sanitizeFactor(gm.emissiveFactor[c], 0.0f, 1e4f, 0.0f);
+        sg.cutout = gm.alphaMode != GltfAlphaMode::Opaque;
+        sg.alphaCutoff = sanitizeFactor(gm.alphaCutoff, -1e30f, 1e30f, 0.5f);
+        roughness[g] = sanitizeFactor(gm.roughness, 0.0f, 1.0f, 1.0f);
+        metallic[g] = sanitizeFactor(gm.metallic, 0.0f, 1.0f, 1.0f);
+        infos[g].transmission = sanitizeFactor(gm.transmission, 0.0f, 1.0f, 0.0f);
+        infos[g].ior = sanitizeFactor(gm.ior, 1.0f, 4.0f, 1.5f);
+    }
+
+    // Palette pass: sample the rest-pose soup, median-cut each group's base colours.
+    TriangleSoup soup;
+    buildSoup(-1, 0.0, Placement{}, soup);
+    const double vpm = m_settings.voxelsPerMetre;
+    const double spacing = 0.4 * vpm / std::min(vpm, m_settings.paletteVoxelsPerMetre);
+    std::vector<ColourSample> samples;
+    sampleColours(soup, spacing, samples);
+    // The samples of each group, in sample order (one pass over the samples, not one per group).
+    std::vector<std::vector<size_t>> byGroup(nm + 1);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        if (samples[i].group < byGroup.size()) byGroup[samples[i].group].push_back(i);
+    }
+
+    const uint32_t maxColours = std::max<uint32_t>(1, m_settings.maxColoursPerGroup);
+    for (size_t g = 0; g <= nm; ++g) {
+        std::vector<Rgb8> base;
+        for (size_t i : byGroup[g]) base.push_back(samples[i].base);
+        SoupGroup& sg = m_groups[g];
+        std::vector<Rgb8> colours;
+        if (base.empty()) {
+            const Rgb8 c{linearToSrgb8(sg.baseColorFactor[0]), linearToSrgb8(sg.baseColorFactor[1]),
+                         linearToSrgb8(sg.baseColorFactor[2])};
+            colours.push_back(c);
+        } else {
+            colours = medianCut(base, maxColours);
+        }
+        // Emission per palette colour: the mean of the samples nearest to it.
+        std::vector<float> sum(colours.size() * 3, 0.0f);
+        std::vector<uint32_t> count(colours.size(), 0);
+        // nearestColour depends only on the colour: each distinct sample colour is searched once.
+        std::unordered_map<uint32_t, uint32_t> nearest;
+        for (size_t i : byGroup[g]) {
+            const ColourSample& s = samples[i];
+            const uint32_t key = (uint32_t(s.base.r) << 16) | (uint32_t(s.base.g) << 8) | uint32_t(s.base.b);
+            auto found = nearest.find(key);
+            if (found == nearest.end()) found = nearest.emplace(key, nearestColour(colours, s.base)).first;
+            const uint32_t j = found->second;
+            for (int c = 0; c < 3; ++c) sum[size_t(j) * 3 + size_t(c)] += s.emission[c];
+            ++count[j];
+        }
+        sg.palette.clear();
+        for (size_t j = 0; j < colours.size(); ++j) {
+            float emission[3];
+            for (int c = 0; c < 3; ++c) {
+                if (count[j] > 0) {
+                    emission[c] = static_cast<float>(m_settings.emissionScale) *
+                                  (sum[j * 3 + size_t(c)] / static_cast<float>(count[j]));
+                } else {
+                    emission[c] = static_cast<float>(m_settings.emissionScale) * sg.emissiveFactor[c];
+                }
+            }
+            const Rgb8 c = colours[j];
+            GpuMaterial gm{};
+            gm.albedo = vec3(srgbToLinear(c.r), srgbToLinear(c.g), srgbToLinear(c.b));
+            gm.roughness = roughness[g];
+            gm.emission = vec3(emission[0], emission[1], emission[2]);
+            gm.metallic = metallic[g];
+            PaletteEntry entry;
+            entry.colour = c;
+            entry.material = table.intern(gm, infos[g]);
+            sg.palette.push_back(entry);
+        }
+    }
+    auto cache = std::make_shared<PartCache>();
+    cache->nodeCount = m_gltf.nodes.size();
+    cache->voxelsPerMetre = vpm;
+    partRests(m_gltf, vpm, cache->parts);
+    m_parts = std::move(cache);
+    return true;
+}
+
+int32_t VoxelModel::animation(std::string_view name) const {
+    for (size_t i = 0; i < m_gltf.animations.size(); ++i) {
+        if (m_gltf.animations[i].name == name) return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+void VoxelModel::buildSoup(int32_t animation, double time, const Placement& placement, TriangleSoup& out) const {
+    out.groups = m_groups;
+    out.triangles.clear();
+    std::vector<Affine> local, world;
+    evaluatePose(m_gltf, animation, time, local);
+    worldTransforms(m_gltf, local, world);
+    const Affine rot = rotationOf(placement.rotation);
+    const double vpm = m_settings.voxelsPerMetre;
+    const uint32_t materialCount = static_cast<uint32_t>(m_gltf.materials.size());
+    const std::vector<uint8_t> in = sceneNodes(m_gltf);
+    for (size_t n = 0; n < m_gltf.nodes.size(); ++n) {
+        if (!in[n] || m_gltf.nodes[n].mesh < 0) continue;
+        const Affine& w = world[n];
+        appendMesh(m_gltf, materialCount, static_cast<int32_t>(n),
+                   [&](const double p[3], double dst[3]) {
+                       double q[3];
+                       affineApply(w, p, q);
+                       for (double& v : q) v *= vpm;
+                       double r[3];
+                       affineApplyVector(rot, q, r);
+                       for (int c = 0; c < 3; ++c) dst[c] = placement.position[c] + r[c];
+                   },
+                   out);
+    }
+    markClosed(out);
+}
+
+void VoxelModel::boundsMetres(double min[3], double max[3]) const {
+    const std::vector<Affine> rest = restPose(m_gltf);
+    const std::vector<uint8_t> in = sceneNodes(m_gltf);
+    double mn[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                    std::numeric_limits<double>::infinity()};
+    double mx[3] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                    -std::numeric_limits<double>::infinity()};
+    bool any = false;
+    for (size_t n = 0; n < m_gltf.nodes.size(); ++n) {
+        if (!in[n] || m_gltf.nodes[n].mesh < 0) continue;
+        const GltfMesh& mesh = m_gltf.meshes[static_cast<size_t>(m_gltf.nodes[n].mesh)];
+        for (const GltfPrimitive& prim : mesh.primitives) {
+            // Only the corners of non-degenerate triangles count (as the voxelizer's bounds do).
+            for (size_t t = 0; t + 2 < prim.indices.size(); t += 3) {
+                double q[3][3];
+                for (size_t k = 0; k < 3; ++k) {
+                    const size_t v = prim.indices[t + k];
+                    const double p[3] = {prim.positions[3 * v], prim.positions[3 * v + 1], prim.positions[3 * v + 2]};
+                    affineApply(rest[n], p, q[k]);
+                }
+                if (!nonDegenerate(q[0], q[1], q[2])) continue;
+                for (const auto& corner : q)
+                    for (int c = 0; c < 3; ++c) {
+                        mn[c] = std::min(mn[c], corner[c]);
+                        mx[c] = std::max(mx[c], corner[c]);
+                    }
+                any = true;
+            }
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        min[c] = any ? mn[c] : 0.0;
+        max[c] = any ? mx[c] : 0.0;
+    }
+}
+
+bool VoxelModel::buildParts(std::vector<Part>& out, std::string* error) const {
+    out.clear();
+    const std::vector<Affine> rest = restPose(m_gltf);
+    const double vpm = m_settings.voxelsPerMetre;
+    const uint32_t materialCount = static_cast<uint32_t>(m_gltf.materials.size());
+    for (int32_t node : partNodes(m_gltf)) {
+        const Affine& w = rest[static_cast<size_t>(node)];
+        double s[3];
+        restScale(w, s);
+        TriangleSoup shape;
+        shape.groups = m_groups;
+        appendMesh(m_gltf, materialCount, node,
+                   [&](const double p[3], double dst[3]) { shapeVertex(p, s, vpm, dst); }, shape);
+        markClosed(shape);
+        Voxelizer vox(shape, m_settings.voxelize);
+        const ivec3 lo = vox.empty() ? ivec3(0, 0, 0) : vox.boundsMin();
+        const ivec3 hi = vox.empty() ? ivec3(0, 0, 0) : vox.boundsMax();
+        const int32_t extent = std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
+        uint32_t level = 1;
+        while (level < 16 && voxel::levelSize(level) < extent) ++level;
+        if (level > voxel::kMaxObjectRootLevel) {
+            if (error) {
+                *error = "model: part '" + m_gltf.nodes[static_cast<size_t>(node)].name + "' is larger than " +
+                         std::to_string(voxel::levelSize(voxel::kMaxObjectRootLevel)) + " voxels";
+            }
+            return false;
+        }
+        Part part;
+        part.node = node;
+        part.shape = std::make_shared<voxel::VoxelTree>(level);
+        if (!vox.empty()) vox.voxelizeInto(lo, hi, ivec3(0, 0, 0) - lo, *part.shape);
+        part.pivot = vec3(static_cast<float>(-lo.x), static_cast<float>(-lo.y), static_cast<float>(-lo.z));
+        out.push_back(std::move(part));
+    }
+    return true;
+}
+
+void VoxelModel::partTransforms(int32_t animation, double time, const Placement& placement,
+                                std::vector<voxel::RigidTransform>& out) const {
+    out.clear();
+    // Parts, rest scales and pivots come from the load-time cache: this is O(parts) plus the
+    // pose evaluation (no triangles, no rest pose). Nothing without a loaded model.
+    const std::shared_ptr<const PartCache> cache = m_parts;
+    if (!cache || cache->nodeCount != m_gltf.nodes.size() || cache->voxelsPerMetre != m_settings.voxelsPerMetre) {
+        return;
+    }
+    std::vector<Affine> local, world;
+    evaluatePose(m_gltf, animation, time, local);
+    worldTransforms(m_gltf, local, world);
+    const double vpm = m_settings.voxelsPerMetre;
+    const Affine placeRot = rotationOf(placement.rotation);
+    const double qp[4] = {placement.rotation[0], placement.rotation[1], placement.rotation[2], placement.rotation[3]};
+    const voxel::quat qPlace{static_cast<float>(qp[0]), static_cast<float>(qp[1]), static_cast<float>(qp[2]),
+                             static_cast<float>(qp[3])};
+    out.reserve(cache->parts.size());
+    for (const PartRest& part : cache->parts) {
+        const Affine& w = world[static_cast<size_t>(part.node)];
+        // The node's rotation: its 3x3 with the rest scale (sign included) divided out.
+        double r[3][3];
+        for (int row = 0; row < 3; ++row) {
+            for (int c = 0; c < 3; ++c) {
+                r[row][c] = part.scale[c] != 0.0 ? w.m[row][c] / part.scale[c] : (row == c ? 1.0 : 0.0);
+            }
+        }
+        double qn[4];
+        quatFromMatrix(r, qn);
+        const voxel::quat qNode{static_cast<float>(qn[0]), static_cast<float>(qn[1]), static_cast<float>(qn[2]),
+                                static_cast<float>(qn[3])};
+        // Position: placement + R(q_place) * (vpm * the node's translation).
+        const double t[3] = {vpm * w.m[0][3], vpm * w.m[1][3], vpm * w.m[2][3]};
+        double rt[3];
+        affineApplyVector(placeRot, t, rt);
+        voxel::RigidTransform tr;
+        tr.rotation = voxel::quatMultiply(qPlace, qNode);
+        tr.position = vec3(static_cast<float>(placement.position[0] + rt[0]),
+                           static_cast<float>(placement.position[1] + rt[1]),
+                           static_cast<float>(placement.position[2] + rt[2]));
+        tr.pivot = part.pivot;
+        out.push_back(tr);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// FlatGroundSource
+// ---------------------------------------------------------------------------------------------
+
+FlatGroundSource::FlatGroundSource(ivec3 min, ivec3 max, uint16_t material)
+    : m_min(min), m_max(max), m_material(material) {}
+
+bool FlatGroundSource::mayHaveContent(ivec3 chunkMin) const {
+    const ivec3 cMax = chunkMin + ivec3(kChunkSize);
+    return chunkMin.x < m_max.x && cMax.x > m_min.x && chunkMin.y < m_max.y && cMax.y > m_min.y &&
+           chunkMin.z < m_max.z && cMax.z > m_min.z;
+}
+
+bool FlatGroundSource::contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const {
+    if (!(x < m_max.x && x + kChunkSize > m_min.x && z < m_max.z && z + kChunkSize > m_min.z)) return false;
+    yMin = m_min.y;
+    yMax = m_max.y;
+    return true;
+}
+
+void FlatGroundSource::generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const {
+    const ivec3 wMin = max(m_min, chunkMin + localMin);
+    const ivec3 wMax = min(m_max, chunkMin + localMax);
+    if (wMin.x >= wMax.x || wMin.y >= wMax.y || wMin.z >= wMax.z) return;
+    chunk.fillBox(wMin - chunkMin, wMax - chunkMin, voxel::VoxelAttr{m_material, 0});
+}
+
+// ---------------------------------------------------------------------------------------------
+// ModelSceneSource
+// ---------------------------------------------------------------------------------------------
+
+struct ModelSceneSource::Placed {
+    // Keeps the model alive: the soup's group colours point into its images.
+    ModelInstance instance;
+    TriangleSoup soup;
+    std::unique_ptr<Voxelizer> vox;
+    ivec3 min{};
+    ivec3 max{};
+    bool active = false;
+};
+
+ModelSceneSource::ModelSceneSource(std::shared_ptr<const voxel::ChunkSource> ground,
+                                   std::vector<ModelInstance> instances)
+    : m_ground(std::move(ground)) {
+    bool any = false;
+    auto grow = [&](ivec3 lo, ivec3 hi) {
+        if (!any) {
+            m_min = lo;
+            m_max = hi;
+            any = true;
+        } else {
+            m_min = min(m_min, lo);
+            m_max = max(m_max, hi);
+        }
+    };
+    if (m_ground) {
+        grow(m_ground->boundsMin(), m_ground->boundsMax());
+    }
+    for (const ModelInstance& inst : instances) {
+        auto p = std::make_shared<Placed>();
+        p->instance = inst;
+        if (inst.model) {
+            inst.model->buildSoup(inst.animation, inst.time, inst.placement, p->soup);
+            p->vox = std::make_unique<Voxelizer>(p->soup, inst.model->settings().voxelize);
+            if (!p->vox->empty()) {
+                p->active = true;
+                p->min = p->vox->boundsMin();
+                p->max = p->vox->boundsMax();
+                grow(p->min, p->max);
+            }
+        }
+        m_placed.push_back(std::move(p));
+    }
+}
+
+ivec3 ModelSceneSource::boundsMin() const { return m_min; }
+ivec3 ModelSceneSource::boundsMax() const { return m_max; }
+
+bool ModelSceneSource::mayHaveContent(ivec3 chunkMin) const {
+    if (m_ground && m_ground->mayHaveContent(chunkMin)) return true;
+    const ivec3 cMax = chunkMin + ivec3(kChunkSize);
+    for (const auto& p : m_placed) {
+        if (!p->active) continue;
+        if (chunkMin.x < p->max.x && cMax.x > p->min.x && chunkMin.y < p->max.y && cMax.y > p->min.y &&
+            chunkMin.z < p->max.z && cMax.z > p->min.z) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ModelSceneSource::contentRange(int32_t x, int32_t z, int32_t& yMin, int32_t& yMax) const {
+    bool any = false;
+    int32_t lo = 0, hi = 0;
+    auto take = [&](int32_t a, int32_t b) {
+        if (!any) {
+            lo = a;
+            hi = b;
+            any = true;
+        } else {
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+    };
+    if (m_ground) {
+        int32_t a = 0, b = 0;
+        if (m_ground->contentRange(x, z, a, b)) take(a, b);
+    }
+    for (const auto& p : m_placed) {
+        if (!p->active) continue;
+        if (x < p->max.x && x + kChunkSize > p->min.x && z < p->max.z && z + kChunkSize > p->min.z) {
+            take(p->min.y, p->max.y);
+        }
+    }
+    if (!any) return false;
+    yMin = lo;
+    yMax = hi;
+    return true;
+}
+
+void ModelSceneSource::generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const {
+    if (m_ground) m_ground->generate(chunkMin, localMin, localMax, chunk);
+    const ivec3 wMin = chunkMin + localMin;
+    const ivec3 wMax = chunkMin + localMax;
+    const ivec3 offset = ivec3(0, 0, 0) - chunkMin;
+    for (const auto& p : m_placed) {
+        if (!p->active) continue;
+        if (!(wMin.x < p->max.x && wMax.x > p->min.x && wMin.y < p->max.y && wMax.y > p->min.y &&
+              wMin.z < p->max.z && wMax.z > p->min.z)) {
+            continue;
+        }
+        p->vox->voxelizeInto(wMin, wMax, offset, chunk);
+    }
+}
+
+size_t ModelSceneSource::instanceCount() const { return m_placed.size(); }
+
+const ModelInstance& ModelSceneSource::instance(size_t i) const { return m_placed.at(i)->instance; }
+
+void ModelSceneSource::instanceBounds(size_t i, ivec3& min, ivec3& max) const {
+    const Placed& p = *m_placed.at(i);
+    min = p.min;
+    max = p.max;
+}
+
+// ---------------------------------------------------------------------------------------------
+// modelScene
+// ---------------------------------------------------------------------------------------------
+
+std::shared_ptr<ModelSceneSource> modelScene(const std::vector<std::filesystem::path>& files, uint32_t size,
+                                             const ModelSettings& settings, MaterialTable& table,
+                                             world::SceneInfo* info, std::string* error) {
+    if (size < 1024 || size > 65536) {
+        if (error) *error = "models: ground size must be 1024..65536 voxels";
+        return nullptr;
+    }
+    const double vpm = settings.voxelsPerMetre;
+    std::vector<std::shared_ptr<VoxelModel>> models;
+    for (const auto& file : files) {
+        auto model = std::make_shared<VoxelModel>();
+        if (!model->load(file, table, settings, error)) return nullptr;
+        models.push_back(std::move(model));
+    }
+
+    // Widths and depths (voxels, rounded down) of the metric bounds; 2 m between models, 4 m of
+    // ground margin.
+    const int64_t gap = static_cast<int64_t>(std::floor(2.0 * vpm));
+    const int64_t margin = static_cast<int64_t>(std::floor(4.0 * vpm));
+    std::vector<int64_t> width(models.size(), 0);
+    std::vector<int64_t> depth(models.size(), 0);
+    std::vector<std::array<double, 3>> mn(models.size()), mx(models.size());
+    for (size_t k = 0; k < models.size(); ++k) {
+        models[k]->boundsMetres(mn[k].data(), mx[k].data());
+        width[k] = std::max<int64_t>(0, static_cast<int64_t>(std::floor(vpm * (mx[k][0] - mn[k][0]))));
+        depth[k] = std::max<int64_t>(0, static_cast<int64_t>(std::floor(vpm * (mx[k][2] - mn[k][2]))));
+    }
+    int64_t totalWidth = 0;
+    int64_t deepest = 0;
+    for (size_t k = 0; k < models.size(); ++k) {
+        totalWidth += width[k];
+        deepest = std::max(deepest, depth[k]);
+    }
+    if (!models.empty()) totalWidth += gap * static_cast<int64_t>(models.size() - 1);
+
+    // Ground: covers the row (plus margin) in x and the deepest model (plus margin) in z,
+    // rounded up to even, never smaller than `size`.
+    auto evenUp = [](int64_t v) { return v + (v & 1); };
+    const int64_t gx = evenUp(std::max<int64_t>(size, totalWidth + margin));
+    const int64_t gz = evenUp(std::max<int64_t>(size, deepest + margin));
+    const int64_t worldSize = 65536;
+    if (gx > worldSize || gz > worldSize) {
+        if (error) *error = "models: the row does not fit in the 65536-voxel world";
+        return nullptr;
+    }
+
+    // Placements and the bounds check (before any voxelizing): every model's voxel bounds, as
+    // the voxelizer computes them (floor(min) - 1 .. floor(max) + 2 per axis), inside [0, 65536).
+    std::vector<ModelInstance> instances;
+    int64_t cursor = int64_t(kSceneCentre) - totalWidth / 2;
+    for (size_t k = 0; k < models.size(); ++k) {
+        ModelInstance inst;
+        inst.model = models[k];
+        inst.animation = -1;
+        inst.time = 0.0;
+        inst.placement.position[0] = static_cast<double>(cursor) - vpm * mn[k][0];
+        inst.placement.position[1] = static_cast<double>(kGroundTop) - vpm * mn[k][1] + kGroundBias;
+        inst.placement.position[2] = static_cast<double>(kSceneCentre) - vpm * 0.5 * (mn[k][2] + mx[k][2]);
+        for (int c = 0; c < 3; ++c) {
+            const double lo = std::floor(inst.placement.position[c] + vpm * mn[k][c]) - 1.0;
+            const double hi = std::floor(inst.placement.position[c] + vpm * mx[k][c]) + 2.0;
+            if (lo < 0.0 || hi > static_cast<double>(worldSize)) {
+                if (error) *error = "models: a model leaves the 65536-voxel world";
+                return nullptr;
+            }
+        }
+        instances.push_back(inst);
+        cursor += width[k] + gap;
+    }
+
+    const int32_t halfX = static_cast<int32_t>(gx / 2);
+    const int32_t halfZ = static_cast<int32_t>(gz / 2);
+    const ivec3 gMin(kSceneCentre - halfX, kGroundTop - 4, kSceneCentre - halfZ);
+    const ivec3 gMax(kSceneCentre + halfX, kGroundTop, kSceneCentre + halfZ);
+    auto ground = std::make_shared<FlatGroundSource>(gMin, gMax, static_cast<uint16_t>(world::kStone));
+
+    auto scene = std::make_shared<ModelSceneSource>(ground, std::move(instances));
+    if (!(scene->boundsMin().x >= 0 && scene->boundsMin().y >= 0 && scene->boundsMin().z >= 0 &&
+          scene->boundsMax().x <= worldSize && scene->boundsMax().y <= worldSize &&
+          scene->boundsMax().z <= worldSize)) {
+        if (error) *error = "models: the scene leaves the 65536-voxel world";
+        return nullptr;
+    }
+
+    if (info) {
+        std::ostringstream text;
+        text << "models: " << files.size() << " files, " << vpm << " voxels/m, ground " << size << " voxels";
+        info->description = text.str();
+        const double cameraZ = kSceneCentre + std::max(4.0 * vpm, 0.6 * static_cast<double>(totalWidth));
+        info->defaultCamera.position = vec3(static_cast<float>(kSceneCentre),
+                                            static_cast<float>(kGroundTop + 1.7 * vpm),
+                                            static_cast<float>(cameraZ));
+        info->defaultCamera.yaw = static_cast<float>(kPi);
+        info->defaultCamera.pitch = static_cast<float>(-10.0 * kPi / 180.0);
+    }
+    return scene;
+}
+
+} // namespace tv::content

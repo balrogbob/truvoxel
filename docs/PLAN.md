@@ -348,6 +348,46 @@ Out of scope for M10 and listed under deferred tuning: the analytic open-ocean s
 simulated tile following the action, voxel spray particles from fast surface motion, the GPU
 simulation, breaking waves and water inside caves (these need a 3D simulation).
 
+### 6.5 Content (M13)
+
+Content comes from glTF 2.0 files, the format Procibattle (balrogbob/Procibattle, the user's
+procedural asset generator: hundreds of deterministic models in kits) exports: metres, +Y up,
+models facing +Z, one mesh per part node with pivots, an atlas texture, an emissive primitive,
+rigid animation clips. TruVoxel reads them itself (src/content: a JSON reader, inflate and a PNG
+decoder, a glTF reader; no third-party code) and voxelizes them at 2.5 mm (400 voxels per
+metre). MagicaVoxel `.vox` files (versions 150 and 200 with the scene graph, as Procibattle and
+MagicaVoxel write them) import at an integer scale. Python is only needed to generate assets
+(tools/procibattle_assets.py), never to build or run the engine.
+
+Voxelizer (src/content/voxelize.hpp). A C++ port of Procibattle's surface sampler (every
+triangle sampled under half a voxel apart, a hair inside the surface; a voxel's colour comes
+from the outermost surface facing its open sides; see-through cutout texels leave no voxel),
+with stored normals from the triangles (smooth shading of slanted faces), and a winding-number
+fill of closed components instead of Procibattle's line-gap fill: the fill of a voxel needs only
+the triangles crossing the axis lines through it, so any window can be voxelized on its own and
+gives exactly the voxels of the whole model. Interiors keep only a shell a few voxels deep
+(memory: a 10 m building's surface alone is ~10^8 voxels at 2.5 mm). Colours are quantized
+per glTF material to a median-cut palette (at most 224 entries per material) at load, interned
+into the 4096-entry material table shared with the built-in materials.
+
+Scenes. Static models are a ChunkSource (ModelSceneSource: ground plus placed models), so the
+M12 streaming machinery generates them chunk by chunk on the World workers, with coarse tiers
+far away; nothing holds a whole city at full resolution. Animated models become one moving
+voxel object per part (M8), posed every frame from their clips. Materials store roughness,
+metallic, transmission and ior; their shading (GGX, glass) is M13b, because it changes the
+bit-exact estimator shared with the CPU reference, the light cache rule and the denoiser's
+demodulation. Until then glass and metal render with their albedo.
+
+Known costs (measured at M13, one thread, Release). The car voxelizes in 3.6 s at 200 voxels/m
+and 18 s at 400 (shell); streaming spreads that over the World workers chunk by chunk. A
+window's cost grows with the area of the triangles crossing it, and the sampler's fold rule
+puts many samples on a large triangle's long edge (a 100 m quad's diagonal through a 256^3
+window at 400 voxels/m is ~10^8 samples, ~17 s): fine for Procibattle-scale models, a limit
+for huge flat triangles (ground planes); a later revision of the fold rule would fix it at
+the cost of Procibattle parity. Animated parts are voxelized whole at load (the excavator:
+~2 s at 100 voxels/m, ~45 s and ~70 M voxels at 400), so `--model-objects` is best run at a
+lower `--model-vpm` on 4 GB cards.
+
 ---
 
 ## 7. Milestones
@@ -369,7 +409,8 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M10 | Water (§6.4) | Mass conserved by the simulation; a moving hull leaves a wake; floating bodies settle at their buoyant depth |
 | M11 | Hardware RT backend: chunk BLAS of L2 AABBs, TLAS with instances, intersection shader | Pixel-identical to compute backend; speed compared in benchmark |
 | M12 | Sectors and streaming | 1 B-voxel world streamed |
-| M13 | Content: `.vox`/raw volume import, mesh voxelizer, materials (roughness/metal, emissive) | Voxelized test asset scenes in benchmark suite |
+| M13 | Content (§6.5): glTF/GLB import (own JSON and PNG readers), windowed mesh voxelizer, `.vox` import, 4096-entry material table storing roughness/metal/transmission, articulated models as moving objects | Procibattle test assets voxelized at 2.5 mm, streamed as a `models` scene and animated as objects, in the benchmark suite |
+| M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass |
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 
 Deferred tuning (after M9, folded into M14 unless needed earlier):

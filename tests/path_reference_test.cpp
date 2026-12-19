@@ -18,6 +18,7 @@
 #include "test.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
+#include "material_table.hpp"
 
 namespace {
 
@@ -34,7 +35,7 @@ using tv::voxel::VoxelTree;
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kInf = std::numeric_limits<float>::infinity();
-using Materials = std::array<GpuMaterial, tv::kMaxMaterials>;
+using Materials = tvtest::MaterialTable;
 
 GpuMaterial material(vec3 albedo, vec3 emission) {
     GpuMaterial m{};
@@ -717,16 +718,19 @@ TV_TEST(path_surface_of_voxel_and_record) {
     TV_CHECK_EQ(v.storedNormal, uint16_t(0x1234));
     TV_CHECK_EQ(v.material, uint16_t(7));
 
-    // Material ids beyond the table clamp to its last entry (300 > kMaxMaterials - 1 = 255).
-    const tv::pt::Surface clamped = tv::pt::surfaceOf(materials.data(), nullptr, 0, 300u);
+    // The last table entry is not clamped; ids beyond it clamp to it (5000 > kMaxMaterials - 1 =
+    // 4095; VoxelAttr::material is uint16, so ids up to 65535 can occur).
+    TV_CHECK_EQ(tv::pt::surfaceOf(materials.data(), nullptr, 0, tv::kMaxMaterials - 1u).material,
+                uint16_t(tv::kMaxMaterials - 1));
+    const tv::pt::Surface clamped = tv::pt::surfaceOf(materials.data(), nullptr, 0, 5000u);
     TV_CHECK(clamped.albedo == materials[tv::kMaxMaterials - 1].albedo);
     TV_CHECK_EQ(clamped.material, uint16_t(tv::kMaxMaterials - 1));
 
-    // Level > 0: id = LodRecord index.
+    // Level > 0: id = LodRecord index (record material ids clamp the same way).
     std::vector<tv::voxel::LodRecord> records(2);
     records[0].albedo = tv::voxel::packLodAlbedo(vec3(0.25f, 0.5f, 0.75f));
     records[0].emission = tv::voxel::packRgb9e5(vec3(1.0f, 2.0f, 4.0f));
-    records[0].normalMaterial = 0x42u | (300u << 16);
+    records[0].normalMaterial = 0x42u | (5000u << 16);
     records[1].albedo = tv::voxel::packLodAlbedo(vec3(0.9f, 0.1f, 0.0f));
     records[1].emission = tv::voxel::packRgb9e5(vec3(0.0f));
     records[1].normalMaterial = 0x17u | (9u << 16);

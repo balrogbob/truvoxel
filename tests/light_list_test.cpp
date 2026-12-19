@@ -12,11 +12,11 @@
 #include "test.hpp"
 #include "voxel/format.hpp"
 #include "voxel/tree.hpp"
+#include "material_table.hpp"
 
 namespace {
 
 using tv::GpuMaterial;
-using tv::kMaxMaterials;
 using tv::LightList;
 using tv::ivec3;
 using tv::voxel::VoxelAttr;
@@ -26,8 +26,8 @@ constexpr uint16_t kStone = 1;  // not emissive
 constexpr uint16_t kLamp = 2;   // emissive (luminance 1)
 constexpr uint16_t kLampRed = 3; // emissive, a different power
 
-std::array<GpuMaterial, kMaxMaterials> makeMaterials() {
-    std::array<GpuMaterial, kMaxMaterials> m{};
+tvtest::MaterialTable makeMaterials() {
+    tvtest::MaterialTable m;
     m[kStone].albedo = tv::vec3(0.5f);
     m[kLamp].emission = tv::vec3(1.0f);
     m[kLampRed].emission = tv::vec3(2.0f, 0.0f, 0.0f);
@@ -36,7 +36,7 @@ std::array<GpuMaterial, kMaxMaterials> makeMaterials() {
 
 LightList build(const VoxelTree& tree) {
     const auto materials = makeMaterials();
-    return tv::buildLightList(tree, std::span<const GpuMaterial, kMaxMaterials>(materials));
+    return tv::buildLightList(tree, materials);
 }
 
 VoxelAttr attr(uint16_t material) {

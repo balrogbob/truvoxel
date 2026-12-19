@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -17,6 +18,9 @@
 #include <string>
 #include <vector>
 
+#include "content/gltf.hpp"
+#include "content/materials.hpp"
+#include "content/model.hpp"
 #include "core/math.hpp"
 #include "gpu/bindless.hpp"
 #include "gpu/context.hpp"
@@ -66,6 +70,8 @@ constexpr uint32_t kStatsInterval = 120;
 constexpr uint32_t kMaxDimension = 16384;
 constexpr uint32_t kMinSceneSize = 64;
 constexpr uint32_t kMaxSceneSize = 16384;
+constexpr uint32_t kMinModelSceneSize = 1024;    // M13 --scene models: the ground, 1024 voxels or more
+                                                 //   (--scene-size is at most kMaxStreamSceneSize here)
 constexpr uint32_t kMaxStreamSceneSize = 32768; // --stream only: the tree is never built whole
 constexpr double kStreamBiasMin = 0.25;         // --stream-bias PX
 constexpr double kStreamBiasMax = 16.0;
@@ -254,7 +260,7 @@ void printUsage(std::FILE* out) {
                  "  --no-vsync         do not wait for vblank when presenting\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
-                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights or occluder\n"
+                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, occluder or models\n"
                  "                     (default terrain)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048; above 16384\n"
                  "                     only with --stream)\n"
@@ -357,6 +363,22 @@ void printUsage(std::FILE* out) {
                  "  --objects-still    the demo objects stay at their t = 0 places (required with --pt-reference)\n"
                  "  --object-check N   N path-traced frames with moving objects (N = 2..256, needs --objects):\n"
                  "                     the --verify traversal check with objects, hits on objects, finite HDR\n"
+                 "  --model FILE       M13: a .glb or .gltf model (repeatable; at least one with --scene models):\n"
+                 "                     the models in a row on a flat ground (--scene-size, default 2048), streamed\n"
+                 "                     like the terrain (implies --stream)\n"
+                 "  --model-vpm V      voxels per metre of every model, 8..400 (default 400 = 2.5 mm voxels);\n"
+                 "                     needs --scene models or --model-objects\n"
+                 "  --model-palette-vpm V  density of the palette pass, 1..400 (default 64); needs --scene models\n"
+                 "                     or --model-objects\n"
+                 "  --model-objects FILE  M13: one moving voxel object per part of the .glb, on the ground 3 m\n"
+                 "                     ahead of the camera (with --scene models: in front of the row, and the camera\n"
+                 "                     backs off to 3 m from them); after the --objects demo objects. Dropped (with a\n"
+                 "                     warning) in the modes that run no objects. --object-check needs --objects or this\n"
+                 "                     option\n"
+                 "  --model-anim NAME  the clip that --model-objects plays (default: the first clip, or the rest\n"
+                 "                     pose without clips); an unknown name is a usage error listing the clips\n"
+                 "  --model-objects-still  the --model-objects pose is fixed at 25 %% of its clip (required with\n"
+                 "                     --pt-reference when --model-objects is given)\n"
                  "  --physics          rigid bodies: edits detach pieces that fall (edits erase or place;\n"
                  "                     bodies step at 60 Hz, at most 4 steps a frame, bake when at rest).\n"
                  "                     With --objects N the demo shapes start as a pile above the view\n"
@@ -1286,6 +1308,33 @@ HwCoverage countHwCoverage(const ImageReadback& readback) {
     return coverage;
 }
 
+// --scene models (the verify and backend checks): the verified frame must have a world hit on an imported
+// material (material >= content::kFirstImportedMaterial). A LOD 0 texel carries its material; a LOD cell
+// (lodLevel > 0) takes it from its LodRecord (lodRecordAttr, the dominant material), as the ray cast does.
+// Logs the counts; returns true when there is at least one such hit.
+bool runModelHitCheck(const ImageReadback& visibility, const voxel::LodData& lod) {
+    const VkExtent2D extent = visibility.extent();
+    const uint64_t pixels = static_cast<uint64_t>(extent.width) * extent.height;
+    const auto* texels = static_cast<const VisibilityTexel*>(visibility.data());
+    uint64_t worldHits = 0;
+    uint64_t importedHits = 0;
+    for (uint64_t i = 0; i < pixels; ++i) {
+        const DecodedVisibility d = unpackVisibility(texels[i]);
+        if (!d.hit || d.instance != 0) continue;
+        ++worldHits;
+        uint16_t material = d.material;
+        if (d.lodLevel > 0)
+            material = d.lodRecord < lod.records.size() ? voxel::lodRecordAttr(lod.records[d.lodRecord]).material
+                                                        : uint16_t{0};
+        if (material >= content::kFirstImportedMaterial) ++importedHits;
+    }
+    const bool passed = importedHits > 0;
+    TV_LOG_INFO("models: %llu of %llu world hits on imported materials (material >= %u)%s",
+                static_cast<unsigned long long>(importedHits), static_cast<unsigned long long>(worldHits),
+                content::kFirstImportedMaterial, passed ? "" : ": no hit on a model");
+    return passed;
+}
+
 // Compares the GPU visibility buffer of the last frame with the CPU ray cast, and (for stride 1)
 // the GPU unique-voxel count with the CPU count of the same texels. Returns true when it passed.
 bool verifyLastFrame(voxel::TreeView tree, const VoxelRenderer& renderer,
@@ -2121,7 +2170,8 @@ void updateObjectDemo(ObjectDemo& demo, double t) {
 // pass), some texels on objects, and a finite HDR image. Returns true when all of that holds.
 bool runObjectCheck(const AppOptions& options, const voxel::World& target,
                     const VoxelRenderer& renderer, const ImageReadback& visibility,
-                    const ImageReadback& hdr, bool lastFrameRecorded, bool countedLastFrame) {
+                    const ImageReadback& hdr, bool lastFrameRecorded, bool countedLastFrame,
+                    bool modelPartsMoved) {
     if (!lastFrameRecorded) {
         TV_LOG_ERROR("object-check: the last frame was not rendered");
         return false;
@@ -2141,6 +2191,19 @@ bool runObjectCheck(const AppOptions& options, const voxel::World& target,
     if (objectPixels == 0) {
         TV_LOG_ERROR("object-check: no pixel of the last frame hits an object");
         passed = false;
+    }
+    // M13 --model-objects: the parts must be seen (at least 1 % of the image), and they must move (the
+    // clip), unless they are still (--model-objects-still).
+    if (!options.modelObjects.empty()) {
+        if (objectPixels * 100 < texels.size()) {
+            TV_LOG_ERROR("object-check: %llu object pixels of %zu is below 1 %% of the image (model objects)",
+                         static_cast<unsigned long long>(objectPixels), texels.size());
+            passed = false;
+        }
+        if (!options.modelObjectsStill && !modelPartsMoved) {
+            TV_LOG_ERROR("object-check: no part of the model objects moved between frame 0 and the last frame");
+            passed = false;
+        }
     }
     const voxel::LodData worldLod = worldLodData(target);
     if (!verifyLastFrame(target.view(), renderer, visibility, options, countedLastFrame, &worldLod,
@@ -2888,6 +2951,9 @@ AppOptions parseOptions(int argc, char** argv) {
     bool tileGiven = false;
     bool backendGiven = false;
     bool streamOptionGiven = false; // --stream-bias, --stream-distance, --stream-budget, --stream-wait
+    bool modelVpmGiven = false;     // M13: --model-vpm, --model-palette-vpm, --model-anim (checked below)
+    bool modelPaletteGiven = false;
+    bool modelAnimGiven = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -2921,10 +2987,34 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.renderHeight = renderHeight;
         } else if (std::strcmp(arg, "--scene") == 0) {
             const char* value = takeValue(argc, argv, i);
+            // M13: "models" is not a world::SceneKind (scenes.cpp cannot depend on content); it sets
+            // opts.models and the terrain's kind (the models' ground is the terrain's height). Every
+            // --scene sets opts.models, so the last --scene wins.
+            if (std::strcmp(value, "models") == 0) {
+                opts.models = true;
+                opts.scene = static_cast<uint32_t>(world::SceneKind::Terrain);
+                continue;
+            }
             world::SceneKind kind{};
             if (!world::parseSceneKind(value, kind))
-                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights or occluder, got '" + value + "'");
+                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights, occluder or models, got '" + value + "'");
+            opts.models = false;
             opts.scene = static_cast<uint32_t>(kind);
+        } else if (std::strcmp(arg, "--model") == 0) {
+            opts.modelFiles.emplace_back(takeValue(argc, argv, i));
+        } else if (std::strcmp(arg, "--model-vpm") == 0) {
+            opts.modelVpm = parseUnsigned(arg, takeValue(argc, argv, i), 8, 400);
+            modelVpmGiven = true;
+        } else if (std::strcmp(arg, "--model-palette-vpm") == 0) {
+            opts.modelPaletteVpm = parseUnsigned(arg, takeValue(argc, argv, i), 1, 400);
+            modelPaletteGiven = true;
+        } else if (std::strcmp(arg, "--model-objects") == 0) {
+            opts.modelObjects = takeValue(argc, argv, i);
+        } else if (std::strcmp(arg, "--model-anim") == 0) {
+            opts.modelAnim = takeValue(argc, argv, i);
+            modelAnimGiven = true;
+        } else if (std::strcmp(arg, "--model-objects-still") == 0) {
+            opts.modelObjectsStill = true;
         } else if (std::strcmp(arg, "--scene-size") == 0) {
             // Above kMaxSceneSize only with --stream (checked after the loop).
             const uint32_t size = parseUnsigned(arg, takeValue(argc, argv, i), kMinSceneSize, kMaxStreamSceneSize);
@@ -3102,13 +3192,31 @@ AppOptions parseOptions(int argc, char** argv) {
     // M12: --stream-check implies --stream. The streamed scene is terrain only, and the scene size
     // above kMaxSceneSize is streamed only (the whole tree is never built for it).
     if (opts.streamCheck) opts.stream = true;
+    if (opts.models) opts.stream = true; // M13: --scene models is streamed (as the terrain)
     if (!opts.stream && streamOptionGiven)
         usageError("--stream-bias, --stream-distance, --stream-budget and --stream-wait need --stream");
     if (opts.streamWait && opts.streamCheck)
         usageError("--stream-wait cannot be combined with --stream-check (it settles at its own frames)");
+    // M13: --scene models is streamed (as the terrain); its ground and models need 1024 voxels or more.
+    if (opts.models) {
+        if (opts.modelFiles.empty())
+            usageError("--scene models needs --model");
+        if (opts.sceneSize < kMinModelSceneSize)
+            usageError("--scene models needs --scene-size of at least " + std::to_string(kMinModelSceneSize));
+    } else if (!opts.modelFiles.empty()) {
+        usageError("--model needs --scene models");
+    }
+    if (modelVpmGiven && !opts.models && opts.modelObjects.empty())
+        usageError("--model-vpm needs --scene models or --model-objects");
+    if (modelPaletteGiven && !opts.models && opts.modelObjects.empty())
+        usageError("--model-palette-vpm needs --scene models or --model-objects");
+    if ((modelAnimGiven || opts.modelObjectsStill) && opts.modelObjects.empty())
+        usageError("--model-anim and --model-objects-still need --model-objects FILE");
+    if (modelAnimGiven && opts.modelAnim.empty())
+        usageError("--model-anim needs a clip name");
     if (opts.stream) {
-        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain))
-            usageError("--stream needs --scene terrain (the other scenes are not streamed)");
+        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain) && !opts.models)
+            usageError("--stream needs --scene terrain or models (the other scenes are not streamed)");
     } else if (opts.sceneSize > kMaxSceneSize) {
         usageError("--scene-size above " + std::to_string(kMaxSceneSize) + " needs --stream");
     }
@@ -3128,32 +3236,70 @@ AppOptions parseOptions(int argc, char** argv) {
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
                    "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check, "
                    "--physics-check, --water-check, --backend-check and --stream-check are mutually exclusive");
+    // The checks that spawn no demo objects (see objectsEnabled in the run). --objects is warned about
+    // below; --model-objects follows the same rule, and its parts are dropped here (not loaded).
+    const bool objectsIgnored = opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck ||
+                                cacheChecks || opts.stabilityCheck || opts.lodCheck != 0 ||
+                                opts.editCheck;
+    if (!opts.modelObjects.empty() && (objectsIgnored || opts.physicsCheck != 0 || opts.waterCheck != 0)) {
+        TV_LOG_WARN("--model-objects is ignored with --temporal-check, --denoise-check, --taa-check, the "
+                    "--cache-* checks, --stability-check, --lod-check, --edit-check, --physics-check and "
+                    "--water-check");
+        opts.modelObjects.clear();
+        opts.modelAnim.clear();
+        opts.modelObjectsStill = false;
+    }
+    if (!opts.modelObjects.empty() && !opts.modelAnim.empty()) {
+        // The clip names are known from the file: --model-anim is checked here, so an unknown name is a
+        // usage error. Only then is the file read at parse time; the parts are voxelized once, in the run.
+        content::GltfModel gltf;
+        std::string gltfError;
+        if (!content::loadGltf(opts.modelObjects, gltf, &gltfError))
+            usageError("--model-objects: cannot load '" + opts.modelObjects + "': " + gltfError);
+        std::string available;
+        bool found = false;
+        for (const content::GltfAnimation& a : gltf.animations) {
+            if (a.name == opts.modelAnim) found = true;
+            available += (available.empty() ? "" : ", ") + a.name;
+        }
+        if (!found)
+            usageError("--model-anim: '" + opts.modelAnim + "' is not an animation of '" + opts.modelObjects +
+                       "' (available: " + (available.empty() ? std::string("none") : available) + ")");
+    }
     // M12 streaming: the world is read far from the camera by water and physics (sampleGround, the
     // pile and the body loads), so both are refused; the other checks need the whole tree.
     if (opts.stream) {
         if (opts.water || opts.waterCheck != 0 || opts.physics || opts.physicsCheck != 0)
             usageError("--stream is not supported with --water, --physics, --water-check or --physics-check");
-        if (modes != 0 && !opts.verify && !opts.streamCheck)
+        // M13: the models scene also runs --object-check and --backend-check (they read the streamed world
+        // through its view; the other checks read the whole tree, which a streamed scene does not build).
+        const bool modelChecks = opts.models && (opts.objectCheck != 0 || opts.backendCheck != 0);
+        if (modes != 0 && !opts.verify && !opts.streamCheck && !modelChecks)
             usageError("--stream allows only --verify and --stream-check among the check modes");
         if (opts.verify && !opts.lod)
             usageError("--stream --verify needs --lod on (the CPU check traverses the truncated nodes with LOD)");
         // --verify is checked on a settled world: the startup settle runs first (as --stream-wait).
         if (opts.verify) opts.streamWait = true;
+        // --backend-check compares two phases of the same frames: the tiers must not change between them,
+        // so the world settles before the first frame (as --stream-wait).
+        if (opts.backendCheck != 0 && !opts.streamWait) {
+            TV_LOG_INFO("--backend-check with --stream: implies --stream-wait (the world settles before the first frame)");
+            opts.streamWait = true;
+        }
     }
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
     if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
         usageError("--pt-reference with --objects requires --objects-still");
-    // The checks that spawn no demo objects (see objectsEnabled in the run); logged once, here.
-    const bool objectsIgnored = opts.temporalCheck || opts.denoiseCheck != 0 || opts.taaCheck ||
-                                cacheChecks || opts.stabilityCheck || opts.lodCheck != 0 ||
-                                opts.editCheck;
+    if (opts.ptReference != 0 && !opts.modelObjects.empty() && !opts.modelObjectsStill)
+        usageError("--pt-reference with --model-objects requires --model-objects-still");
+    // Logged once, here (objectsIgnored, above).
     if (opts.objects != 0 && objectsIgnored)
         TV_LOG_WARN("--objects is ignored with --temporal-check, --denoise-check, --taa-check, the "
                     "--cache-* checks, --stability-check, --lod-check and --edit-check");
     if (opts.objectCheck != 0) {
-        if (opts.objects == 0)
-            usageError("--object-check requires --objects N (N >= 1)");
+        if (opts.objects == 0 && opts.modelObjects.empty())
+            usageError("--object-check requires --objects N (N >= 1) or --model-objects FILE");
         if (framesGiven && opts.frames != opts.objectCheck)
             usageError("--object-check " + std::to_string(opts.objectCheck) + " needs --frames " +
                        std::to_string(opts.objectCheck) + ", got " + std::to_string(opts.frames));
@@ -3409,7 +3555,378 @@ static bool framebufferDiffers(const Window& window, VkExtent2D extent) {
 // --verify found a mismatch or could not run, when --screenshot could not be written, or when
 // the last frame of a verify/screenshot run was not rendered. skipped is set (and nothing is
 // rendered) when a check run needs hardware ray tracing that the device does not have.
-static void runScoped(const AppOptions& options, bool& validationActive, bool& runFailed, bool& skipped) {
+// ---------------------------------------------------------------------------------------------
+// M13 content (src/content, docs/PLAN.md M13): --scene models (content::modelScene, streamed like the
+// terrain) and --model-objects (one moving voxel object per part of a glTF). Everything that needs no
+// GPU is loaded before the window (loadImportedContent), so the material table is complete before the
+// first upload; the model objects are placed once the scene's default camera is known.
+
+// --model-objects placement (metres; voxels per metre are the model's --model-vpm, see placeModelParts).
+// Other scenes: the parts stand this far ahead of the camera, and the camera is kept this far in front of
+// the parts in --scene models.
+constexpr double kModelObjectMetres = 3.0;
+constexpr double kModelObjectStillFraction = 0.25; // --model-objects-still: the pose at 25 % of the clip
+// --scene models (content::modelScene): the row's centre and ground (the scene's layout, model.hpp) and the
+// gap between the row's front and the parts' back.
+constexpr double kModelRowCentre = 32768.0;
+constexpr double kModelRowGroundY = 30000.0;
+constexpr double kModelRowGapMetres = 1.0;
+// --model-objects with more than this many voxels in their parts is worth a warning (memory, build time).
+constexpr uint64_t kModelPartVoxelsWarn = 20000000ull;
+
+// --model-objects: one glTF, voxelized into its parts (one object slot each, after the demo objects).
+struct ModelParts {
+    std::unique_ptr<content::VoxelModel> model;
+    std::vector<content::VoxelModel::Part> parts; // the shapes (the objects point at them)
+    int32_t animation = -1;                       // the clip's index; -1 = the rest pose
+    double duration = 0.0;                        // the clip's duration (s); 0 without a clip
+    bool still = false;                           // --model-objects-still
+    content::Placement placement;                 // set by placeModelParts
+    std::vector<voxel::RigidTransform> transforms; // scratch for partTransforms
+    std::vector<voxel::SceneObject> objects;       // one per part, in part order
+};
+
+// The settings of every model of the run (--model-vpm, --model-palette-vpm).
+content::ModelSettings modelSettings(const AppOptions& options) {
+    content::ModelSettings settings;
+    settings.voxelsPerMetre = static_cast<double>(options.modelVpm);
+    settings.paletteVoxelsPerMetre = static_cast<double>(options.modelPaletteVpm);
+    return settings;
+}
+
+// One line per model of --scene models, from the instances content::modelScene built (each file is
+// loaded once; instance i is --model i): triangles, groups, palette sizes and the loader's warnings.
+void logModelInstances(const std::vector<std::string>& files, const content::ModelSceneSource& source) {
+    for (size_t i = 0; i < source.instanceCount(); ++i) {
+        const content::VoxelModel& model = *source.instance(i).model;
+        const std::string name = i < files.size() ? files[i] : "model " + std::to_string(i);
+        content::TriangleSoup soup;
+        model.buildSoup(-1, 0.0, content::Placement{}, soup);
+        std::string palettes;
+        size_t colours = 0;
+        for (const content::SoupGroup& group : model.groups()) {
+            palettes += (palettes.empty() ? "" : ",") + std::to_string(group.palette.size());
+            colours += group.palette.size();
+        }
+        for (const std::string& warning : model.gltf().warnings)
+            TV_LOG_WARN("model '%s': %s", name.c_str(), warning.c_str());
+        TV_LOG_INFO("model '%s': %zu triangles, %zu groups, palette sizes [%s] (%zu colours)",
+                    name.c_str(), soup.triangles.size(), model.groups().size(), palettes.c_str(), colours);
+    }
+}
+
+// The pose time (s) of the parts at `clock` (s, advanced per frame): the clip modulo its duration, or
+// 25 % of it with --model-objects-still; 0 without a clip.
+double modelPoseTime(const ModelParts& mp, double clock) {
+    if (mp.animation < 0 || mp.duration <= 0.0) return 0.0;
+    if (mp.still) return kModelObjectStillFraction * mp.duration;
+    return std::fmod(clock, mp.duration);
+}
+
+// Each part's transform at `clock` (partTransforms): prevTransform takes last frame's transform.
+void updateModelParts(ModelParts& mp, double clock) {
+    mp.model->partTransforms(mp.animation, modelPoseTime(mp, clock), mp.placement, mp.transforms);
+    for (size_t i = 0; i < mp.objects.size(); ++i) {
+        mp.objects[i].prevTransform = mp.objects[i].transform;
+        mp.objects[i].transform = mp.transforms[i];
+    }
+}
+
+// --model-objects: loads `file` into `table` and voxelizes its parts. `animName` picks the clip ("" = the
+// first clip, or the rest pose when the file has none). Logs the parts, voxels and build time.
+bool loadModelParts(const std::string& file, const std::string& animName, bool still,
+                    content::MaterialTable& table, const content::ModelSettings& settings,
+                    std::unique_ptr<ModelParts>& out) {
+    const auto start = std::chrono::steady_clock::now();
+    auto mp = std::make_unique<ModelParts>();
+    mp->model = std::make_unique<content::VoxelModel>();
+    mp->still = still;
+    std::string error;
+    if (!mp->model->load(file, table, settings, &error)) {
+        TV_LOG_ERROR("model objects '%s': %s", file.c_str(), error.c_str());
+        return false;
+    }
+    const content::GltfModel& gltf = mp->model->gltf();
+    if (!animName.empty()) {
+        mp->animation = mp->model->animation(animName); // --model-anim was checked against the file at parse
+        if (mp->animation < 0) {
+            TV_LOG_ERROR("model objects '%s': no animation '%s'", file.c_str(), animName.c_str());
+            return false;
+        }
+    } else if (!gltf.animations.empty()) {
+        mp->animation = 0;
+    }
+    if (mp->animation >= 0) mp->duration = static_cast<double>(gltf.animations[static_cast<size_t>(mp->animation)].duration);
+    if (!mp->model->buildParts(mp->parts, &error)) {
+        TV_LOG_ERROR("model objects '%s': %s", file.c_str(), error.c_str());
+        return false;
+    }
+    if (mp->parts.empty()) {
+        TV_LOG_ERROR("model objects '%s': no mesh parts", file.c_str());
+        return false;
+    }
+    uint64_t voxels = 0;
+    for (const content::VoxelModel::Part& part : mp->parts) voxels += part.shape->stats().voxelCount;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const std::string clip = mp->animation >= 0 ? gltf.animations[static_cast<size_t>(mp->animation)].name : "rest pose";
+    TV_LOG_INFO("model objects '%s': %zu parts, %llu part voxels (%.2f M), clip '%s' (%.2f s%s), built in %.1f ms",
+                file.c_str(), mp->parts.size(), static_cast<unsigned long long>(voxels),
+                static_cast<double>(voxels) / 1e6, clip.c_str(), mp->duration, still ? ", still at 25 %" : "", ms);
+    if (voxels > kModelPartVoxelsWarn)
+        TV_LOG_WARN("model objects '%s': %llu part voxels is above %llu (memory and build time grow with the "
+                    "voxels per metre; lower --model-vpm to shrink them)",
+                    file.c_str(), static_cast<unsigned long long>(voxels),
+                    static_cast<unsigned long long>(kModelPartVoxelsWarn));
+    out = std::move(mp);
+    return true;
+}
+
+// The model's rest bounds relative to its origin (the placement's position), in voxels: metres times the
+// model's own voxels per metre (--model-vpm), per axis.
+void modelBoundsVoxels(const ModelParts& mp, double lo[3], double hi[3]) {
+    double mn[3] = {0.0, 0.0, 0.0};
+    double mx[3] = {0.0, 0.0, 0.0};
+    mp.model->boundsMetres(mn, mx);
+    const double vpm = mp.model->settings().voxelsPerMetre;
+    for (int i = 0; i < 3; ++i) {
+        lo[i] = mn[i] * vpm;
+        hi[i] = mx[i] * vpm;
+    }
+}
+
+// The objects of the parts, at their pose at the start (prevTransform = transform), and the log line.
+void finishModelParts(ModelParts& mp) {
+    mp.objects.assign(mp.parts.size(), voxel::SceneObject{});
+    for (size_t i = 0; i < mp.parts.size(); ++i) mp.objects[i].shape = mp.parts[i].shape.get();
+    updateModelParts(mp, 0.0);
+    for (voxel::SceneObject& object : mp.objects) object.prevTransform = object.transform;
+    double lo[3] = {0.0, 0.0, 0.0};
+    double hi[3] = {0.0, 0.0, 0.0};
+    modelBoundsVoxels(mp, lo, hi);
+    TV_LOG_INFO("model objects: origin at (%.0f, %.0f, %.0f) voxels, bottom at y %.0f, %.0f voxels per metre",
+                mp.placement.position[0], mp.placement.position[1], mp.placement.position[2],
+                mp.placement.position[1] + lo[1], mp.model->settings().voxelsPerMetre);
+}
+
+// --scene models: the parts stand in front of the row, the way the row faces (its fronts face +z, the camera's
+// side): x centred on the scene centre, the parts' back (min z) kModelRowGapMetres in front of the deepest
+// instance's max z (the largest max z over the instances), the bottom at kModelRowGroundY. Then the camera
+// is moved back in +z if it is not kModelObjectMetres in front of the parts' front (its yaw and pitch stay).
+void placeModelPartsInRow(ModelParts& mp, const content::ModelSceneSource& row, Camera& camera) {
+    double lo[3] = {0.0, 0.0, 0.0};
+    double hi[3] = {0.0, 0.0, 0.0};
+    modelBoundsVoxels(mp, lo, hi);
+    const double vpm = mp.model->settings().voxelsPerMetre;
+    double rowMaxZ = kModelRowCentre;
+    bool any = false;
+    for (size_t i = 0; i < row.instanceCount(); ++i) {
+        ivec3 lo3{};
+        ivec3 hi3{};
+        row.instanceBounds(i, lo3, hi3);
+        rowMaxZ = any ? std::max(rowMaxZ, static_cast<double>(hi3.z)) : static_cast<double>(hi3.z);
+        any = true;
+    }
+    mp.placement = content::Placement{};
+    mp.placement.position[0] = std::round(kModelRowCentre - 0.5 * (lo[0] + hi[0]));
+    mp.placement.position[1] = std::round(kModelRowGroundY - lo[1]);
+    mp.placement.position[2] = std::round(rowMaxZ + kModelRowGapMetres * vpm - lo[2]);
+    const double front = mp.placement.position[2] + hi[2];
+    const double minCameraZ = front + kModelObjectMetres * vpm;
+    if (static_cast<double>(camera.position.z) < minCameraZ) {
+        TV_LOG_INFO("model objects: camera moved back %.0f voxels (3 m in front of the parts)",
+                    minCameraZ - static_cast<double>(camera.position.z));
+        camera.position.z = static_cast<float>(minCameraZ);
+    }
+    finishModelParts(mp);
+}
+
+// The origin v that keeps the footprint [v + lo, v + hi] inside [min, max]; centred when it is wider.
+double clampFootprint(double v, double lo, double hi, double min, double max) {
+    const double a = min - lo;
+    const double b = max - hi;
+    if (a > b) return 0.5 * (a + b);
+    return std::clamp(v, a, b);
+}
+
+// Other scenes: the parts stand kModelObjectMetres ahead of the camera (horizontally, along its view), their
+// footprint clamped inside the scene's horizontal bounds (the streamed source's; for a resident scene the
+// centred square of sceneSize), unrotated, on the surface under the footprint's centre. A streamed scene reads
+// the source itself (contentRange, then the voxel column generated chunk by chunk from the top; its
+// chunks need not be resident yet; top = the highest solid voxel + 1, or groundY when it has none); a resident one reads columnTop (groundY where the column is empty).
+void placeModelPartsAhead(ModelParts& mp, const Camera& camera, const voxel::World& target,
+                          const voxel::ChunkSource* streamed, int32_t groundY, uint32_t sceneSize) {
+    double lo[3] = {0.0, 0.0, 0.0};
+    double hi[3] = {0.0, 0.0, 0.0};
+    modelBoundsVoxels(mp, lo, hi);
+    const double vpm = mp.model->settings().voxelsPerMetre;
+    const vec3 forward = camera.forward();
+    double dx = static_cast<double>(forward.x);
+    double dz = static_cast<double>(forward.z);
+    double length = std::sqrt(dx * dx + dz * dz);
+    if (length < 1e-6) {
+        dx = 0.0;
+        dz = -1.0;
+        length = 1.0;
+    }
+    const double distance = kModelObjectMetres * vpm;
+    double x = static_cast<double>(camera.position.x) + dx / length * distance;
+    double z = static_cast<double>(camera.position.z) + dz / length * distance;
+    ivec3 bMin{};
+    ivec3 bMax{};
+    if (streamed) {
+        bMin = streamed->boundsMin();
+        bMax = streamed->boundsMax();
+    } else {
+        const int32_t half = static_cast<int32_t>(sceneSize / 2);
+        bMin = ivec3(32768 - half, 32768 - half, 32768 - half);
+        bMax = ivec3(32768 + half, 32768 + half, 32768 + half);
+    }
+    x = clampFootprint(x, lo[0], hi[0], bMin.x, bMax.x);
+    z = clampFootprint(z, lo[2], hi[2], bMin.z, bMax.z);
+    const double cx = x + 0.5 * (lo[0] + hi[0]);
+    const double cz = z + 0.5 * (lo[2] + hi[2]);
+    double top = static_cast<double>(groundY);
+    if (streamed) {
+        // contentRange takes the chunk column's min corner (a multiple of the chunk size).
+        const double size = static_cast<double>(voxel::kChunkSize);
+        const int32_t colX = static_cast<int32_t>(std::floor(cx / size) * size);
+        const int32_t colZ = static_cast<int32_t>(std::floor(cz / size) * size);
+        int32_t yMin = 0;
+        int32_t yMax = 0;
+        if (streamed->contentRange(colX, colZ, yMin, yMax) && yMax > yMin) {
+            // contentRange is conservative, so generate the single voxel column under the footprint
+            // centre, chunk by chunk from the top, and stand on its highest solid voxel.
+            const ivec3 local(static_cast<int32_t>(std::floor(cx)) - colX, 0,
+                              static_cast<int32_t>(std::floor(cz)) - colZ);
+            const int32_t chunk = static_cast<int32_t>(voxel::kChunkSize);
+            const int32_t firstY = static_cast<int32_t>(std::floor(static_cast<double>(yMin) / size)) * chunk;
+            bool found = false;
+            for (int32_t cy = static_cast<int32_t>(std::floor(static_cast<double>(yMax - 1) / size)) * chunk;
+                 cy >= firstY && !found; cy -= chunk) {
+                voxel::VoxelTree column(voxel::kChunkLevel);
+                const ivec3 chunkMin(colX, cy, colZ);
+                streamed->generate(chunkMin, local, ivec3(local.x + 1, chunk, local.z + 1), column);
+                for (int32_t y = chunk - 1; y >= 0; --y) {
+                    if (column.isSolid(ivec3(local.x, y, local.z))) {
+                        top = static_cast<double>(cy + y + 1);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        top = static_cast<double>(columnTop(target, static_cast<float>(cx), static_cast<float>(cz), groundY, sceneSize));
+    }
+    mp.placement = content::Placement{};
+    mp.placement.position[0] = std::round(x);
+    mp.placement.position[1] = std::round(top - lo[1]);
+    mp.placement.position[2] = std::round(z);
+    finishModelParts(mp);
+}
+
+// The resident tree of a chunk source (--stream-check with --scene models): every chunk of the source's
+// columns, within their content ranges, that may have content, generated whole and copied brick by brick
+// (the same voxels as the stream makes). The stream's own check compares against it.
+void buildResidentFromSource(const voxel::ChunkSource& source, voxel::VoxelTree& full) {
+    constexpr int32_t kSize = voxel::kChunkSize;
+    constexpr int32_t kBrick = 4;
+    auto floorChunk = [](int32_t v) { return v - (((v % kSize) + kSize) % kSize); };
+    const ivec3 lo = source.boundsMin();
+    const ivec3 hi = source.boundsMax();
+    std::vector<voxel::VoxelAttr> attrs;
+    for (int32_t x = floorChunk(lo.x); x < hi.x; x += kSize) {
+        for (int32_t z = floorChunk(lo.z); z < hi.z; z += kSize) {
+            int32_t yMin = 0;
+            int32_t yMax = 0;
+            if (!source.contentRange(x, z, yMin, yMax)) continue;
+            for (int32_t y = floorChunk(yMin); y < yMax; y += kSize) {
+                const ivec3 chunkMin(x, y, z);
+                if (!source.mayHaveContent(chunkMin)) continue;
+                voxel::VoxelTree chunk(voxel::kChunkLevel);
+                source.generate(chunkMin, ivec3(0, 0, 0), ivec3(kSize, kSize, kSize), chunk);
+                for (int32_t bz = 0; bz < kSize; bz += kBrick) {
+                    for (int32_t by = 0; by < kSize; by += kBrick) {
+                        for (int32_t bx = 0; bx < kSize; bx += kBrick) {
+                            attrs.clear();
+                            const uint64_t mask = chunk.readBrick(ivec3(bx, by, bz), &attrs);
+                            if (mask != 0) full.writeBrick(chunkMin + ivec3(bx, by, bz), mask, attrs.data());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Everything M13 loads before the window (runApp): the material table (the built-in entries, then the
+// imports) and the models of --scene models and the parts of --model-objects.
+struct ImportedContent {
+    content::MaterialTable materials{content::kFirstImportedMaterial};
+    std::shared_ptr<content::ModelSceneSource> models;
+    world::SceneInfo modelsInfo;
+    std::unique_ptr<ModelParts> parts;
+};
+
+// The M13 content loaded before the window: the models of --scene models (content::modelScene, with a
+// log line per file) and the parts of --model-objects. Both intern their palettes into `table`.
+bool loadImportedContent(const AppOptions& options, ImportedContent& imported) {
+    content::MaterialTable& table = imported.materials;
+    // The built-in entries are those of defaultMaterials: the ids below the reserved count with set(), the
+    // rest copied as they were, so a run without imports has exactly the array it had before.
+    {
+        std::vector<GpuMaterial> builtin(kMaxMaterials);
+        defaultMaterials(std::span<GpuMaterial, kMaxMaterials>(builtin));
+        for (uint32_t id = 0; id < content::kFirstImportedMaterial; ++id)
+            table.set(static_cast<uint16_t>(id), builtin[id]);
+        const std::span<GpuMaterial, kMaxMaterials> entries = table.entries();
+        std::copy(builtin.begin() + content::kFirstImportedMaterial, builtin.end(),
+                  entries.begin() + content::kFirstImportedMaterial);
+    }
+    const content::ModelSettings settings = modelSettings(options);
+    if (options.models) {
+        // Each file is loaded once: modelScene builds the instances (and their palettes); the per-model
+        // lines come from those instances.
+        std::vector<std::filesystem::path> files;
+        for (const std::string& file : options.modelFiles) files.emplace_back(file);
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        imported.models = content::modelScene(files, options.sceneSize, settings, table, &imported.modelsInfo, &error);
+        if (!imported.models) {
+            TV_LOG_ERROR("--scene models: %s", error.c_str());
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        logModelInstances(options.modelFiles, *imported.models);
+        TV_LOG_INFO("models scene: %s (built in %.1f ms)", imported.modelsInfo.description.c_str(), ms);
+    }
+    if (!options.modelObjects.empty() &&
+        !loadModelParts(options.modelObjects, options.modelAnim, options.modelObjectsStill, table, settings,
+                        imported.parts))
+        return false;
+    // Object slots: the demo objects, then the parts, then the hull (--water, the last slot). The hull's slot
+    // is always counted, so the limit holds whether or not the hull is on.
+    if (imported.parts) {
+        const uint64_t slots = static_cast<uint64_t>(imported.parts->parts.size()) + options.objects + 1;
+        if (slots > kMaxObjectSlots) {
+            TV_LOG_ERROR("--model-objects: %zu parts with --objects %u and the hull need %llu object slots, "
+                         "more than the %u available (lower --objects or use a smaller model)",
+                         imported.parts->parts.size(), options.objects, static_cast<unsigned long long>(slots),
+                         kMaxObjectSlots);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void runScoped(const AppOptions& options, ImportedContent& imported, bool& validationActive,
+                      bool& runFailed, bool& skipped) {
+    // M13: the imported content (runApp) is the material table's owner: its built-in entries, then the imports.
+    content::MaterialTable& materialTable = imported.materials;
+    std::shared_ptr<content::ModelSceneSource>& modelsSource = imported.models;
+    const world::SceneInfo& modelsInfo = imported.modelsInfo;
+    std::unique_ptr<ModelParts>& modelParts = imported.parts;
+
     // Declaration order matters for destruction: the render-side objects declared last go first,
     // then Swapchain, Context and Window.
     WindowDesc windowDesc;
@@ -3452,7 +3969,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     voxel::VoxelTree tree(8);
     world::SceneInfo sceneInfo;
     std::shared_ptr<voxel::ChunkSource> streamSource;
-    if (streaming) {
+    if (options.models) {
+        // M13: --scene models is streamed like the terrain; its source and info were loaded above.
+        streamSource = modelsSource;
+        sceneInfo = modelsInfo;
+        TV_LOG_INFO("scene: %s (streamed: chunks made as the camera moves; no whole tree)",
+                    sceneInfo.description.c_str());
+    } else if (streaming) {
         streamSource = world::terrainSource(options.sceneSize, /*watertight*/ true, &sceneInfo);
         TV_LOG_INFO("scene: %s (streamed: chunks made as the camera moves; no whole tree)",
                     sceneInfo.description.c_str());
@@ -3506,8 +4029,14 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         return;
     }
 
-    std::array<GpuMaterial, kMaxMaterials> materials{};
-    defaultMaterials(materials);
+    // 4096 entries are 128 KiB: the table lives on the heap (MaterialTable), the span is what the code
+    // passes on. M13: its built-in entries are the defaultMaterials of the run's start, its imports
+    // (--scene models, --model-objects) are interned already.
+    const std::span<const GpuMaterial, kMaxMaterials> materials(materialTable.entries());
+    if (options.models || modelParts)
+        TV_LOG_INFO("material table: %u entries of %u (%u built-in), %llu full hits",
+                    materialTable.size(), kMaxMaterials, materialTable.reserved(),
+                    static_cast<unsigned long long>(materialTable.fullHits()));
     // M8: the scene is a voxel::World built from the tree (the same voxels, LOD and lights). Edits
     // change the world; the GPU copy is updated in place per commit. The tree stays for the checks
     // that read it.
@@ -3528,11 +4057,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // --cache-shadow-check: the occluder moved (variant 1). Its tree, materials and light list are
     // built as at startup and uploaded mid-run; the variant-0 tree stays for the shadow masks.
     voxel::VoxelTree movedTree(8);
-    std::array<GpuMaterial, kMaxMaterials> movedMaterials{};
+    std::vector<GpuMaterial> movedStore(kMaxMaterials);
+    const std::span<const GpuMaterial, kMaxMaterials> movedMaterials(movedStore);
     LightList movedLights;
     if (options.cacheShadowCheck) {
         const world::SceneInfo movedInfo = world::buildScene(movedTree, sceneKind, options.sceneSize, 1);
-        defaultMaterials(movedMaterials);
+        defaultMaterials(std::span<GpuMaterial, kMaxMaterials>(movedStore));
         movedLights = buildLightList(movedTree, movedMaterials);
         TV_LOG_INFO("cache-shadow: variant 1 built (%s), uploaded at frame %u", movedInfo.description.c_str(),
                     kCacheShadowChangeFrame);
@@ -3586,6 +4116,17 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // --edit-check: the camera backs off along its view, so the scripted edits (up to 40 voxels
     // across) do not carve out the space around the camera.
     if (options.editCheck) camera.position = camera.position - camera.forward() * kEditCheckBackOff;
+    // M13: --model-objects are placed once the run's camera is known (parseOptions dropped them in the modes
+    // that run no objects, so they exist only when the objects are on). --scene models: in front of the row,
+    // and the camera is moved back if it is too close to the parts. Other scenes: 3 m ahead of the camera;
+    // a streamed scene reads the source's contentRange for the height (its chunks need not be resident).
+    if (modelParts) {
+        if (options.models)
+            placeModelPartsInRow(*modelParts, *modelsSource, camera);
+        else
+            placeModelPartsAhead(*modelParts, camera, voxelWorld, streaming ? streamSource.get() : nullptr,
+                                 sceneGroundY(sceneKind, options.sceneSize), options.sceneSize);
+    }
     const float flySpeed = static_cast<float>(options.sceneSize) * 0.25f; // voxels per second
     const float exposure = options.exposure;
     uint32_t view = options.view;
@@ -3696,10 +4237,14 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                           objectChecking || physicsChecking || waterChecking || backendChecking ||
                           streamChecking;
     // --backend-check spawns them too (still, so both backends see the same objects).
-    const bool objectsEnabled = options.objects != 0 &&
+    // M13: --model-objects are object slots too (after the demo objects), so they are on whenever the
+    // demo objects are.
+    const bool objectsEnabled = (options.objects != 0 || modelParts != nullptr) &&
                                 !(temporalChecking || denoiseChecking || taaChecking || cacheChecking ||
                                   stabilityChecking || lodChecking || editChecking || physicsChecking ||
                                   waterChecking);
+    // The model parts follow the same rule as the demo objects (parseOptions drops them in the other modes).
+    const bool modelPartsOn = modelParts != nullptr && objectsEnabled;
     // M11: the hardware backend when the frame is hardware (--backend, F9 in the window; --backend-check
     // switches from compute to hardware at frame F). hwOn is the window's choice.
     // Auto (the default): hardware only where the device is expected to be faster with it
@@ -3761,6 +4306,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         buildObjectDemo(objectDemo, sceneInfo.defaultCamera, options.sceneSize,
                         objectsEnabled ? options.objects : 0);
     double objectClock = 0.0;     // demo time (s): advances 1/kObjectFramesPerSecond per frame
+    double modelClock = 0.0;      // M13: the --model-objects clip time (s), the same rate and pause
+    std::vector<voxel::RigidTransform> modelFirstPose; // --object-check: the parts' transforms of frame 0
     bool objectsPaused = false;   // P toggles (interactive)
     double nextEraseAt = 0.0;
     double nextPlaceAt = 0.0;
@@ -3817,6 +4364,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     double waterVolume = 0.0;                    // this frame's volume (overlay)
     float waterWave = 0.0f;                      // this frame's max |level - rest| (overlay)
     std::vector<voxel::SceneObject> frameObjects; // the frame's objects with the hull last
+    std::vector<voxel::SceneObject> modelFrame;   // M13: the frame's objects with the model parts last
     if (waterOn) {
         const uint32_t size = options.sceneSize;
         water::WaterSettings waterSettings;
@@ -4091,7 +4639,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             addCrate(physicsScene, camera.position + camera.forward() * kSpawnDistance - vec3(kCrateSize * 0.5f),
                      camera.forward() * kPhysicsSpawnSpeed, waterOn);
         }
-        if (!physicsOn && editing && window.keyPressed(Key::O) && objectDemo.objects.size() < kMaxObjectSlots) {
+        if (!physicsOn && editing && window.keyPressed(Key::O) &&
+            objectDemo.objects.size() + (modelPartsOn ? modelParts->objects.size() : 0) < kMaxObjectSlots) {
             // A crate 2 m ahead of the camera, tumbling in place (orbit radius 0).
             DemoObject d;
             d.kind = 0;
@@ -4361,6 +4910,20 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             updateObjectDemo(objectDemo, objectTime);
             base = &objectDemo.objects;
         }
+        // M13: the model parts are the last object slots (after the demo objects; the hull, when on,
+        // comes after them). Their pose is the clip at modelClock, advanced like the demo objects.
+        if (modelPartsOn) {
+            updateModelParts(*modelParts, modelClock);
+            if (frameNumber == 0) {
+                modelFirstPose.clear();
+                for (const voxel::SceneObject& object : modelParts->objects) modelFirstPose.push_back(object.transform);
+            }
+            if (!objectsPaused) modelClock += 1.0 / kObjectFramesPerSecond;
+            modelFrame.clear();
+            if (base) modelFrame = *base;
+            modelFrame.insert(modelFrame.end(), modelParts->objects.begin(), modelParts->objects.end());
+            base = &modelFrame;
+        }
         if (hull.on) {
             frameObjects.clear();
             if (base) frameObjects = *base;
@@ -4459,7 +5022,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    lastCommit,
                                    hudInFlight,
                                    hudPending,
-                                   static_cast<uint32_t>(objectDemo.objects.size()),
+                                   static_cast<uint32_t>(objectDemo.objects.size() +
+                                                         (modelPartsOn ? modelParts->objects.size() : 0)),
                                    options.objectsStill || objectsPaused,
                                    physicsOn,
                                    lastStep.awakeBodies,
@@ -4632,7 +5196,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             }
             if (options.sceneSize <= kStreamExactMaxSize) {
                 voxel::VoxelTree full(8);
-                world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
+                if (options.models)
+                    buildResidentFromSource(*streamSource, full); // M13: the chunks of the source
+                else
+                    world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
                 const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
                 passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
             } else {
@@ -4707,7 +5274,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             // (b) again at the fly's end, against the resident world at the final camera.
             if (options.sceneSize <= kStreamExactMaxSize) {
                 voxel::VoxelTree full(8);
-                world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
+                if (options.models)
+                    buildResidentFromSource(*streamSource, full); // M13: the chunks of the source
+                else
+                    world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
                 const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
                 passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
             }
@@ -4737,6 +5307,12 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 // copy is not used after this) before the validation.
                 if (verifying && streaming) settleStream(camera, streamRenderHeight(options, swapchain.extent()));
                 if (verifying && !voxelWorld.validate()) runFailed = true;
+                // M13 --scene models: the verified frame must show the models (some world hit on an imported
+                // material). "models-check: PASSED" is logged only when every check above passed too.
+                if (verifying && options.models) {
+                    if (!runModelHitCheck(verifyReadback, worldLod)) runFailed = true;
+                    TV_LOG_INFO("models-check: %s", runFailed ? "FAILED" : "PASSED");
+                }
             }
             if (screenshotting) {
                 const VkExtent2D shotExtent = screenshotReadback.extent();
@@ -4844,10 +5420,19 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         runFailed = true;
     if (editChecking && !runEditCheck(voxelWorld, editRecords, lastFrameRecorded))
         runFailed = true;
-    if (objectChecking &&
-        !runObjectCheck(options, voxelWorld, renderer, verifyReadback, hdrB, lastFrameRecorded,
-                        lastFrameCounted))
-        runFailed = true;
+    if (objectChecking) {
+        // M13: did any part's transform change between frame 0 and the last frame?
+        bool modelPartsMoved = false;
+        if (modelPartsOn && modelFirstPose.size() == modelParts->objects.size()) {
+            for (size_t i = 0; i < modelFirstPose.size(); ++i) {
+                if (std::memcmp(&modelFirstPose[i], &modelParts->objects[i].transform, sizeof(voxel::RigidTransform)) != 0)
+                    modelPartsMoved = true;
+            }
+        }
+        if (!runObjectCheck(options, voxelWorld, renderer, verifyReadback, hdrB, lastFrameRecorded,
+                            lastFrameCounted, modelPartsMoved))
+            runFailed = true;
+    }
     if (physicsChecking &&
         !runPhysicsCheck(options, voxelWorld, physicsScene, renderer, verifyReadback, lastFrameRecorded,
                          lastFrameCounted, physicsRecord))
@@ -4873,10 +5458,14 @@ int runApp(const AppOptions& options) {
     TV_LOG_INFO("options: %ux%u frames=%u validation=%s vsync=%s", options.width, options.height,
                 options.frames, options.validation ? "on" : "off", options.vsync ? "on" : "off");
 
+    // M13: the imported content is loaded before the window (no GPU object yet).
+    ImportedContent imported;
+    if (!loadImportedContent(options, imported)) return 1;
+
     bool validationActive = false;
     bool runFailed = false;
     bool skipped = false;
-    runScoped(options, validationActive, runFailed, skipped);
+    runScoped(options, imported, validationActive, runFailed, skipped);
 
     // Read the counters only now: teardown messages (leaked objects reported by vkDestroyDevice /
     // vkDestroyInstance) are emitted while the render objects, Swapchain, Context and Window are
