@@ -404,17 +404,23 @@ if(BUILD_TESTING)
     add_test(NAME gpu_verify_hw COMMAND truvoxel --backend hw --verify --scene terrain
              --scene-size 256 --render-size 96x54 --validation --frames 3)
     add_test(NAME gpu_verify_hw_lod COMMAND truvoxel --backend hw --verify --scene terrain
-             --scene-size 1024 --lod on --lod-bias 2 --render-size 96x54 --validation --frames 3)
+             --scene-size 1024 --lod on --lod-bias 2 --render-size 96x54 --validation --frames 3
+             --hw-expect coarse)
     add_test(NAME gpu_verify_hw_objects COMMAND truvoxel --backend hw --verify --scene terrain
-             --scene-size 256 --objects 8 --objects-still --render-size 96x54 --validation --frames 3)
+             --scene-size 256 --objects 8 --objects-still --render-size 96x54 --validation --frames 3
+             --hw-expect objects)
     add_test(NAME gpu_backend_check COMMAND truvoxel --backend-check 8 --scene terrain
              --scene-size 256 --render-size 240x135 --validation)
+    add_test(NAME gpu_backend_check_lod_objects COMMAND truvoxel --backend-check 8 --scene terrain
+             --scene-size 1024 --lod on --lod-bias 2 --objects 8 --objects-still
+             --render-size 240x135 --validation)
     add_test(NAME gpu_pt_hw COMMAND truvoxel --backend hw --render-size 96x54 --validation
              --scene terrain --scene-size 256 --pt-reference 64)
     add_test(NAME gpu_edit_check_hw COMMAND truvoxel --backend hw --render-size 240x135 --validation
              --scene terrain --scene-size 512 --edit-check)
-    set_tests_properties(gpu_verify_hw gpu_verify_hw_lod gpu_verify_hw_objects
+    set_tests_properties(gpu_verify_hw gpu_verify_hw_objects
                          PROPERTIES LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)
-    set_tests_properties(gpu_backend_check gpu_pt_hw gpu_edit_check_hw
+    set_tests_properties(gpu_verify_hw_lod gpu_backend_check gpu_backend_check_lod_objects
+                         gpu_pt_hw gpu_edit_check_hw
                          PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()

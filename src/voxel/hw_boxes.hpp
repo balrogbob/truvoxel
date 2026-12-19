@@ -27,9 +27,13 @@
 // world.hpp) so that an edit rebuilds only its chunks' fine boxes:
 //   hwFineBoxes(tree, chunkMin, out): the fine boxes inside the chunk at chunkMin (any order:
 //     sorted by min z, y, x). A tree with rootLevel <= kChunkLevel is one chunk at (0, 0, 0).
-//   hwCoarseBoxes(tree, out): all coarse boxes of the tree (any chunk; sorted by e, then min
-//     z, y, x). Rebuilt whole when any chunk's set of non-empty cells changes (they are few:
-//     at most one per 32^3 of non-empty space).
+//   hwChunkCoarseBoxes(tree, chunkMin, out): the coarse boxes inside that chunk (e <= 8: the
+//     groups of its level-3 and level-4 nodes, its level-3 nodes, and the chunk node itself
+//     when it is not the root). An edit rebuilds only its chunks' coarse boxes.
+//   hwTopCoarseBoxes(tree, out): the coarse boxes larger than a chunk (e >= 9: groups and
+//     nodes of level >= 5). Few; rebuilt whole on any edit. Empty for rootLevel <= 4.
+//   hwCoarseBoxes(tree, out): all coarse boxes of the tree = the union of every chunk's and
+//     the top's (sorted by e, then min z, y, x), for tests and static trees.
 //
 // Packing (HwBox::pack / unpack, the GPU primitive data, gpu_types.hpp GpuHwPrim): two uint32:
 //   x = min.x | (min.y << 16); y = min.z | (e << 16) | (kind << 24). min components are in
@@ -69,6 +73,10 @@ struct HwBox {
 // Fine boxes of the chunk with min corner chunkMin (a multiple of 256; for rootLevel <= 4 only
 // (0, 0, 0) is valid). Appends to `out` (cleared first).
 void hwFineBoxes(TreeView tree, ivec3 chunkMin, std::vector<HwBox>& out);
+// Coarse boxes inside the chunk at chunkMin (same validity as hwFineBoxes). out cleared first.
+void hwChunkCoarseBoxes(TreeView tree, ivec3 chunkMin, std::vector<HwBox>& out);
+// Coarse boxes larger than a chunk (e >= 9). out cleared first.
+void hwTopCoarseBoxes(TreeView tree, std::vector<HwBox>& out);
 // Coarse boxes of the whole tree. Appends to `out` (cleared first).
 void hwCoarseBoxes(TreeView tree, std::vector<HwBox>& out);
 // Every fine box of the tree (all chunks), for tests and static trees.

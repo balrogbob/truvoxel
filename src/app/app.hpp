@@ -20,6 +20,9 @@ inline constexpr bool kDefaultValidation = true;
 // use and, for Hardware, the HwSceneStats.
 enum class BackendOption : uint8_t { Compute, Hardware, Auto };
 
+// --hw-expect bit flags (AppOptions::hwExpect).
+enum HwExpect : uint32_t { kHwExpectCoarse = 1u << 0, kHwExpectObjects = 1u << 1 };
+
 struct AppOptions {
     uint32_t width = 1280;   // window size in screen coordinates (framebuffer may differ on HiDPI)
     uint32_t height = 720;
@@ -282,9 +285,16 @@ struct AppOptions {
     // voxel, normal, lodLevel and t; t within 1e-4 relative), and the GPU time of the "primary"
     // pass of each backend is logged (profiler timestamps; the first frame of each phase is not
     // timed). The --verify traversal check runs on the hardware frame (--verify is implied). Passes
-    // iff that verify passes and the differing pixels are at most 0.5 % of all pixels. Exit code
-    // 1 on failure; 77 (skip) without hardware ray tracing. Mutually exclusive with the other checks.
+    // iff that verify passes and the differing pixels are at most 0.1 % of all pixels. Exit code
+    // 1 on failure; 77 (skip) without hardware ray tracing. Mutually exclusive with the other checks
+    // and with --backend (the backend is fixed by the check).
     uint32_t backendCheck = 0;
+    // --hw-expect coarse,objects (repeatable; needs --verify and --backend hw or --backend-check):
+    // hardware-scene coverage that the run must show, on top of the hardware backend being used.
+    // coarse: coarse boxes exist and the verified frame has a hit in a LOD cell larger than 16
+    // (lodLevel > 4). objects: object instances exist in the TLAS and the verified frame has a hit
+    // on an object. Bit flags (HwExpect).
+    uint32_t hwExpect = 0;
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
     // skips, exit code 77, when hardware ray tracing is unavailable).
     bool checkRun = false;
@@ -302,7 +312,8 @@ AppOptions parseOptions(int argc, char** argv);
 // missing), or if any validation error was reported during the run, including during
 // teardown (counts are read after the Window/Context/Swapchain are destroyed). Returns 77 (skip)
 // when a check run asked for --backend hw (or --backend-check) and hardware ray tracing is
-// unavailable; nothing is rendered then.
+// unavailable; nothing is rendered then. A skip still fails (1) when validation was requested and
+// is not active, or reported errors, or a run failed; only a clean skip returns 77.
 int runApp(const AppOptions& options);
 
 } // namespace tv

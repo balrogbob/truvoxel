@@ -444,6 +444,16 @@ RayHit raycastInBox(TreeView tree, const Ray& ray, float tMax, ivec3 boxMin, uin
     TV_ASSERT(boxExp <= 2u * tree.rootLevel, "box exponent %u above the tree's 2 * %u",
               boxExp, tree.rootLevel);
     TV_ASSERT(kind == kHwBoxWalk || kind == kHwBoxCell, "unknown hw box kind %u", kind);
+    // The box is an aligned cell inside the tree: min a multiple of its size, and within
+    // [0, extent) on every axis.
+    const int32_t size = int32_t(1) << boxExp;
+    for (int a = 0; a < 3; ++a) {
+        TV_ASSERT((boxMin[a] & (size - 1)) == 0, "box min %d not a multiple of 2^%u", boxMin[a],
+                  boxExp);
+        TV_ASSERT(boxMin[a] >= 0 && boxMin[a] <= tree.extent() - size,
+                  "box [%d, %d) outside the tree's [0, %d)", boxMin[a], boxMin[a] + size,
+                  tree.extent());
+    }
     return traverse(tree, ray, tMax, lod, boxMin, boxExp, kind);
 }
 

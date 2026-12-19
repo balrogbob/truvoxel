@@ -88,7 +88,14 @@ AccelStructure buildStructure(const Context& context, DeviceAllocator& allocator
 
 AccelStructure buildBlasAabbs(const Context& context, DeviceAllocator& allocator, VkCommandBuffer cmd,
                               VkDeviceAddress aabbs, uint32_t count, Buffer& scratch, const char* name) {
+    if (!context.rayTracingEnabled()) {
+        TV_FATAL("buildBlasAabbs(%s): ray tracing is not enabled", name ? name : "unnamed");
+    }
     if (count == 0) TV_FATAL("buildBlasAabbs(%s): count is zero", name ? name : "unnamed");
+    if (static_cast<uint64_t>(count) > context.accelMaxPrimitiveCount()) {
+        TV_FATAL("buildBlasAabbs(%s): %u AABBs exceed maxPrimitiveCount %llu", name ? name : "unnamed", count,
+                 static_cast<unsigned long long>(context.accelMaxPrimitiveCount()));
+    }
 
     VkAccelerationStructureGeometryKHR geometry{};
     geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -104,6 +111,14 @@ AccelStructure buildBlasAabbs(const Context& context, DeviceAllocator& allocator
 
 AccelStructure buildTlas(const Context& context, DeviceAllocator& allocator, VkCommandBuffer cmd,
                          VkDeviceAddress instances, uint32_t count, Buffer& scratch, const char* name) {
+    if (!context.rayTracingEnabled()) TV_FATAL("buildTlas(%s): ray tracing is not enabled", name ? name : "unnamed");
+    // The instance array address is read even for count == 0 (the empty TLAS), so it must be valid.
+    if (instances == 0) TV_FATAL("buildTlas(%s): instances device address is 0", name ? name : "unnamed");
+    if (static_cast<uint64_t>(count) > context.accelMaxInstanceCount()) {
+        TV_FATAL("buildTlas(%s): %u instances exceed maxInstanceCount %llu", name ? name : "unnamed", count,
+                 static_cast<unsigned long long>(context.accelMaxInstanceCount()));
+    }
+
     VkAccelerationStructureGeometryKHR geometry{};
     geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;

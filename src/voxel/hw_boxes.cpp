@@ -44,13 +44,15 @@ void collectFine(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
 }
 
 // Appends the coarse boxes of the groups and nodes below `node` (at `level`, min corner
-// `min`): the non-empty groups of every node of level >= 3 and the non-empty nodes of level
-// >= 3 below the root (the root itself gets no box, see hw_boxes.hpp).
-void collectCoarse(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
+// `min`): the non-empty groups of every node of level >= minLevel and the non-empty nodes of
+// level >= minLevel below it (never the node itself). minLevel = 3 gives every coarse box of
+// the subtree (the root itself gets no box, see hw_boxes.hpp); minLevel = 5 gives the boxes
+// with e >= 9 (a group of a level-L node has e = 2L - 1, a node of level L has e = 2L).
+void collectCoarse(TreeView tree, uint32_t node, uint32_t level, ivec3 min, uint32_t minLevel,
                    std::vector<HwBox>& out) {
     const Node& n = tree.nodes[node];
     const uint64_t mask = n.mask();
-    if (mask == 0 || level < 3)
+    if (mask == 0 || level < minLevel)
         return;
     const int32_t sc = levelSize(level - 1);
     // Groups of this node: 2 x 2 x 2 children, size 2 sc = 2^(2 level - 1).
@@ -67,10 +69,10 @@ void collectCoarse(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
         const uint32_t child = n.childBase + rankBelow(mask, i);
         const ivec3 c = childCoord(i);
         const ivec3 cMin{min.x + c.x * sc, min.y + c.y * sc, min.z + c.z * sc};
-        if (level - 1 >= 3) {
+        if (level - 1 >= minLevel) {
             // The child node is a LOD leaf candidate (level - 1 < root always holds here).
             out.push_back(HwBox{cMin, 2 * (level - 1), kHwBoxCell});
-            collectCoarse(tree, child, level - 1, cMin, out);
+            collectCoarse(tree, child, level - 1, cMin, minLevel, out);
         }
     }
 }
@@ -84,6 +86,28 @@ void sortFine(std::vector<HwBox>& boxes) {
             return a.min.y < b.min.y;
         return a.min.x < b.min.x;
     });
+}
+
+// Sort by e, then min z, y, x (the order of hwCoarseBoxes).
+void sortCoarse(std::vector<HwBox>& boxes) {
+    std::sort(boxes.begin(), boxes.end(), [](const HwBox& a, const HwBox& b) {
+        if (a.e != b.e)
+            return a.e < b.e;
+        if (a.min.z != b.min.z)
+            return a.min.z < b.min.z;
+        if (a.min.y != b.min.y)
+            return a.min.y < b.min.y;
+        return a.min.x < b.min.x;
+    });
+}
+
+// The level-kChunkLevel node containing chunkMin (none if that chunk is empty), for a tree of
+// rootLevel > kChunkLevel. Asserts that chunkMin is a chunk corner.
+std::optional<uint32_t> chunkNode(TreeView tree, ivec3 chunkMin) {
+    TV_ASSERT((chunkMin.x & (kChunkSize - 1)) == 0 && (chunkMin.y & (kChunkSize - 1)) == 0 &&
+                  (chunkMin.z & (kChunkSize - 1)) == 0,
+              "chunk min corner must be a multiple of %d", kChunkSize);
+    return tree.nodeAt(chunkMin, kChunkLevel);
 }
 
 } // namespace
@@ -127,20 +151,42 @@ void hwFineBoxes(TreeView tree, ivec3 chunkMin, std::vector<HwBox>& out) {
     sortFine(out);
 }
 
+void hwChunkCoarseBoxes(TreeView tree, ivec3 chunkMin, std::vector<HwBox>& out) {
+    out.clear();
+    if (tree.nodes.empty() || tree.rootLevel < 3)
+        return;
+    if (tree.rootLevel <= kChunkLevel) {
+        // One chunk: the whole tree (the root gets no box, and no chunk box either).
+        TV_ASSERT(chunkMin == ivec3{}, "a tree of rootLevel <= kChunkLevel is one chunk at 0");
+        collectCoarse(tree, 0, tree.rootLevel, ivec3{}, 3, out);
+    } else {
+        const std::optional<uint32_t> chunk = chunkNode(tree, chunkMin);
+        if (!chunk)
+            return;
+        // The chunk node itself (e = 2 * kChunkLevel, not the root), then the groups and
+        // nodes below it (e <= 7).
+        out.push_back(HwBox{chunkMin, 2 * kChunkLevel, kHwBoxCell});
+        collectCoarse(tree, *chunk, kChunkLevel, chunkMin, 3, out);
+    }
+    sortCoarse(out);
+}
+
+void hwTopCoarseBoxes(TreeView tree, std::vector<HwBox>& out) {
+    out.clear();
+    // Levels >= 5 only: the groups of level >= 5 nodes (e >= 9) and the nodes of level >= 5
+    // below the root. A tree of rootLevel <= 4 has none.
+    if (tree.nodes.empty() || tree.rootLevel <= kChunkLevel)
+        return;
+    collectCoarse(tree, 0, tree.rootLevel, ivec3{}, kChunkLevel + 1, out);
+    sortCoarse(out);
+}
+
 void hwCoarseBoxes(TreeView tree, std::vector<HwBox>& out) {
     out.clear();
     if (tree.nodes.empty() || tree.rootLevel < 3)
         return;
-    collectCoarse(tree, 0, tree.rootLevel, ivec3{}, out);
-    std::sort(out.begin(), out.end(), [](const HwBox& a, const HwBox& b) {
-        if (a.e != b.e)
-            return a.e < b.e;
-        if (a.min.z != b.min.z)
-            return a.min.z < b.min.z;
-        if (a.min.y != b.min.y)
-            return a.min.y < b.min.y;
-        return a.min.x < b.min.x;
-    });
+    collectCoarse(tree, 0, tree.rootLevel, ivec3{}, 3, out);
+    sortCoarse(out);
 }
 
 void hwAllFineBoxes(TreeView tree, std::vector<HwBox>& out) {

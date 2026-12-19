@@ -110,15 +110,20 @@ As built (M11, src/voxel/hw_boxes.hpp, src/render/hw_scene.hpp, shaders/common/h
 `TV_HW_RT`. The world is cut into boxes: every non-empty L2 node (16³, "walk" boxes) and,
 for LOD, every non-empty group or node larger than 16 below the root ("cell" boxes, because a
 LOD leaf can be larger than an L2 node and cover empty space). One BLAS of AABBs per chunk
-(L4, 256³; rebuilt when an edit changes the chunk), one BLAS for the cell boxes, and a
-TLAS per frame with the chunks, the cell boxes (masked off while LOD is off) and one
+(L4, 256³; rebuilt when an edit changes the chunk), one BLAS for the cell boxes (cached per
+chunk plus the few larger than a chunk; rebuilt when they change), and a TLAS per frame
+(built into per-slot storage) with the chunks, the cell boxes (masked off while LOD is off) and one
 instance per active object. For each candidate box the ray query loop runs the compute DDA
 restricted to that box (`tvTraceRayBox`, mirrored on the CPU by `voxel::raycastInBox`), or the
 object's own DDA, and keeps the nearest hit with an order-independent rule. Results equal the
 compute backend except where a ray grazes a cell edge or corner (a walk that starts at a box
 face can round into the neighbouring cell); `--verify` checks the hw frame against the CPU
 with the same grazing rules, and `--backend-check` compares the two backends. Water stays a
-DDA after the query. `--backend compute|hw|auto` (default compute; F9 toggles).
+DDA after the query. `--backend compute|hw|auto` (default compute; F9 toggles). The box sets
+are only kept up to date while the hw backend is in use (a switch rebuilds them once); a tree
+of root level < 2 cannot be cut into boxes and renders with compute. Check runs that ask for
+hw fail unless the hw path ran (`--hw-expect coarse,objects` also requires hits on cell boxes
+or objects) and exit 77 (skipped) when the device has no ray queries.
 
 ### 3.2 Frame graph (per frame)
 
@@ -353,8 +358,11 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   closes gaps to the contact surface.
 - Hardware RT (M11): a per-frame BLAS rebuild budget with the compute walk as fallback for
   chunks not yet rebuilt; device-local prim and AABB buffers (they are host-visible now);
-  TLAS update/refit instead of a rebuild per frame; choosing `auto` as the default once the
-  benchmark shows the hw backend faster on real GPUs.
+  TLAS update/refit instead of a rebuild per frame (per-slot TLAS storage is already reused);
+  a persistent prims buffer with per-chunk ranges instead of a full repack per change; move
+  the in-place TLAS build from hw_scene.cpp into accel.cpp; skip fine boxes under cells that
+  are always coarse LOD leaves (they are walked and miss); choosing `auto` as the default once
+  the benchmark shows the hw backend faster on real GPUs.
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
   reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)

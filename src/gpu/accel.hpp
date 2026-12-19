@@ -5,9 +5,10 @@
 //
 // All builds are recorded into a caller's command buffer (device builds, never host builds),
 // flags PREFER_FAST_TRACE, mode BUILD (no updates, no compaction). Every structure owns one
-// GpuOnly buffer (ACCELERATION_STRUCTURE_STORAGE | SHADER_DEVICE_ADDRESS) of exactly the size
-// vkGetAccelerationStructureBuildSizesKHR asks for. A build also needs a scratch buffer
-// (STORAGE_BUFFER | SHADER_DEVICE_ADDRESS, GpuOnly, base address aligned to
+// GpuOnly buffer (ACCELERATION_STRUCTURE_STORAGE | SHADER_DEVICE_ADDRESS, the latter added by
+// createBuffer) of exactly the size vkGetAccelerationStructureBuildSizesKHR asks for. A build also
+// needs a scratch buffer (STORAGE_BUFFER usage; createBuffer adds SHADER_DEVICE_ADDRESS, which the
+// scratch address needs; GpuOnly, base address aligned to
 // minAccelerationStructureScratchOffsetAlignment: allocate with that much slack and align the
 // address up) that must live until the build has executed: the helpers return it in
 // `scratch`, and the caller destroys it through the DeletionQueue (as for every buffer the
@@ -19,8 +20,11 @@
 //     geometry, VK_GEOMETRY_TYPE_AABBS_KHR, flag OPAQUE is NOT set (candidates are reported
 //     to the ray query loop as AABB candidates; the shader generates the hits). count >= 1.
 //   TLAS: `instances` is the device address of `count` VkAccelerationStructureInstanceKHR
-//     (64 bytes each, 16-aligned) in such a buffer; count may be 0 (an empty TLAS is valid:
-//     every ray misses).
+//     (64 bytes each, 16-aligned) in such a buffer. It must be a valid (nonzero) address even when
+//     count == 0: the empty TLAS is valid (every ray misses), but its input address is still read.
+//     buildTlas fatals on a zero address. count may be 0.
+// Limits: count must not exceed maxPrimitiveCount (BLAS) or maxInstanceCount (TLAS) of
+// VkPhysicalDeviceAccelerationStructurePropertiesKHR, exposed by Context; the builds fatal otherwise.
 // Barriers: recordAccelBuildBarrier(cmd) records one memory barrier from
 // ACCELERATION_STRUCTURE_BUILD (write) to ACCELERATION_STRUCTURE_BUILD (read) |
 // COMPUTE_SHADER (read) (synchronization2), so BLAS builds are visible to a TLAS build later in

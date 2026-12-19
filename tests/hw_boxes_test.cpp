@@ -3,14 +3,18 @@
 // brute-force definition, and the World's chunk bookkeeping (CommitResult::chunksChanged and the
 // fine boxes of a chunk of view()).
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/math.hpp"
@@ -29,11 +33,15 @@ using tv::ivec3;
 using tv::vec3;
 using tv::voxel::buildLod;
 using tv::voxel::CommitOptions;
+using tv::voxel::CommitResult;
 using tv::voxel::hwAllFineBoxes;
 using tv::voxel::hwBetter;
+using tv::voxel::hwChunkCoarseBoxes;
 using tv::voxel::hwCoarseBoxes;
 using tv::voxel::hwFineBoxes;
 using tv::voxel::HwBox;
+using tv::voxel::hwTopCoarseBoxes;
+using tv::voxel::kChunkSize;
 using tv::voxel::kHwBoxCell;
 using tv::voxel::kHwBoxWalk;
 using tv::voxel::LodData;
@@ -328,6 +336,157 @@ void tallyRay(Tally& tl, const Ray& ray, const RayHit& a, const RayHit& b, const
     }
 }
 
+// Chunk corners of a tree of the given extent: every multiple of kChunkSize inside it. A tree
+// of extent <= kChunkSize is one chunk at 0 (hw_boxes.hpp).
+std::vector<ivec3> chunkCorners(int32_t extent) {
+    std::vector<ivec3> out;
+    const int32_t n = std::max<int32_t>(1, extent / kChunkSize);
+    for (int32_t z = 0; z < n; ++z)
+        for (int32_t y = 0; y < n; ++y)
+            for (int32_t x = 0; x < n; ++x)
+                out.push_back(ivec3{x * kChunkSize, y * kChunkSize, z * kChunkSize});
+    return out;
+}
+
+// Sort orders: chunk corners by z, y, x; fine boxes by min z, y, x; coarse boxes by e, then
+// min z, y, x (hw_boxes.hpp).
+bool zyxBefore(ivec3 p, ivec3 q) {
+    if (p.z != q.z)
+        return p.z < q.z;
+    if (p.y != q.y)
+        return p.y < q.y;
+    return p.x < q.x;
+}
+bool fineBefore(const HwBox& a, const HwBox& b) { return zyxBefore(a.min, b.min); }
+bool coarseBefore(const HwBox& a, const HwBox& b) {
+    if (a.e != b.e)
+        return a.e < b.e;
+    return zyxBefore(a.min, b.min);
+}
+std::vector<ivec3> zyxSorted(std::vector<ivec3> v) {
+    std::sort(v.begin(), v.end(), zyxBefore);
+    return v;
+}
+
+// The chunk split of a tree (hw_boxes.hpp): the coarse boxes of every chunk plus the top's,
+// sorted, equal hwCoarseBoxes; chunk boxes lie inside their chunk; top boxes have e >= 9.
+// Returns the number of coarse boxes.
+size_t checkCoarseSplit(TreeView tree) {
+    std::vector<HwBox> whole;
+    hwCoarseBoxes(tree, whole);
+    std::vector<HwBox> split;
+    std::vector<HwBox> part;
+    for (const ivec3 m : chunkCorners(tree.extent())) {
+        hwChunkCoarseBoxes(tree, m, part);
+        for (const HwBox& b : part) {
+            const int32_t s = b.size();
+            TV_CHECK(b.min.x >= m.x && b.min.y >= m.y && b.min.z >= m.z);
+            TV_CHECK(b.min.x + s <= m.x + kChunkSize && b.min.y + s <= m.y + kChunkSize &&
+                     b.min.z + s <= m.z + kChunkSize);
+            TV_CHECK(b.e <= 8 && b.kind == kHwBoxCell);
+        }
+        split.insert(split.end(), part.begin(), part.end());
+    }
+    hwTopCoarseBoxes(tree, part);
+    for (const HwBox& b : part)
+        TV_CHECK(b.e >= 9 && b.kind == kHwBoxCell);
+    split.insert(split.end(), part.begin(), part.end());
+    std::sort(split.begin(), split.end(), coarseBefore);
+    TV_CHECK(split == whole);
+    return whole.size();
+}
+
+// A rootLevel-5 scene (4 x 4 x 4 chunks) with content in several chunks: random voxels, a
+// floor patch and a block across chunk faces (the corner of eight chunks) and a sphere.
+Scene chunkedScene(uint32_t seed) {
+    Scene s(5);
+    Rng rng(seed);
+    const int32_t n = s.tree.extent();
+    for (int i = 0; i < 150; ++i) {
+        const ivec3 p{rng.range(0, n - 1), rng.range(0, n - 1), rng.range(0, n - 1)};
+        s.tree.set(p, rng.attr());
+        s.targets.push_back(vec3{float(p.x) + 0.5f, float(p.y) + 0.5f, float(p.z) + 0.5f});
+    }
+    // The floor patch and the block are solid: many aim targets inside them.
+    s.tree.fillBox(ivec3{520, 0, 520}, ivec3{712, 20, 712}, VoxelAttr{3, 0x1234});
+    for (int i = 0; i < 40; ++i)
+        s.targets.push_back(vec3{rng.uniform(520.0f, 712.0f), rng.uniform(0.0f, 20.0f),
+                                 rng.uniform(520.0f, 712.0f)});
+    s.tree.fillBox(ivec3{230, 230, 230}, ivec3{270, 270, 270}, VoxelAttr{4, 0x5555});
+    for (int i = 0; i < 40; ++i)
+        s.targets.push_back(vec3{rng.uniform(230.0f, 270.0f), rng.uniform(230.0f, 270.0f),
+                                 rng.uniform(230.0f, 270.0f)});
+    s.tree.fillSphere(vec3{700.0f, 300.0f, 600.0f}, 24.0f, rng.attr());
+    s.targets.push_back(vec3{700.0f, 300.0f, 600.0f});
+    return s;
+}
+
+// The coarse-box bookkeeping an incremental consumer keeps (hw_boxes.hpp): the fine and
+// coarse boxes of every chunk, and the top boxes. A commit's chunksChanged updates the chunks
+// it lists; the top boxes are recomputed on every commit.
+class BoxConsumer {
+public:
+    // Builds every chunk and the top (the first state, or a full rebuild).
+    void applyAll(TreeView tree) {
+        for (const ivec3 m : chunkCorners(tree.extent()))
+            update(tree, m);
+        hwTopCoarseBoxes(tree, m_top);
+    }
+    // One commit: the chunks it changed, then the top.
+    void apply(TreeView tree, const std::vector<ivec3>& changed) {
+        for (const ivec3 m : changed)
+            update(tree, m);
+        hwTopCoarseBoxes(tree, m_top);
+    }
+    // Compares with a fresh full rebuild: every chunk's boxes, the top, and the unions.
+    void check(TreeView tree) const {
+        std::vector<HwBox> fine;
+        std::vector<HwBox> coarse;
+        for (const ivec3 m : chunkCorners(tree.extent())) {
+            std::vector<HwBox> wantFine;
+            std::vector<HwBox> wantCoarse;
+            hwFineBoxes(tree, m, wantFine);
+            hwChunkCoarseBoxes(tree, m, wantCoarse);
+            const auto it = m_chunks.find(keyOf(m));
+            TV_CHECK(it != m_chunks.end());
+            if (it == m_chunks.end())
+                continue;
+            TV_CHECK(it->second.fine == wantFine);
+            TV_CHECK(it->second.coarse == wantCoarse);
+            fine.insert(fine.end(), it->second.fine.begin(), it->second.fine.end());
+            coarse.insert(coarse.end(), it->second.coarse.begin(), it->second.coarse.end());
+        }
+        std::vector<HwBox> wantTop;
+        hwTopCoarseBoxes(tree, wantTop);
+        TV_CHECK(m_top == wantTop);
+        coarse.insert(coarse.end(), m_top.begin(), m_top.end());
+
+        std::vector<HwBox> wantFine;
+        std::vector<HwBox> wantCoarse;
+        hwAllFineBoxes(tree, wantFine);
+        hwCoarseBoxes(tree, wantCoarse);
+        std::sort(fine.begin(), fine.end(), fineBefore);
+        std::sort(coarse.begin(), coarse.end(), coarseBefore);
+        TV_CHECK(fine == wantFine);
+        TV_CHECK(coarse == wantCoarse);
+    }
+
+private:
+    struct Boxes {
+        std::vector<HwBox> fine;
+        std::vector<HwBox> coarse;
+    };
+    static std::array<int32_t, 3> keyOf(ivec3 m) { return {m.x, m.y, m.z}; }
+    void update(TreeView tree, ivec3 m) {
+        Boxes& b = m_chunks[keyOf(m)];
+        hwFineBoxes(tree, m, b.fine);
+        hwChunkCoarseBoxes(tree, m, b.coarse);
+    }
+
+    std::map<std::array<int32_t, 3>, Boxes> m_chunks;
+    std::vector<HwBox> m_top;
+};
+
 } // namespace
 
 TV_TEST(HwBoxPackRoundTrip) {
@@ -338,6 +497,12 @@ TV_TEST(HwBoxPackRoundTrip) {
         HwBox{ivec3{16, 32, 48}, 6, kHwBoxCell},
         HwBox{ivec3{1, 2, 3}, 5, kHwBoxWalk},
         HwBox{ivec3{40000, 7, 60000}, 13, kHwBoxWalk},
+        // Extremes: the largest 16-aligned and 256-aligned min components, and e = 15 at the
+        // middle of the 16-bit range.
+        HwBox{ivec3{65520, 65520, 65520}, 4, kHwBoxWalk},
+        HwBox{ivec3{65280, 256, 65280}, 8, kHwBoxCell},
+        HwBox{ivec3{32768, 0, 32768}, 15, kHwBoxCell},
+        HwBox{ivec3{0, 32768, 0}, 15, kHwBoxWalk},
     };
     for (const HwBox& box : cases) {
         uint32_t w[2] = {};
@@ -572,4 +737,179 @@ TV_TEST(HwWorldChunksChangedAndChunkFineBoxes) {
     TV_CHECK(allWorld == allRef);
     TV_CHECK(coarseWorld == coarseRef);
     TV_CHECK(!allWorld.empty());
+}
+
+TV_TEST(HwCoarseSplitMatchesWhole) {
+    // For several trees (one-chunk trees, a rootLevel-5 tree and a world of the same content):
+    // the chunks' coarse boxes plus the top's, sorted, are hwCoarseBoxes.
+    const Scene chunked = chunkedScene(0xC5A1);
+    const Scene sparse = sparseScene(4, 0xC5A2, 400, 3);
+    const Scene terrain = terrainScene(4);
+    const Scene single = singleVoxelScene(5);
+    const Scene empty = emptyScene(5);
+    size_t boxes = 0;
+    boxes += checkCoarseSplit(chunked.tree);
+    boxes += checkCoarseSplit(sparse.tree);
+    boxes += checkCoarseSplit(terrain.tree);
+    boxes += checkCoarseSplit(single.tree);
+    boxes += checkCoarseSplit(empty.tree);
+    const World world = World::fromTree(chunked.tree, std::span<const LodMaterial>{}, 1);
+    boxes += checkCoarseSplit(world.view());
+    std::vector<HwBox> fromWorld;
+    std::vector<HwBox> fromTree;
+    hwCoarseBoxes(world.view(), fromWorld);
+    hwCoarseBoxes(chunked.tree, fromTree);
+    TV_CHECK(fromWorld == fromTree);
+    std::vector<HwBox> top;
+    hwTopCoarseBoxes(chunked.tree, top);
+    std::printf("    coarse split: %zu boxes in total, %zu top boxes in the chunked tree\n", boxes,
+                top.size());
+    TV_CHECK(!top.empty()); // the block and the sphere reach levels >= 5 (e >= 9)
+    TV_CHECK(!fromTree.empty());
+}
+
+TV_TEST(HwWorldDecompositionAgreesWithRaycast) {
+    // A rootLevel-5 world (chunks with content, LOD on and off): raycastBoxes over the fine
+    // boxes of every chunk and hwCoarseBoxes agrees with raycast() on the world's view.
+    const Scene s = chunkedScene(0xB0B0);
+    const World world = World::fromTree(s.tree, std::span<const LodMaterial>{}, 1);
+    const TreeView view = world.view();
+    std::vector<HwBox> fine;
+    std::vector<HwBox> chunkFine;
+    for (const ivec3 m : chunkCorners(view.extent())) {
+        hwFineBoxes(view, m, chunkFine);
+        fine.insert(fine.end(), chunkFine.begin(), chunkFine.end());
+    }
+    std::sort(fine.begin(), fine.end(), fineBefore);
+    std::vector<HwBox> allFine;
+    std::vector<HwBox> coarse;
+    hwAllFineBoxes(view, allFine);
+    hwCoarseBoxes(view, coarse);
+    TV_CHECK(fine == allFine);
+    TV_CHECK(!fine.empty());
+
+    const float n = static_cast<float>(view.extent());
+    Tally tl;
+    const std::vector<LodConfig> configs = lodConfigs(n);
+    for (size_t c = 0; c < configs.size(); ++c) {
+        const LodConfig& cfg = configs[c];
+        const LodView lodView{world.lodNodes(), cfg.camera, cfg.scale, world.lodRecords()};
+        const LodView* lod = cfg.on ? &lodView : nullptr;
+        Rng rng(0xB100 + uint32_t(c));
+        for (int i = 0; i < 750; ++i) {
+            const Ray ray = randomRayFor(rng, s);
+            const float tMax = randomTMax(rng, n);
+            const RayHit a = raycast(view, ray, tMax, lod);
+            const RayHit b = raycastBoxes(view, fine, coarse, ray, tMax, lod);
+            tallyRay(tl, ray, a, b, "world");
+        }
+    }
+    std::printf("    [world256] %d rays, %d hits (%d on LOD cells): %d exact, %d close-t, "
+                "%d grazing (%.3f%%), %d bad\n",
+                tl.rays, tl.hits, tl.lodHits, tl.exact, tl.closeT, tl.grazing,
+                100.0 * tl.grazing / std::max(1, tl.rays), tl.bad);
+    if (!tl.firstBad.empty())
+        std::printf("      first bad: %s\n", tl.firstBad.c_str());
+    TV_CHECK_EQ(tl.bad, 0);
+    TV_CHECK(tl.grazing * 200 <= tl.rays); // at most 0.5% grazing cases
+    TV_CHECK(tl.hits > tl.rays / 10);
+    TV_CHECK(tl.lodHits > 0);
+}
+
+TV_TEST(HwIncrementalChunksChanged) {
+    // A consumer that updates only the chunks in CommitResult::chunksChanged (and the top)
+    // matches a fresh full rebuild after every commit, through a sequence of edits.
+    World world(5, std::span<const LodMaterial>{}, 1);
+    CommitOptions wait;
+    wait.wait = true;
+    const VoxelAttr a{1, 0x2222};
+    const VoxelAttr b{2, 0x3333};
+    auto corner = [](int32_t x, int32_t y, int32_t z) {
+        return ivec3{x * kChunkSize, y * kChunkSize, z * kChunkSize};
+    };
+    BoxConsumer consumer;
+    auto sync = [&](const CommitResult& r, std::vector<ivec3> want, const char* step) {
+        TV_CHECK(r.chunksChanged == zyxSorted(want));
+        consumer.apply(world.view(), r.chunksChanged);
+        consumer.check(world.view());
+        std::printf("    [%s] chunks changed: %zu\n", step, r.chunksChanged.size());
+    };
+
+    // Step 0: three chunks, the first state.
+    world.set(ivec3{10, 10, 10}, a);
+    world.set(ivec3{300, 600, 800}, a);
+    world.fillBox(ivec3{700, 40, 30}, ivec3{760, 80, 90}, b);
+    CommitResult r = world.commit(wait);
+    TV_CHECK(r.chunksChanged == zyxSorted({corner(0, 0, 0), corner(2, 0, 0), corner(1, 2, 3)}));
+    consumer.applyAll(world.view());
+    consumer.check(world.view());
+
+    // Step 1: several edits to one chunk in one commit, and one edit in another chunk.
+    for (int32_t i = 0; i < 5; ++i)
+        world.set(ivec3{1000 + i, 1020, 1000}, a); // chunk (3, 3, 3)
+    world.set(ivec3{300, 601, 800}, b);            // chunk (1, 2, 3), already non-empty
+    r = world.commit(wait);
+    sync(r, {corner(3, 3, 3), corner(1, 2, 3)}, "several edits");
+
+    // Step 2: a chunk emptied by its last voxel's erase.
+    world.erase(ivec3{10, 10, 10});
+    r = world.commit(wait);
+    sync(r, {corner(0, 0, 0)}, "emptied chunk");
+
+    // Step 3: a chunk filled from empty, and a chunk filled across its face from empty.
+    world.fillSphere(vec3{100.0f, 800.0f, 100.0f}, 20.0f, a); // chunk (0, 3, 0)
+    world.set(ivec3{256, 10, 10}, a);                         // chunk (1, 0, 0)
+    r = world.commit(wait);
+    sync(r, {corner(0, 3, 0), corner(1, 0, 0)}, "filled chunks");
+
+    // Step 4: an edit next to a chunk face. Only its own chunk is listed; the neighbour is
+    // LOD-dirty and its boxes do not change.
+    world.set(ivec3{255, 10, 10}, b); // chunk (0, 0, 0), neighbour (1, 0, 0)
+    r = world.commit(wait);
+    sync(r, {corner(0, 0, 0)}, "face neighbour");
+
+    // Step 5: setMaterials rebuilds the LOD only: no voxel changed, so nothing is listed.
+    LodMaterial materials[2]{};
+    world.setMaterials(materials);
+    r = world.commit(wait);
+    sync(r, {}, "setMaterials");
+
+    // Step 6: lazy commits (no wait): the chunk is listed by the commit that integrates it;
+    // the consumer stays consistent with the committed view at every commit.
+    world.set(ivec3{600, 600, 600}, a); // chunk (2, 2, 2)
+    CommitOptions lazy;
+    std::vector<ivec3> seen;
+    for (int k = 0; k < 500 && (k == 0 || world.dirty()); ++k) {
+        r = world.commit(lazy);
+        seen.insert(seen.end(), r.chunksChanged.begin(), r.chunksChanged.end());
+        consumer.apply(world.view(), r.chunksChanged);
+        consumer.check(world.view());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TV_CHECK(!world.dirty());
+    TV_CHECK(zyxSorted(seen) == zyxSorted({corner(2, 2, 2)}));
+
+    // Step 7: an edit across two chunk faces (two chunks) and a sphere in one more chunk.
+    world.fillBox(ivec3{250, 20, 20}, ivec3{262, 30, 30}, b); // chunks (0, 0, 0) and (1, 0, 0)
+    world.fillSphere(vec3{100.0f, 700.0f, 100.0f}, 10.0f, a); // chunk (0, 2, 0)
+    r = world.commit(wait);
+    sync(r, {corner(0, 0, 0), corner(1, 0, 0), corner(0, 2, 0)}, "two faces and a sphere");
+
+    // Step 8: nothing edited.
+    r = world.commit(wait);
+    sync(r, {}, "no edits");
+
+    // Step 9: erase the whole world: every non-empty chunk is listed, then the top is empty.
+    std::vector<ivec3> nonEmpty;
+    for (const ivec3 m : chunkCorners(world.view().extent()))
+        if (world.view().nodeAt(m, tv::voxel::kChunkLevel))
+            nonEmpty.push_back(m);
+    world.eraseBox(ivec3{0, 0, 0}, ivec3{world.extent(), world.extent(), world.extent()});
+    r = world.commit(wait);
+    sync(r, nonEmpty, "erase all");
+    std::vector<HwBox> top;
+    hwTopCoarseBoxes(world.view(), top);
+    TV_CHECK(top.empty());
+    TV_CHECK(world.chunkCount() == 0);
+    TV_CHECK(!nonEmpty.empty());
 }

@@ -33,8 +33,10 @@
 // raycast() and raycastReference() may (raycast.hpp). Empty-box and out-of-range rays give the
 // same misses. The candidate set is pruned by the TLAS cull mask and the ray's tMax (tMaxQ).
 //
-// Non-finite origin/dir, a zero direction or a NaN tMax: the same miss tvTraceRay returns
-// (steps 0), no query. tMax = +inf is traced, with TV_FAR as the query's tMax.
+// Non-finite origin/dir, a zero direction, or a tMax that is NaN or negative (-inf included):
+// the same miss tvTraceRay returns (steps 0), no query. rayQueryInitializeEXT needs Tmax >= Tmin
+// (= 0 here), so a negative tMax must never reach it. tMax = +inf is traced, with TV_FAR as the
+// query's tMax.
 #ifndef TV_HW_TRAVERSE_GLSL
 #define TV_HW_TRAVERSE_GLSL
 
@@ -82,9 +84,10 @@ TvSceneHit tvTraceSceneObjectsHw(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, ui
 
     // Miss cases of tvTraceRay (non-finite, zero direction): no query. tvTraceRay returns
     // immediately for these (steps 0).
-    // tMax = +inf is a valid input (query tMax TV_FAR); a NaN tMax is rejected by tvTraceRay too.
+    // tMax = +inf is a valid input (query tMax TV_FAR). tMax >= 0.0 is false for NaN and for any
+    // negative tMax (-inf included); those take the same miss, since a query needs Tmax >= Tmin.
     bool nonZero = false;
-    bool finite = tMax == tMax;
+    bool finite = tMax >= 0.0;
     for (int a = 0; a < 3; ++a) {
         if (!tvIsFinite(origin[a]) || !tvIsFinite(dir[a])) {
             finite = false;
@@ -141,10 +144,11 @@ TvSceneHit tvTraceSceneObjectsHw(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, ui
                 s.worldNormal = tvXformVector(inst.objectToWorld, vec3(oh.normal));
                 s.localOrigin = oL;
                 s.localDir = dL;
-                rayQueryGenerateIntersectionEXT(q, oh.t);
+                // stopAtFirst: the query is abandoned, so no committed intersection is needed.
                 if (stopAtFirst) {
                     break;
                 }
+                rayQueryGenerateIntersectionEXT(q, oh.t);
             }
         } else {
             // World box: unpack HwBox (hw_boxes.hpp Packing).
@@ -160,10 +164,11 @@ TvSceneHit tvTraceSceneObjectsHw(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, ui
                 s.worldNormal = vec3(h.normal);
                 s.localOrigin = origin;
                 s.localDir = dir;
-                rayQueryGenerateIntersectionEXT(q, h.t);
+                // stopAtFirst: the query is abandoned, so no committed intersection is needed.
                 if (stopAtFirst) {
                     break;
                 }
+                rayQueryGenerateIntersectionEXT(q, h.t);
             }
         }
     }

@@ -6,15 +6,19 @@
 // Contents (voxel/hw_boxes.hpp has the box rules):
 //   One BLAS per non-empty chunk: its fine boxes (hwFineBoxes), AABB = the box inflated by
 //     kHwBoxInflate on every side (the HW box test only culls; the shader computes exact hits).
-//   One coarse BLAS: all coarse boxes (hwCoarseBoxes), inflated the same way. None when there
-//     are no coarse boxes.
+//   One coarse BLAS over the coarse input: every chunk's coarse boxes (hwChunkCoarseBoxes, in
+//     chunk order), then the top coarse boxes (hwTopCoarseBoxes), each inflated the same way.
+//     None when there are no coarse boxes.
 //   One unit BLAS: a single AABB [0, 1]^3, shared by the object instances.
 //   Prims: one Upload-memory buffer of GpuHwPrim (uvec2, HwBox::pack) holding the boxes of every
-//     world BLAS back to back, in the same order as that BLAS's AABBs (primitive index p of a
-//     BLAS whose boxes start at offset o is prims[o + p]). Rewritten whole (a new buffer; the old
-//     one released through the DeletionQueue) whenever any world BLAS changes.
-//   TLAS (one per frame slot, rebuilt every frame by buildFrame):
-//     each chunk BLAS: identity transform, mask kHwMaskFine, instanceCustomIndex = its prims
+//     world BLAS back to back, then the coarse input, in the same order as that BLAS's AABBs
+//     (primitive index p of a BLAS whose boxes start at offset o is prims[o + p]). Rewritten
+//     whole (a new buffer; the old one released through the DeletionQueue) whenever a world
+//     BLAS or the coarse input changes.
+//   TLAS (one per frame slot, rebuilt every frame by buildFrame): the slot keeps its TLAS
+//     storage, build scratch and instance buffer, sized by an instance capacity; they are
+//     reallocated (old ones through the DeletionQueue) only when the instance count exceeds it.
+//     Each chunk BLAS: identity transform, mask kHwMaskFine, instanceCustomIndex = its prims
 //       offset, instanceShaderBindingTableRecordOffset = kHwKindWalk;
 //     the coarse BLAS: identity, mask kHwMaskCoarse, custom index = its offset, SBT offset
 //       kHwKindCell;
@@ -24,18 +28,20 @@
 //       kHwKindObject.
 //     Instance flags: TRIANGLE_FACING_CULL_DISABLE (irrelevant for AABBs; no FORCE_OPAQUE).
 // Offsets and slots must be < 2^24 (custom index bits); more is fatal.
+// A tree with rootLevel < 2 cannot be decomposed (no level-2 node, so no fine boxes):
+// decomposable() is false and the renderer uses the compute backend.
 //
 // Updates:
 //   rebuildAll(tree): the scene was uploaded whole (GpuVoxelScene::upload): every chunk's
-//     fine boxes and the coarse boxes are recomputed on the CPU now; the BLAS builds are
-//     recorded by the next buildFrame.
+//     fine and coarse boxes and the top coarse boxes are recomputed on the CPU now; the BLAS
+//     builds are recorded by the next buildFrame.
 //   chunksChanged(tree, chunks): after World::commit (CommitResult::chunksChanged, non-empty):
-//     those chunks' fine boxes and the coarse boxes are recomputed now; a chunk that became
-//     empty loses its BLAS; the builds are recorded by the next buildFrame.
+//     those chunks' fine and coarse boxes and the top coarse boxes are recomputed now; a chunk
+//     that became empty loses its BLAS; the builds are recorded by the next buildFrame.
 //   buildFrame(cmd, slot, objects, frame): records, into the frame's command buffer before any
 //     pass that traces: the pending BLAS builds, recordAccelBuildBarrier, the slot's TLAS build
-//     (from the slot's Upload instance buffer, grown as needed), recordAccelBuildBarrier.
-//     Replaced structures and buffers (old BLASes, the slot's previous TLAS, scratch and input
+//     (into the slot's kept TLAS), recordAccelBuildBarrier.
+//     Replaced structures and buffers (old BLASes, a grown slot's TLAS, scratch and instance
 //     buffers) go to the DeletionQueue at `frame` (the last frame that may read them).
 //   All BLAS work is done in the frame it is requested (no per-frame budget yet: PLAN.md
 //   deferred list). CPU box generation runs on the calling thread.
@@ -73,7 +79,9 @@ struct HwSceneStats {
     uint32_t instances = 0;        // in the last TLAS
     uint32_t blasBuiltLastFrame = 0;
     double cpuBoxMs = 0.0;         // CPU box generation time of the last rebuildAll/chunksChanged
-    uint64_t bytes = 0;            // acceleration structure storage (BLASes + TLASes)
+    // Device memory the scene holds: BLASes and TLASes with their AABB, instance, prims and
+    // TLAS scratch buffers (the capacity kept per slot counts, not just the live instances).
+    uint64_t bytes = 0;
 };
 
 class HwScene {
@@ -92,6 +100,9 @@ public:
     VkDeviceAddress tlas(uint32_t slot) const;
     VkDeviceAddress prims() const; // GpuHwPrim[]; a valid 16-byte buffer even when empty
     bool hasCoarse() const;
+    // False until a tree with rootLevel >= 2 was given (rebuildAll / chunksChanged): the
+    // hardware backend needs the fine boxes this scene is built from.
+    bool decomposable() const;
     const HwSceneStats& stats() const { return m_stats; }
 
 private:

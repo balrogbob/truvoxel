@@ -347,6 +347,7 @@ private:
     PipelineHandle m_cacheRefreshHw = kInvalidPipeline;
     std::unique_ptr<HwScene> m_hwScene; // null when the Context has no ray tracing
     bool m_warnedHwUnavailable = false;
+    bool m_warnedHwDecompose = false; // the scene's tree cannot be decomposed (rootLevel < 2)
     Buffer m_history[2];           // GpuHistory per pixel, GpuOnly, STORAGE | TRANSFER_SRC
     Buffer m_visHistory[2];        // VisibilityTexel per pixel
     Buffer m_taaHistory[2];        // uvec2 per pixel

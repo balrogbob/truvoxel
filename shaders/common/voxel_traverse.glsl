@@ -268,6 +268,12 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                     size = sc;
                     break;
                 }
+                // Cell kind: a solid voxel is a hit only when the box is the voxel itself (boxSize 1).
+                // The CPU (raycast.cpp, kHwBoxCell) also tests st.cellMin == boxMin. That check is
+                // implied on the shader side: the descent only reaches a cell whose size == boxSize
+                // (the group, child and empty-stop checks above enforce it), and it contains the
+                // entry voxel, which lies inside the box. Cells are aligned to their size, so that
+                // cell is exactly [boxMin, boxMin + boxSize).
                 if (cellKind && boxSize != 1) {
                     return r;
                 }

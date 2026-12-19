@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 #include "gpu/vk.hpp"
 
@@ -61,6 +62,14 @@ public:
     // VkPhysicalDeviceAccelerationStructurePropertiesKHR::minAccelerationStructureScratchOffsetAlignment
     // (0 when not enabled).
     uint32_t accelScratchAlignment() const { return m_accelScratchAlignment; }
+    // VkPhysicalDeviceAccelerationStructurePropertiesKHR::maxPrimitiveCount / maxInstanceCount
+    // (0 when not enabled). buildBlasAabbs / buildTlas check their counts against these.
+    uint64_t accelMaxPrimitiveCount() const { return m_accelMaxPrimitiveCount; }
+    uint64_t accelMaxInstanceCount() const { return m_accelMaxInstanceCount; }
+    // Why rayTracingEnabled() is false when it was requested or supported ("" otherwise, e.g.
+    // while enabled). Also set when vkCreateDevice refused the RT extensions and the context was
+    // recreated without them.
+    const std::string& rayTracingDisabledReason() const { return m_rayTracingDisabledReason; }
 
     void waitIdle() const;
 
@@ -98,7 +107,10 @@ private:
     VkPhysicalDeviceProperties m_properties{};
     bool m_rayTracingSupported = false;
     bool m_rayTracingEnabled = false;
+    std::string m_rayTracingDisabledReason;
     uint32_t m_accelScratchAlignment = 0;
+    uint64_t m_accelMaxPrimitiveCount = 0;
+    uint64_t m_accelMaxInstanceCount = 0;
     bool m_validationActive = false;
     bool m_debugUtils = false;
     uint32_t m_timestampValidBits = 0;

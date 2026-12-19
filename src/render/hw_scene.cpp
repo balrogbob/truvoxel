@@ -12,6 +12,7 @@
 #include "gpu/accel.hpp"
 #include "gpu/context.hpp"
 #include "gpu/resources.hpp"
+#include "gpu/vk.hpp"
 #include "render/gpu_types.hpp"
 #include "voxel/world.hpp"
 
@@ -25,20 +26,32 @@ using ChunkKey = std::tuple<int32_t, int32_t, int32_t>;
 
 ChunkKey keyOf(ivec3 min) { return ChunkKey{min.z, min.y, min.x}; }
 
-// One chunk's fine boxes, their AABB input and the BLAS over them.
+// One chunk's boxes: the fine boxes and their AABB input and BLAS, and the chunk's coarse boxes
+// (cached: they are concatenated into the coarse BLAS input, which is rebuilt only when that
+// concatenation changes).
 struct ChunkBlas {
-    std::vector<voxel::HwBox> boxes;
+    std::vector<voxel::HwBox> boxes;  // fine boxes
+    std::vector<voxel::HwBox> coarse; // coarse boxes inside the chunk (hwChunkCoarseBoxes)
     Buffer aabbs;          // VkAabbPositionsKHR[boxes.size()], Upload
     AccelStructure blas;   // empty until the next buildFrame built it
     bool dirty = true;     // the BLAS must be (re)built by the next buildFrame
     uint32_t offset = 0;   // first box in the prims buffer (set when prims are written)
 };
 
+// One frame slot's TLAS. Its storage, build scratch and instance buffer are sized for
+// `capacity` instances and kept for as long as the instance count fits; a slot that grows
+// retires all three.
 struct SlotTlas {
     AccelStructure tlas;
-    Buffer instances;      // VkAccelerationStructureInstanceKHR[capacity], Upload
-    uint32_t capacity = 0; // instances the buffer holds (at least 1)
+    Buffer instances;                   // VkAccelerationStructureInstanceKHR[capacity], Upload
+    Buffer scratch;                     // build scratch sized for `capacity` instances
+    VkDeviceAddress scratchAddress = 0; // scratch.address aligned up
+    uint32_t capacity = 0;              // instances the buffers hold (at least 1 once created)
 };
+
+VkDeviceAddress alignUpAddress(VkDeviceAddress value, VkDeviceSize alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
 
 Buffer createUpload(const Context& context, DeviceAllocator& allocator, VkDeviceSize bytes,
                     VkBufferUsageFlags usage, const char* name) {
@@ -132,10 +145,138 @@ VkAccelerationStructureInstanceKHR identityInstance() {
     return inst;
 }
 
+uint64_t bytesOf(const AccelStructure& accel) { return accel ? accel.buffer.size : 0; }
+uint64_t bytesOf(const Buffer& buffer) { return buffer ? buffer.size : 0; }
+
+// TLAS geometry and build info (BUILD mode, PREFER_FAST_TRACE, as accel.cpp's buildTlas). The
+// slot's TLAS is built with these directly: accel.cpp allocates a new structure per call, and
+// a slot keeps one for its whole life.
+VkAccelerationStructureGeometryKHR tlasGeometry(VkDeviceAddress instances) {
+    VkAccelerationStructureGeometryKHR geometry{};
+    geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    geometry.flags = 0;
+    geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    geometry.geometry.instances.arrayOfPointers = VK_FALSE;
+    geometry.geometry.instances.data.deviceAddress = instances;
+    return geometry;
+}
+
+VkAccelerationStructureBuildGeometryInfoKHR tlasInfo(const VkAccelerationStructureGeometryKHR* geometry) {
+    VkAccelerationStructureBuildGeometryInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    info.geometryCount = 1;
+    info.pGeometries = geometry;
+    return info;
+}
+
+// Creates the storage and scratch of a slot's TLAS for slot.capacity instances (slot.instances
+// must already hold that capacity). Called when the slot grows; the TLAS is then built by
+// recordTlasBuild every frame.
+void createSlotTlas(const Context& context, DeviceAllocator& allocator, SlotTlas& slot) {
+    const VkDevice device = context.device();
+    const VkAccelerationStructureGeometryKHR geometry = tlasGeometry(slot.instances.address);
+    const VkAccelerationStructureBuildGeometryInfoKHR info = tlasInfo(&geometry);
+    const uint32_t maxCount = slot.capacity;
+    VkAccelerationStructureBuildSizesInfoKHR sizes{};
+    sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info,
+                                            &maxCount, &sizes);
+
+    BufferDesc storageDesc{};
+    storageDesc.size = sizes.accelerationStructureSize;
+    storageDesc.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    storageDesc.memory = MemoryUsage::GpuOnly;
+    storageDesc.name = "hw tlas";
+    slot.tlas = AccelStructure{};
+    slot.tlas.buffer = createBuffer(context, allocator, storageDesc);
+
+    VkAccelerationStructureCreateInfoKHR createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    createInfo.buffer = slot.tlas.buffer.handle;
+    createInfo.offset = 0;
+    createInfo.size = sizes.accelerationStructureSize;
+    createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    TV_VK_CHECK(vkCreateAccelerationStructureKHR(device, &createInfo, nullptr, &slot.tlas.handle));
+    context.setDebugName(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, slot.tlas.handle, "hw tlas");
+
+    // Scratch: slack of one alignment unit so the aligned start still has buildScratchSize bytes.
+    const VkDeviceSize alignment = context.accelScratchAlignment() > 0 ? context.accelScratchAlignment() : 1;
+    BufferDesc scratchDesc{};
+    scratchDesc.size = sizes.buildScratchSize + alignment;
+    scratchDesc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    scratchDesc.memory = MemoryUsage::GpuOnly;
+    scratchDesc.name = "hw tlas scratch";
+    slot.scratch = createBuffer(context, allocator, scratchDesc);
+    slot.scratchAddress = alignUpAddress(slot.scratch.address, alignment);
+}
+
+// Records a BUILD of `count` instances (count <= slot.capacity) into the slot's existing TLAS.
+// Re-building into the same structure is valid in BUILD mode; the slot's previous build has
+// completed (see HwScene::buildFrame).
+void recordTlasBuild(VkCommandBuffer cmd, const Context& context, SlotTlas& slot, uint32_t count) {
+    const VkAccelerationStructureGeometryKHR geometry = tlasGeometry(slot.instances.address);
+    VkAccelerationStructureBuildGeometryInfoKHR info = tlasInfo(&geometry);
+    info.dstAccelerationStructure = slot.tlas.handle;
+    info.scratchData.deviceAddress = slot.scratchAddress;
+
+    VkAccelerationStructureBuildRangeInfoKHR range{};
+    range.primitiveCount = count;
+    range.primitiveOffset = 0;
+    range.firstVertex = 0;
+    range.transformOffset = 0;
+    const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+    vkCmdBuildAccelerationStructuresKHR(cmd, 1, &info, &ranges);
+
+    VkAccelerationStructureDeviceAddressInfoKHR addressInfo{};
+    addressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+    addressInfo.accelerationStructure = slot.tlas.handle;
+    slot.tlas.address = vkGetAccelerationStructureDeviceAddressKHR(context.device(), &addressInfo);
+}
+
+// Sets one chunk's boxes now. No fine boxes removes the chunk (its structures are retired by
+// the next buildFrame). Otherwise a changed fine set marks the chunk's BLAS dirty, and the
+// coarse boxes are cached (refreshCoarse concatenates them).
+void setChunk(std::map<ChunkKey, ChunkBlas>& chunks, std::vector<AccelStructure>& retiredAccels,
+              std::vector<Buffer>& retiredBuffers, bool& primsDirty, ChunkKey key,
+              std::vector<voxel::HwBox>&& fine, std::vector<voxel::HwBox>&& coarse) {
+    auto it = chunks.find(key);
+    if (fine.empty()) {
+        if (it == chunks.end()) return;
+        // The structures may still be read by frames in flight: retired by buildFrame.
+        if (it->second.blas) retiredAccels.push_back(it->second.blas);
+        if (it->second.aabbs) retiredBuffers.push_back(it->second.aabbs);
+        chunks.erase(it);
+        primsDirty = true;
+        return;
+    }
+    if (it == chunks.end()) {
+        ChunkBlas& chunk = chunks[key];
+        chunk.boxes = std::move(fine);
+        chunk.coarse = std::move(coarse);
+        chunk.dirty = true;
+        primsDirty = true;
+        return;
+    }
+    ChunkBlas& chunk = it->second;
+    if (chunk.boxes != fine) {
+        chunk.boxes = std::move(fine);
+        chunk.dirty = true;
+        primsDirty = true;
+    }
+    chunk.coarse = std::move(coarse);
+}
+
 } // namespace
 
 struct HwScene::Impl {
+    bool decomposable = false; // the tree last given has rootLevel >= 2 (fine boxes exist)
     std::map<ChunkKey, ChunkBlas> chunks;
+    // The coarse BLAS input: every chunk's coarse boxes (key order), then the top coarse boxes
+    // (hwTopCoarseBoxes). Rebuilt by refreshCoarse; the BLAS is rebuilt only when it changed.
     std::vector<voxel::HwBox> coarse;
     AccelStructure coarseBlas;
     Buffer coarseAabbs;
@@ -176,91 +317,80 @@ HwScene::~HwScene() {
     for (SlotTlas& slot : im.slots) {
         destroyAccel(m_context, m_allocator, slot.tlas);
         destroyBuffer(m_context, m_allocator, slot.instances);
+        destroyBuffer(m_context, m_allocator, slot.scratch);
     }
     for (AccelStructure& accel : im.retiredAccels) destroyAccel(m_context, m_allocator, accel);
     for (Buffer& buffer : im.retiredBuffers) destroyBuffer(m_context, m_allocator, buffer);
 }
 
-// Sets the boxes of one chunk now: an empty set removes the chunk (its structures are retired at
-// the next buildFrame); an unchanged set does nothing; a changed one marks the chunk dirty.
 namespace {
-void setChunkBoxes(std::map<ChunkKey, ChunkBlas>& chunks, std::vector<AccelStructure>& retiredAccels,
-                   std::vector<Buffer>& retiredBuffers, bool& primsDirty, ChunkKey key,
-                   std::vector<voxel::HwBox>&& boxes) {
-    auto it = chunks.find(key);
-    if (boxes.empty()) {
-        if (it == chunks.end()) return;
-        // The structures may still be read by frames in flight: retired by buildFrame.
-        if (it->second.blas) retiredAccels.push_back(it->second.blas);
-        if (it->second.aabbs) retiredBuffers.push_back(it->second.aabbs);
-        chunks.erase(it);
-        primsDirty = true;
-        return;
+// Recomputes the coarse BLAS input from the chunks' cached coarse boxes and, for a decomposable
+// tree, the top coarse boxes (recomputed from the tree now). The coarse BLAS and the prims are
+// marked stale only when the input differs from the last one.
+void refreshCoarse(const std::map<ChunkKey, ChunkBlas>& chunks, bool decomposable, voxel::TreeView tree,
+                   std::vector<voxel::HwBox>& coarse, bool& coarseDirty, bool& primsDirty) {
+    std::vector<voxel::HwBox> next;
+    for (const auto& entry : chunks)
+        next.insert(next.end(), entry.second.coarse.begin(), entry.second.coarse.end());
+    if (decomposable) {
+        std::vector<voxel::HwBox> top;
+        voxel::hwTopCoarseBoxes(tree, top);
+        next.insert(next.end(), top.begin(), top.end());
     }
-    if (it == chunks.end()) {
-        ChunkBlas& chunk = chunks[key];
-        chunk.boxes = std::move(boxes);
-        chunk.dirty = true;
+    if (next != coarse) {
+        coarse = std::move(next);
+        coarseDirty = true;
         primsDirty = true;
-        return;
     }
-    if (it->second.boxes == boxes) return;
-    it->second.boxes = std::move(boxes);
-    it->second.dirty = true;
-    primsDirty = true;
 }
 } // namespace
 
 void HwScene::rebuildAll(voxel::TreeView tree, uint32_t rootLevel) {
     const auto start = std::chrono::steady_clock::now();
     Impl& im = *m_impl;
+    im.decomposable = rootLevel >= 2;
     std::vector<ivec3> mins;
-    collectChunks(tree, rootLevel, mins);
+    if (im.decomposable) collectChunks(tree, rootLevel, mins);
 
     std::set<ChunkKey> present;
     for (ivec3 min : mins) {
-        std::vector<voxel::HwBox> boxes;
-        voxel::hwFineBoxes(tree, min, boxes);
+        std::vector<voxel::HwBox> fine;
+        std::vector<voxel::HwBox> coarse;
+        voxel::hwFineBoxes(tree, min, fine);
+        voxel::hwChunkCoarseBoxes(tree, min, coarse);
         present.insert(keyOf(min));
-        setChunkBoxes(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, keyOf(min),
-                      std::move(boxes));
+        setChunk(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, keyOf(min),
+                 std::move(fine), std::move(coarse));
     }
-    // Chunks that are no longer present (only when a scene is rebuilt over another one).
+    // Chunks that are no longer present (only when a scene is rebuilt over another one, or the
+    // tree cannot be decomposed: then there are none at all).
     std::vector<ChunkKey> gone;
     for (const auto& [key, chunk] : im.chunks)
         if (!present.contains(key)) gone.push_back(key);
     for (ChunkKey key : gone)
-        setChunkBoxes(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, key, {});
+        setChunk(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, key, {}, {});
 
-    std::vector<voxel::HwBox> coarse;
-    voxel::hwCoarseBoxes(tree, coarse);
-    if (coarse != im.coarse) {
-        im.coarse = std::move(coarse);
-        im.coarseDirty = true;
-        im.primsDirty = true;
-    }
+    refreshCoarse(im.chunks, im.decomposable, tree, im.coarse, im.coarseDirty, im.primsDirty);
 
     m_stats.cpuBoxMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
 void HwScene::chunksChanged(voxel::TreeView tree, uint32_t rootLevel, std::span<const ivec3> chunks) {
-    (void)rootLevel; // the chunk list says which chunks to look at
     const auto start = std::chrono::steady_clock::now();
     Impl& im = *m_impl;
+    im.decomposable = rootLevel >= 2;
     for (ivec3 min : chunks) {
-        std::vector<voxel::HwBox> boxes;
-        voxel::hwFineBoxes(tree, min, boxes);
-        setChunkBoxes(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, keyOf(min),
-                      std::move(boxes));
+        std::vector<voxel::HwBox> fine;
+        std::vector<voxel::HwBox> coarse;
+        if (im.decomposable) {
+            voxel::hwFineBoxes(tree, min, fine);
+            voxel::hwChunkCoarseBoxes(tree, min, coarse);
+        }
+        setChunk(im.chunks, im.retiredAccels, im.retiredBuffers, im.primsDirty, keyOf(min),
+                 std::move(fine), std::move(coarse));
     }
-    std::vector<voxel::HwBox> coarse;
-    voxel::hwCoarseBoxes(tree, coarse);
-    if (coarse != im.coarse) {
-        im.coarse = std::move(coarse);
-        im.coarseDirty = true;
-        im.primsDirty = true;
-    }
+    refreshCoarse(im.chunks, im.decomposable, tree, im.coarse, im.coarseDirty, im.primsDirty);
     m_stats.cpuBoxMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
@@ -311,7 +441,7 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
         ++built;
     }
 
-    // Coarse BLAS.
+    // Coarse BLAS: over the concatenated coarse input (refreshCoarse), rebuilt only when it changed.
     if (im.coarseDirty) {
         retireAccel(deletions, frame, context, allocator, im.coarseBlas);
         retireBuffer(deletions, frame, context, allocator, im.coarseAabbs);
@@ -330,7 +460,8 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
         im.coarseDirty = false;
     }
 
-    // Prims: offsets of every world BLAS, then the boxes in the same order.
+    // Prims: offsets of every world BLAS, then the boxes in the same order (the coarse boxes
+    // last, in the coarse BLAS's order).
     if (im.primsDirty || !im.prims) {
         uint64_t total = 0;
         for (auto& [key, chunk] : im.chunks) {
@@ -407,18 +538,24 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
         instances.push_back(inst);
     }
 
-    // This slot's TLAS: the instance buffer grows as needed (the slot's previous frame has
-    // completed, its fence was waited on, but its buffers may still be referenced: retire them).
+    // This slot's TLAS. It is kept across frames: the slot's previous frame has completed when
+    // the slot comes round again (the frame loop waits on that frame's fence before beginFrame,
+    // and a slot is used once every kFramesInFlight frames), so its structure, scratch and
+    // instance buffer may be rebuilt in place. Only growth (more instances than capacity)
+    // allocates, with 1.5x headroom; the replaced ones go to the DeletionQueue.
     if (im.slots.size() <= slot) im.slots.resize(slot + 1);
     SlotTlas& tlasSlot = im.slots[slot];
     const uint32_t count = static_cast<uint32_t>(instances.size());
     if (tlasSlot.capacity < std::max<uint32_t>(count, 1)) {
+        retireAccel(deletions, frame, context, allocator, tlasSlot.tlas);
         retireBuffer(deletions, frame, context, allocator, tlasSlot.instances);
-        tlasSlot.capacity = std::max<uint32_t>(std::max<uint32_t>(count, 1), 2 * tlasSlot.capacity);
+        retireBuffer(deletions, frame, context, allocator, tlasSlot.scratch);
+        tlasSlot.capacity = std::max<uint32_t>({count, 1u, tlasSlot.capacity + tlasSlot.capacity / 2});
         tlasSlot.instances = createUpload(context, allocator,
                                           tlasSlot.capacity * sizeof(VkAccelerationStructureInstanceKHR),
                                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
                                           "hw tlas instances");
+        createSlotTlas(context, allocator, tlasSlot);
     }
     if (count > 0)
         std::memcpy(tlasSlot.instances.mapped(), instances.data(),
@@ -426,19 +563,14 @@ void HwScene::buildFrame(VkCommandBuffer cmd, uint32_t slot, std::span<const vox
 
     // Recorded: the BLAS builds, a barrier, the TLAS build, a barrier.
     recordAccelBuildBarrier(cmd);
-    retireAccel(deletions, frame, context, allocator, tlasSlot.tlas);
-    Buffer scratch;
-    tlasSlot.tlas = buildTlas(context, allocator, cmd, tlasSlot.instances.address, count, scratch,
-                              "hw tlas");
-    retireBuffer(deletions, frame, context, allocator, scratch);
+    recordTlasBuild(cmd, context, tlasSlot, count);
     recordAccelBuildBarrier(cmd);
 
-    uint64_t bytes = im.coarseBlas ? im.coarseBlas.buffer.size : 0;
-    bytes += im.unitBlas ? im.unitBlas.buffer.size : 0;
-    for (const auto& [key, chunk] : im.chunks)
-        bytes += chunk.blas ? chunk.blas.buffer.size : 0;
+    uint64_t bytes = bytesOf(im.coarseBlas) + bytesOf(im.coarseAabbs) + bytesOf(im.unitBlas) +
+                     bytesOf(im.unitAabbs) + bytesOf(im.prims);
+    for (const auto& [key, chunk] : im.chunks) bytes += bytesOf(chunk.blas) + bytesOf(chunk.aabbs);
     for (const SlotTlas& s : im.slots)
-        bytes += s.tlas ? s.tlas.buffer.size : 0;
+        bytes += bytesOf(s.tlas) + bytesOf(s.instances) + bytesOf(s.scratch);
 
     m_stats.chunkBlases = chunkBlases;
     m_stats.fineBoxes = fineBoxes;
@@ -459,6 +591,10 @@ VkDeviceAddress HwScene::prims() const {
 
 bool HwScene::hasCoarse() const {
     return !m_impl->coarse.empty();
+}
+
+bool HwScene::decomposable() const {
+    return m_impl->decomposable;
 }
 
 } // namespace tv

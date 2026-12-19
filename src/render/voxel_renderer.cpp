@@ -124,15 +124,18 @@ bool sameCameraFields(const FrameUniforms& a, const FrameUniforms& b) {
 }
 
 // The fields that, besides the render size and scene generation, reset the history when they
-// change: the sun, the sky, the bounce count, the seed (the M4 key minus the camera) and the
-// level of detail (M7): LOD switched on or off, or its scale changed while on.
+// change: the sun, the sky, the bounce count, the seed (the M4 key minus the camera), the level
+// of detail (M7): LOD switched on or off, or its scale changed while on, and the backend (M11):
+// hardware ray tracing (hwCullMask != 0) or the compute walk. The hwCullMask is part of the
+// uniforms stored as the key (addPasses sets it before m_accumKey = uniforms).
 bool sameResetKey(const FrameUniforms& a, const FrameUniforms& b) {
     return a.sunDirection == b.sunDirection && a.sunRadiance == b.sunRadiance &&
            a.sunCosAngle == b.sunCosAngle && a.skyZenith == b.skyZenith &&
            a.skyHorizon == b.skyHorizon && a.skyGround == b.skyGround &&
            a.maxBounces == b.maxBounces && a.seed == b.seed &&
            (a.lodNodes != 0) == (b.lodNodes != 0) &&
-           (a.lodNodes == 0 || a.lodScale == b.lodScale);
+           (a.lodNodes == 0 || a.lodScale == b.lodScale) &&
+           (a.hwCullMask != 0) == (b.hwCullMask != 0);
 }
 
 FrameStats readMapped(const void* mapped) {
@@ -622,19 +625,28 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
     uniforms.lodRecords = params.lod.enabled ? scene.lodRecords() : 0;
 
-    // M11 backend. Hardware with the scene available: the hw_build pass (below) writes hwTlas and
-    // hwPrims once the build is recorded; the cull mask is known now. Otherwise the compute
-    // backend (hwCullMask 0).
+    // M11 backend. Hardware with the scene available (and decomposable: rootLevel >= 2): the
+    // hw_build pass (below) writes hwTlas and hwPrims once the build is recorded; the cull mask
+    // is known now. Otherwise the compute backend (hwCullMask 0).
     if (params.backend == TraceBackend::Hardware && !m_hwScene && !m_warnedHwUnavailable) {
         m_warnedHwUnavailable = true;
         TV_LOG_WARN("hardware ray tracing requested but unavailable: using the compute backend");
     }
-    const bool useHw = params.backend == TraceBackend::Hardware && m_hwScene != nullptr;
+    if (params.backend == TraceBackend::Hardware && m_hwScene && !m_hwScene->decomposable() &&
+        !m_warnedHwDecompose) {
+        m_warnedHwDecompose = true;
+        TV_LOG_WARN("hardware ray tracing requested but the scene cannot be decomposed (root level "
+                    "below 2): using the compute backend");
+    }
+    const bool useHw = params.backend == TraceBackend::Hardware && m_hwScene != nullptr &&
+                       m_hwScene->decomposable();
     m_lastBackend = useHw ? TraceBackend::Hardware : TraceBackend::Compute;
     if (useHw) {
+        // The coarse boxes are traversed exactly when the shader's LOD view is on (lodNodes),
+        // not when the params ask for LOD: lodNodes is 0 without a LOD buffer.
         uniforms.hwCullMask =
             kHwMaskFine | kHwMaskObject |
-            ((params.lod.enabled && m_hwScene->hasCoarse()) ? kHwMaskCoarse : 0u);
+            ((uniforms.lodNodes != 0 && m_hwScene->hasCoarse()) ? kHwMaskCoarse : 0u);
     }
 
     // Moving objects (M8). Slot s = params.objects[s]; slots whose shape is not resident are
@@ -1088,6 +1100,9 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         // Records the BLAS builds and the slot's TLAS build (with their barriers) before any pass
         // traces, then writes the addresses the CPU could not know before recording. The
         // uniform buffer is host-visible and the frame is submitted after graph.execute.
+        // The lambda runs during graph.execute and reads m_lastSlots (the object slots of this
+        // frame, set above): it relies on graph.execute running before the next addPasses, which
+        // replaces m_lastSlots.
         const uint32_t hwSlot = m_slot;
         const uint64_t frameNumber = m_frameNumber;
         uint8_t* uniformBytes = static_cast<uint8_t*>(slot.uniforms.mapped());
