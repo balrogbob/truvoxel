@@ -39,10 +39,13 @@
 //   x = min.x | (min.y << 16); y = min.z | (e << 16) | (kind << 24). min components are in
 //   [0, 65535] (rootLevel <= 8), e in [4, 15].
 //
+// Truncated trees (M12, truncate.hpp): a truncated node has no children, so no node boxes
+// below it; its groups are coarse boxes (a truncated level-2 node is a fine box as usual).
 // hw rule (nearest over boxes, the CPU mirror of the GPU's ray-query loop): over all boxes
-// (coarse boxes only when the LOD view is enabled), the hit with the smallest t wins; on equal
-// t the one with the smaller (voxel.z, voxel.y, voxel.x), then the smaller lodLevel. The result
-// is independent of the order the boxes are visited in. raycastBoxes() implements it by brute
+// (coarse boxes when the LOD view has nodes: LOD on, or truncated nodes), the hit with the
+// smallest t wins; on equal t the one with the smaller (voxel.z, voxel.y, voxel.x), then the
+// smaller lodLevel. The result is independent of the order the boxes are visited in.
+// raycastBoxes() implements it by brute
 // force for tests.
 #include <cstdint>
 #include <span>

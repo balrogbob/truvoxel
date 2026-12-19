@@ -245,6 +245,27 @@ descriptor indexing); ray tracing extensions optional.
   levels ≥ L3 (coarse LOD with prefiltered materials), dropping leaf and attribute data.
 - **Disk format**: per-sector compressed blobs (node arrays + attributes, LZ4/zstd optional later).
 
+As built (M12, src/voxel/stream.hpp, truncate.hpp, world.hpp "Streaming"): streaming works
+per chunk inside the one rootLevel-8 world (163.84 m); sectors, a hashed sector grid beyond
+it and a disk cache are deferred. Each chunk has a tier: Full (every voxel, editable), or
+coarse L2 / L3 / L4, which keep only the chunk's nodes of level >= 2 / 3 / 4. The kept
+nodes of the lowest level are *truncated* (a flag in `Node::reserved`, children dropped),
+and the traversal stops at their 2x2x2-child groups (8 / 32 / 128 voxels) as if those
+groups were LOD leaves. Their NodeLod and records come from the full content, built before
+truncation, so a coarse chunk looks exactly like the LOD of the full chunk wherever its
+groups would have been leaves anyway. The policy gives a chunk the coarsest tier whose
+groups are at most `streamBias` pixels across from the nearest point of the chunk (finer
+tiers on request at once; coarser ones only past a hysteresis margin). So with
+`streamBias <= lodBias` a settled streamed view is the same image as the fully resident
+world, and a larger stream bias trades mid-distance coarsening for memory. Content comes
+from a `ChunkSource` (the terrain scene generated per chunk on the World's workers, borders
+from the neighbours or the source), or from the chunk's retained full tree when it was
+edited (kept in CPU memory; disk later). Edits apply only to Full chunks (the ones near
+the camera); edits elsewhere are dropped and counted. Not covered: emissive voxels in
+coarse chunks leave the light list (they still glow when hit), voxel queries (physics,
+water ground) see coarse chunks as empty, and the top region is rebuilt whole whenever
+the set of resident chunks changes.
+
 ### 6.1 View-dependent LOD (M7)
 
 A voxel far away covers less than a pixel, so tracing it to full depth costs steps and,

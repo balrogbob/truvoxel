@@ -11,6 +11,16 @@
 // and its mask is the 4x4x4 voxel occupancy. Nodes at level >= 2 index the node array.
 // The root is always node 0 and is never moved; it may have an empty mask (empty tree).
 // No other node may have an empty mask (empty subtrees are pruned).
+//
+// Truncated nodes (M12, streaming, docs/PLAN.md §6 "As built (M12)"). A node at level >= 2
+// whose `reserved` has kNodeTruncated set has no stored children: its mask still says which
+// children are non-empty, but childBase is 0 and nothing below it exists (no nodes, no
+// attributes). Such a node is only valid in a tree that is traversed with its LOD data
+// (lod.hpp, "Truncation"): the traversal treats each of its 2x2x2-child groups as one LOD
+// cell (solid iff that group's bit in its NodeLod.groups), whatever the camera. Voxel queries
+// (get, nodeAt below the node, readBrick) see the region below a truncated node as empty.
+// VoxelTree never creates truncated nodes (its validate() rejects them); World does for
+// coarse chunk tiers.
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -27,7 +37,7 @@ struct Node {
     uint32_t maskLo = 0;    // children 0..31
     uint32_t maskHi = 0;    // children 32..63
     uint32_t childBase = 0; // first child in the node array (level >= 2) or attribute array (level 1)
-    uint32_t reserved = 0;  // must be 0 (future: interior-solid flag, LOD material)
+    uint32_t reserved = 0;  // flags: kNodeTruncated (bit 0); other bits must be 0
 
     constexpr uint64_t mask() const { return uint64_t(maskLo) | (uint64_t(maskHi) << 32); }
     constexpr void setMask(uint64_t m) {
@@ -36,6 +46,9 @@ struct Node {
     }
 };
 static_assert(sizeof(Node) == 16);
+
+inline constexpr uint32_t kNodeTruncated = 1u; // Node::reserved: children not stored (above)
+constexpr bool isTruncated(const Node& n) { return (n.reserved & kNodeTruncated) != 0u; }
 
 // 4 bytes per solid voxel. material 0 is reserved (never stored). normal is an octahedral
 // encoding (8 bits per component, see encodeNormal); 0 means "no stored normal".

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -49,6 +50,7 @@
 #include "voxel/lod.hpp"
 #include "voxel/object.hpp"
 #include "voxel/raycast.hpp"
+#include "voxel/stream.hpp"
 #include "voxel/tree.hpp"
 #include "voxel/water_surface.hpp"
 #include "voxel/world.hpp"
@@ -64,6 +66,23 @@ constexpr uint32_t kStatsInterval = 120;
 constexpr uint32_t kMaxDimension = 16384;
 constexpr uint32_t kMinSceneSize = 64;
 constexpr uint32_t kMaxSceneSize = 16384;
+constexpr uint32_t kMaxStreamSceneSize = 32768; // --stream only: the tree is never built whole
+constexpr double kStreamBiasMin = 0.25;         // --stream-bias PX
+constexpr double kStreamBiasMax = 16.0;
+constexpr double kStreamDistanceMax = 1000.0;   // --stream-distance M
+constexpr uint32_t kStreamBudgetMax = 65536;    // --stream-budget N
+constexpr float kStreamPolicyMoveVoxels = 32.0f; // the policy reruns after 1/8 chunk of motion
+constexpr uint32_t kStreamPolicyFrames = 30;     // ... and at least every this many frames
+constexpr uint32_t kStreamSettleRounds = 8;      // policy + wait commit rounds to settle
+constexpr uint32_t kStreamSettleFrame = 0;       // --stream-check: settled from empty, verified
+constexpr uint32_t kStreamFinalFrame = 41;       // --stream-check: the fly's end, settled again
+constexpr uint32_t kStreamCheckFrames = kStreamFinalFrame + 1;
+constexpr double kStreamFlyFraction = 0.4;       // the fly covers this x scene size (along +x)
+constexpr uint32_t kStreamRaysX = 160;           // --stream-check (b): primary rays
+constexpr uint32_t kStreamRaysY = 90;
+constexpr uint32_t kStreamExactMaxSize = 2048;   // (b) builds the full world up to this size
+constexpr uint32_t kStreamValidateMaxSize = 1024; // World::validate() at the settle points up to this
+constexpr double kStreamExactLimit = 0.001;      // (b) grazing rays: at most 0.1 %
 constexpr uint32_t kVerifyFrames = 3;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRadToDeg = 180.0 / kPi;
@@ -235,7 +254,8 @@ void printUsage(std::FILE* out) {
                  "                     total (default: the swapchain size)\n"
                  "  --scene NAME       terrain, blobs, spheres, box, furnace, lights or occluder\n"
                  "                     (default terrain)\n"
-                 "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048)\n"
+                 "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048; above 16384\n"
+                 "                     only with --stream)\n"
                  "  --view NAME        shaded, normal, depth, steps, material, voxel, face, path or\n"
                  "                     history or cache (default path; keys 1-9 and 0 at runtime)\n"
                  "  --camera SPEC      x,y,z,yawDegrees,pitchDegrees, overriding the scene's view\n"
@@ -357,6 +377,19 @@ void printUsage(std::FILE* out) {
                  "                     water, the hull moving; the volume drift, the wake, the floating crates,\n"
                  "                     the resting rock, no killed body and the --verify check must pass;\n"
                  "                     --frames is N\n"
+                 "  --stream           M12: stream the terrain (--scene terrain only; the chunks are made as the\n"
+                 "                     camera moves and tiered by distance, coarse tiers L2..L4 beyond the Full\n"
+                 "                     radius); refused with --water, --physics, --water-check, --physics-check and\n"
+                 "                     every check but --verify and --stream-check\n"
+                 "  --stream-bias PX   pixels per truncated cell, 0.25..16 (default 2; needs --stream)\n"
+                 "  --stream-distance M  view distance in metres, 0..1000; 0 = unlimited (default 0; needs --stream)\n"
+                 "  --stream-budget N  tier results per commit, 1..65536 (default 16; needs --stream); while edits\n"
+                 "                     wait, the commit budget is this plus --edit-budget\n"
+                 "  --stream-wait      at startup, settle the tiers before the first frame (needs --stream)\n"
+                 "  --stream-check     scripted, 42 frames (implies --stream; --lod-bias is set to --stream-bias):\n"
+                 "                     the settled tiers against the policy, the traversal check, the streamed image\n"
+                 "                     against the resident world (--scene-size up to 2048), a fly across the\n"
+                 "                     terrain and a settle; mutually exclusive with the other checks\n"
                  "  --log-gpu-timings  at exit, log the smoothed GPU time of each pass and the total\n"
                  "                     (nothing when timestamps are not supported)\n"
                  "  --backend compute|hw|auto  ray tracing backend (default compute): hw = hardware ray queries\n"
@@ -372,10 +405,11 @@ void printUsage(std::FILE* out) {
                  "                     on an object (objects); repeatable\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
-                 "                     --object-check, --physics-check and --water-check are mutually exclusive\n"
+                 "                     --object-check, --physics-check, --water-check, --backend-check and\n"
+                 "                     --stream-check are mutually exclusive\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
-                 static_cast<unsigned long long>(kMaxRenderPixels), kMaxSceneSize, kMinExposure,
+                 static_cast<unsigned long long>(kMaxRenderPixels), kMaxStreamSceneSize, kMinExposure,
                  kMaxExposure, kVerifyFrames, kMaxDimension, kVerifyFrames, kMaxBounces,
                  kMaxPtSamples, kMaxHistory, kMaxPtSamples, kMaxPtSamples, kTemporalMoveFrame,
                  kTemporalDefaultFrames, kTemporalMinFrames, kDenoiseMinFrames, kDenoiseMaxFrames,
@@ -581,7 +615,23 @@ struct OverlayInfo {
     TraceBackend backend;     // M11: the backend of this frame (renderer.lastBackend())
     bool hwAvailable;         // hardwareRtAvailable()
     HwSceneStats hw;          // renderer.hwStats()
+    bool streaming;           // M12: --stream (the stream lines)
+    voxel::World::StreamStats stream; // M12: the world's streamStats() (when streaming)
 };
+
+// M12: a voxel count for the overlay (1.07 G, 12.5 M, 3.2 k, or the plain number).
+std::string voxelCountText(uint64_t n) {
+    char buffer[32];
+    if (n >= 1000000000ull)
+        std::snprintf(buffer, sizeof buffer, "%.2f G", static_cast<double>(n) / 1e9);
+    else if (n >= 1000000ull)
+        std::snprintf(buffer, sizeof buffer, "%.2f M", static_cast<double>(n) / 1e6);
+    else if (n >= 1000ull)
+        std::snprintf(buffer, sizeof buffer, "%.1f k", static_cast<double>(n) / 1e3);
+    else
+        std::snprintf(buffer, sizeof buffer, "%llu", static_cast<unsigned long long>(n));
+    return buffer;
+}
 
 // Writes this frame's overlay grid. Rows are assigned in order; the layout never depends on
 // the timing values, so lines do not jump around.
@@ -610,6 +660,17 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                "stored voxels: %llu  live nodes: %llu  GPU scene: %.1f MiB",
                static_cast<unsigned long long>(o.voxels), static_cast<unsigned long long>(o.nodes),
                static_cast<double>(o.gpuSceneBytes) / kMiB);
+    // M12: the streamed world's tiers (Full, L2, L3, L4 chunks), the pending requests, the retained full
+    // trees, the content (every committed chunk's voxels, whatever its tier) and the GPU scene.
+    if (o.streaming) {
+        const voxel::World::StreamStats& s = o.stream;
+        text.print(1, row++, DebugText::Cyan,
+                   "stream: Full %u  L2 %u  L3 %u  L4 %u chunks  pending %u  retained %u (%.1f MiB)  generated %llu",
+                   s.chunks[1], s.chunks[2], s.chunks[3], s.chunks[4], s.requestsPending, s.retained,
+                   static_cast<double>(s.retainedBytes) / kMiB, static_cast<unsigned long long>(s.generated));
+        text.print(1, row++, DebugText::Cyan, "content: %s voxels  GPU scene: %.1f MiB (streamed)",
+                   voxelCountText(s.contentVoxels).c_str(), static_cast<double>(o.gpuSceneBytes) / kMiB);
+    }
     // M11: the backend of this frame and, for hardware, the hardware scene (render/hw_scene.hpp).
     if (o.backend == TraceBackend::Hardware) {
         text.print(1, row++, DebugText::Green, "backend: hardware ray queries (F9)");
@@ -759,9 +820,11 @@ voxel::Ray screenRay(const Camera& camera, float nx, float ny, float aspect) {
     return voxel::Ray{camera.position, normalize(dir)};
 }
 
-// First solid voxel the ray meets in the committed world (no LOD).
-voxel::RayHit pickVoxel(const voxel::World& target, const voxel::Ray& ray) {
-    return voxel::raycast(target.view(), ray, std::numeric_limits<float>::infinity());
+// First solid voxel the ray meets in the committed world. lod: the LOD view of a world with
+// truncated chunks (M12 streaming: pickTruncatedView); null = the plain traversal.
+voxel::RayHit pickVoxel(const voxel::World& target, const voxel::Ray& ray,
+                        const voxel::LodView* lod = nullptr) {
+    return voxel::raycast(target.view(), ray, std::numeric_limits<float>::infinity(), lod);
 }
 
 // Brush centre for a hit: the hit point (erase), or one radius off the hit face (place).
@@ -795,9 +858,9 @@ float chunkPlaneDistance(vec3 c) {
 // Interactive brush: erase (left) or place (right) at the voxel under the screen centre. Returns
 // false when nothing was hit; otherwise [lo, hi) is the box the sphere covers (M9 detaches there).
 bool brushAtCentre(voxel::World& target, const Camera& camera, uint32_t radius, bool place,
-                   ivec3& lo, ivec3& hi) {
+                   ivec3& lo, ivec3& hi, const voxel::LodView* lod = nullptr) {
     const voxel::Ray ray = screenRay(camera, 0.0f, 0.0f, 1.0f);
-    const voxel::RayHit hit = pickVoxel(target, ray);
+    const voxel::RayHit hit = pickVoxel(target, ray, lod);
     if (!hit.hit) return false;
     const float r = static_cast<float>(radius);
     const vec3 centre = brushCentre(ray, hit, place, r);
@@ -910,6 +973,180 @@ bool runEditCheck(const voxel::World& target, const std::vector<EditCheckRecord>
                 records.size(), crossing, commitTotal, static_cast<double>(bytesTotal) / 1024.0);
     TV_LOG_INFO("edit-check: %s", passed ? "PASSED" : "FAILED");
     return passed;
+}
+
+// M12 streaming helpers.
+// The render height the policy's LOD scale and the frame's use (renderExtent.height).
+uint32_t streamRenderHeight(const AppOptions& options, VkExtent2D swapchainExtent) {
+    return options.renderWidth != 0 && options.renderHeight != 0 ? options.renderHeight : swapchainExtent.height;
+}
+
+// Coarseness rank of a tier: Full 0, L2 1, L3 2, L4 3, Absent 4 (a larger rank is coarser).
+int tierRank(voxel::ChunkTier tier) {
+    if (tier == voxel::ChunkTier::Absent) return 4;
+    return tier == voxel::ChunkTier::Full ? 0 : static_cast<int>(tier) - 1;
+}
+
+// Calls fn(chunkMin) for every chunk (a multiple of kChunkSize) that covers the source's bounds.
+template <typename Fn>
+void forEachChunk(const voxel::ChunkSource& source, Fn&& fn) {
+    auto floorChunk = [](int32_t v) {
+        const int32_t size = voxel::kChunkSize;
+        return v - (((v % size) + size) % size);
+    };
+    const ivec3 lo = source.boundsMin();
+    const ivec3 hi = source.boundsMax();
+    for (int32_t z = floorChunk(lo.z); z < hi.z; z += voxel::kChunkSize)
+        for (int32_t y = floorChunk(lo.y); y < hi.y; y += voxel::kChunkSize)
+            for (int32_t x = floorChunk(lo.x); x < hi.x; x += voxel::kChunkSize)
+                fn(ivec3(x, y, z));
+}
+
+// The LOD view a pick through a truncated world needs (null when the world has no truncation).
+// scale: the policy's LOD scale (the truncated groups are leaves at it).
+std::optional<voxel::LodView> pickTruncatedView(const voxel::World& target, vec3 camera, float scale) {
+    if (!target.hasTruncation()) return std::nullopt;
+    voxel::LodView view;
+    view.nodes = target.lodNodes();
+    view.camera = camera;
+    view.scale = scale;
+    view.records = target.lodRecords();
+    return view;
+}
+
+// M12 --stream-check (a): the committed tier of every chunk with content against the policy at
+// (camera, scale), and of every chunk without content against Absent. strict: the tier must be
+// StreamPolicy::desiredTier (a policy settled from empty). Otherwise (after camera motion) the
+// hysteresis band: a chunk may be finer than desiredTier, but not coarser than desiredTier at
+// scale * kStreamHysteresis. Also: no tier request pending and nothing dirty. Logs the counts.
+bool checkStreamTiers(const voxel::World& target, const voxel::ChunkSource& source,
+                      const voxel::StreamSettings& settings, vec3 camera, float scale, bool strict,
+                      const char* label) {
+    uint64_t inBounds = 0;
+    uint64_t withContent = 0;
+    uint64_t mismatches = 0;
+    uint64_t absentWrong = 0;
+    uint64_t finer = 0;
+    std::string first;
+    auto describe = [](ivec3 c, voxel::ChunkTier committed, voxel::ChunkTier want) {
+        char text[160];
+        std::snprintf(text, sizeof text, "chunk (%d, %d, %d): committed tier %d, policy %d", c.x, c.y, c.z,
+                      static_cast<int>(committed), static_cast<int>(want));
+        return std::string(text);
+    };
+    forEachChunk(source, [&](ivec3 c) {
+        ++inBounds;
+        const voxel::ChunkTier committed = target.chunkTier(c);
+        if (!source.mayHaveContent(c)) {
+            if (committed != voxel::ChunkTier::Absent) {
+                if (++absentWrong == 1) first = describe(c, committed, voxel::ChunkTier::Absent);
+            }
+            return;
+        }
+        ++withContent;
+        const voxel::ChunkTier desired = voxel::StreamPolicy::desiredTier(c, camera, scale, settings, true);
+        if (strict) {
+            if (committed != desired && ++mismatches == 1) first = describe(c, committed, desired);
+            return;
+        }
+        const voxel::ChunkTier coarsest =
+            voxel::StreamPolicy::desiredTier(c, camera, scale * voxel::kStreamHysteresis, settings, true);
+        if (tierRank(committed) > tierRank(coarsest) && ++mismatches == 1)
+            first = describe(c, committed, coarsest);
+        if (tierRank(committed) < tierRank(desired)) ++finer;
+    });
+    const voxel::World::StreamStats stats = target.streamStats();
+    TV_LOG_INFO("%s: %llu chunks with content of %llu in bounds; tiers Full %u, L2 %u, L3 %u, L4 %u; "
+                "retained %u (%.1f MiB); generated %llu; content %llu voxels%s",
+                label, static_cast<unsigned long long>(withContent), static_cast<unsigned long long>(inBounds),
+                stats.chunks[1], stats.chunks[2], stats.chunks[3], stats.chunks[4], stats.retained,
+                static_cast<double>(stats.retainedBytes) / kMiB, static_cast<unsigned long long>(stats.generated),
+                static_cast<unsigned long long>(stats.contentVoxels),
+                strict ? "" : (" (finer than the policy within the band: " + std::to_string(finer) + ")").c_str());
+    bool passed = true;
+    if (mismatches != 0) {
+        TV_LOG_ERROR("%s: %llu chunks %s the policy; first: %s", label, static_cast<unsigned long long>(mismatches),
+                     strict ? "differ from" : "are coarser than the band allows of", first.c_str());
+        passed = false;
+    }
+    if (absentWrong != 0) {
+        TV_LOG_ERROR("%s: %llu chunks without content are resident; first: %s", label,
+                     static_cast<unsigned long long>(absentWrong), first.c_str());
+        passed = false;
+    }
+    if (stats.requestsPending != 0 || target.dirty()) {
+        TV_LOG_ERROR("%s: the world is not settled (%u requests pending, dirty %d)", label, stats.requestsPending,
+                     target.dirty() ? 1 : 0);
+        passed = false;
+    }
+    return passed;
+}
+
+// M12 --stream-check (b): CPU primary rays on a kStreamRaysX x kStreamRaysY grid from `camera`, the
+// streamed world against the resident world of the same scene (fullTree, World::fromTree), LOD on at
+// `scale`. Hit, t, voxel, lodLevel, normal and the record content (or the attribute for a voxel)
+// must match; up to kStreamExactLimit of the rays may differ (grazing); at least 1 % must hit.
+bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& fullTree,
+                      std::span<const voxel::LodMaterial> lodMats, const Camera& camera, float scale,
+                      uint32_t workers) {
+    const voxel::World full = voxel::World::fromTree(fullTree, lodMats, workers);
+    const voxel::TreeView fullView = full.view();
+    const voxel::TreeView streamView = streamed.view();
+    const voxel::LodView fullLod{full.lodNodes(), camera.position, scale, full.lodRecords()};
+    const voxel::LodView streamLod{streamed.lodNodes(), camera.position, scale, streamed.lodRecords()};
+    const float aspect = static_cast<float>(kStreamRaysX) / static_cast<float>(kStreamRaysY);
+    const float inf = std::numeric_limits<float>::infinity();
+    auto sameRecord = [](const voxel::LodRecord& a, const voxel::LodRecord& b) {
+        return a.albedo == b.albedo && a.emission == b.emission && a.normalMaterial == b.normalMaterial;
+    };
+    uint64_t rays = 0;
+    uint64_t hitsFull = 0;
+    uint64_t mismatches = 0;
+    std::string first;
+    for (uint32_t y = 0; y < kStreamRaysY; ++y) {
+        for (uint32_t x = 0; x < kStreamRaysX; ++x) {
+            const float nx = 2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(kStreamRaysX) - 1.0f;
+            const float ny = 1.0f - 2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(kStreamRaysY);
+            const voxel::Ray ray = screenRay(camera, nx, ny, aspect);
+            const voxel::RayHit a = voxel::raycast(fullView, ray, inf, &fullLod);
+            const voxel::RayHit b = voxel::raycast(streamView, ray, inf, &streamLod);
+            ++rays;
+            if (a.hit) ++hitsFull;
+            bool same = a.hit == b.hit;
+            if (same && a.hit) {
+                const float tol = 1e-4f * std::max(1.0f, a.t);
+                same = a.voxel == b.voxel && a.lodLevel == b.lodLevel && a.normal == b.normal &&
+                       std::abs(a.t - b.t) <= tol;
+                if (same) {
+                    same = a.lodLevel == 0
+                               ? a.attr == b.attr
+                               : sameRecord(full.lodRecords()[a.lodRecord], streamed.lodRecords()[b.lodRecord]);
+                }
+            }
+            if (!same && ++mismatches == 1) {
+                char text[200];
+                std::snprintf(text, sizeof text, "pixel (%u, %u): resident hit %d t %.4f cell (%d, %d, %d) level %u; "
+                              "streamed hit %d t %.4f cell (%d, %d, %d) level %u",
+                              x, y, a.hit ? 1 : 0, static_cast<double>(a.t), a.voxel.x, a.voxel.y, a.voxel.z,
+                              a.lodLevel, b.hit ? 1 : 0, static_cast<double>(b.t), b.voxel.x, b.voxel.y,
+                              b.voxel.z, b.lodLevel);
+                first = text;
+            }
+        }
+    }
+    const double fraction = static_cast<double>(mismatches) / static_cast<double>(rays);
+    TV_LOG_INFO("stream-check (b): %llu primary rays, %llu hit the resident world, %llu differ (%.4f %%)",
+                static_cast<unsigned long long>(rays), static_cast<unsigned long long>(hitsFull),
+                static_cast<unsigned long long>(mismatches), 100.0 * fraction);
+    // The comparison must not be vacuous: at least 1 % of the rays hit (the LOD bias thins distant
+    // terrain, so the default views are not dense at large biases).
+    const bool enoughHits = hitsFull * 100 >= rays;
+    if (!enoughHits)
+        TV_LOG_ERROR("stream-check (b): only %llu of %llu rays hit the resident world (at least 1 %% needed)",
+                     static_cast<unsigned long long>(hitsFull), static_cast<unsigned long long>(rays));
+    if (fraction > kStreamExactLimit)
+        TV_LOG_ERROR("stream-check (b): the streamed image differs from the resident one; first: %s", first.c_str());
+    return enoughHits && fraction <= kStreamExactLimit;
 }
 
 // M11 --backend-check. The compute and hardware frames' visibility (VisibilityTexel) is compared
@@ -2614,6 +2851,7 @@ AppOptions parseOptions(int argc, char** argv) {
     bool ratioGiven = false;
     bool tileGiven = false;
     bool backendGiven = false;
+    bool streamOptionGiven = false; // --stream-bias, --stream-distance, --stream-budget, --stream-wait
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -2652,7 +2890,8 @@ AppOptions parseOptions(int argc, char** argv) {
                 usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights or occluder, got '" + value + "'");
             opts.scene = static_cast<uint32_t>(kind);
         } else if (std::strcmp(arg, "--scene-size") == 0) {
-            const uint32_t size = parseUnsigned(arg, takeValue(argc, argv, i), kMinSceneSize, kMaxSceneSize);
+            // Above kMaxSceneSize only with --stream (checked after the loop).
+            const uint32_t size = parseUnsigned(arg, takeValue(argc, argv, i), kMinSceneSize, kMaxStreamSceneSize);
             if (size % kMinSceneSize != 0)
                 usageError(std::string(arg) + " must be a multiple of " + std::to_string(kMinSceneSize));
             opts.sceneSize = size;
@@ -2803,9 +3042,37 @@ AppOptions parseOptions(int argc, char** argv) {
                                               kBackendCheckMaxFrames);
         } else if (std::strcmp(arg, "--hw-expect") == 0) {
             opts.hwExpect = parseHwExpect(arg, takeValue(argc, argv, i), opts.hwExpect);
+        } else if (std::strcmp(arg, "--stream") == 0) {
+            opts.stream = true;
+        } else if (std::strcmp(arg, "--stream-bias") == 0) {
+            opts.streamBias = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), kStreamBiasMin, kStreamBiasMax));
+            streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--stream-distance") == 0) {
+            opts.streamDistance = static_cast<float>(parseReal(arg, takeValue(argc, argv, i), 0.0, kStreamDistanceMax));
+            streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--stream-budget") == 0) {
+            opts.streamBudget = parseUnsigned(arg, takeValue(argc, argv, i), 1, kStreamBudgetMax);
+            streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--stream-wait") == 0) {
+            opts.streamWait = true;
+            streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--stream-check") == 0) {
+            opts.streamCheck = true;
         } else {
             usageError(std::string("unknown option '") + arg + "'");
         }
+    }
+
+    // M12: --stream-check implies --stream. The streamed scene is terrain only, and the scene size
+    // above kMaxSceneSize is streamed only (the whole tree is never built for it).
+    if (opts.streamCheck) opts.stream = true;
+    if (!opts.stream && streamOptionGiven)
+        usageError("--stream-bias, --stream-distance, --stream-budget and --stream-wait need --stream");
+    if (opts.stream) {
+        if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain))
+            usageError("--stream needs --scene terrain (the other scenes are not streamed)");
+    } else if (opts.sceneSize > kMaxSceneSize) {
+        usageError("--scene-size above " + std::to_string(kMaxSceneSize) + " needs --stream");
     }
 
     const bool cacheChecks = opts.cacheReference != 0 || opts.cacheRevisitCheck ||
@@ -2817,11 +3084,22 @@ AppOptions parseOptions(int argc, char** argv) {
                       (opts.cacheNoiseCheck != 0 ? 1 : 0) + (opts.stabilityCheck ? 1 : 0) +
                       (opts.lodCheck != 0 ? 1 : 0) + (opts.editCheck ? 1 : 0) +
                       (opts.objectCheck != 0 ? 1 : 0) + (opts.physicsCheck != 0 ? 1 : 0) +
-                      (opts.waterCheck != 0 ? 1 : 0) + (opts.backendCheck != 0 ? 1 : 0);
+                      (opts.waterCheck != 0 ? 1 : 0) + (opts.backendCheck != 0 ? 1 : 0) +
+                      (opts.streamCheck ? 1 : 0);
     if (modes > 1)
         usageError("--verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the "
                    "--cache-* checks, --stability-check, --lod-check, --edit-check, --object-check, "
-                   "--physics-check, --water-check and --backend-check are mutually exclusive");
+                   "--physics-check, --water-check, --backend-check and --stream-check are mutually exclusive");
+    // M12 streaming: the world is read far from the camera by water and physics (sampleGround, the
+    // pile and the body loads), so both are refused; the other checks need the whole tree.
+    if (opts.stream) {
+        if (opts.water || opts.waterCheck != 0 || opts.physics || opts.physicsCheck != 0)
+            usageError("--stream is not supported with --water, --physics, --water-check or --physics-check");
+        if (modes != 0 && !opts.verify && !opts.streamCheck)
+            usageError("--stream allows only --verify and --stream-check among the check modes");
+        if (opts.verify && !opts.lod)
+            usageError("--stream --verify needs --lod on (the CPU check traverses the truncated nodes with LOD)");
+    }
     if (opts.objectsStill && opts.objects == 0)
         usageError("--objects-still requires --objects N");
     if (opts.ptReference != 0 && opts.objects != 0 && !opts.objectsStill)
@@ -3027,6 +3305,16 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.view = static_cast<uint32_t>(DebugView::PathTraced);
         opts.countUnique = true; // the phases' stats (averageSteps)
     }
+    if (opts.streamCheck) {
+        if (framesGiven && opts.frames != kStreamCheckFrames)
+            usageError("--stream-check runs " + std::to_string(kStreamCheckFrames) + " frames; --frames " +
+                       std::to_string(kStreamCheckFrames) + " or none");
+        opts.frames = kStreamCheckFrames;
+        opts.view = static_cast<uint32_t>(DebugView::Shaded);
+        opts.countUnique = true;  // the traversal check compares the unique count on its frames
+        opts.lod = true;          // the exact comparison is with LOD on ...
+        opts.lodBias = opts.streamBias; // ... at the streaming bias (a streamed view is exact then)
+    }
     if (opts.editCheck) {
         if (framesGiven) usageError("--edit-check runs its script to the end; --frames is not allowed");
         opts.frames = kEditCheckMaxFrames; // a cap: the script ends the run when every edit has settled
@@ -3118,13 +3406,24 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // The CPU scene. Built once; uploaded to the GPU below. Lives until the end of the function
     // (--verify reads it after the frames).
     const auto sceneKind = static_cast<world::SceneKind>(options.scene);
+    // M12 --stream: no tree is built. The terrain is a chunk source (world::terrainSource) that the
+    // world asks for the chunks its tiers need; the tree stays empty for the checks that read it.
+    const bool streaming = options.stream;
     voxel::VoxelTree tree(8);
-    const world::SceneInfo sceneInfo = world::buildScene(tree, sceneKind, options.sceneSize);
-    const voxel::TreeStats treeStats = tree.stats();
-    TV_LOG_INFO("scene: %s (%llu voxels, %llu nodes, %.2f MiB CPU, built in %.3f s)",
-                sceneInfo.description.c_str(), static_cast<unsigned long long>(treeStats.voxelCount),
-                static_cast<unsigned long long>(treeStats.nodeCount),
-                static_cast<double>(treeStats.bytes) / kMiB, sceneInfo.buildSeconds);
+    world::SceneInfo sceneInfo;
+    std::shared_ptr<voxel::ChunkSource> streamSource;
+    if (streaming) {
+        streamSource = world::terrainSource(options.sceneSize, /*watertight*/ true, &sceneInfo);
+        TV_LOG_INFO("scene: %s (streamed: chunks made as the camera moves; no whole tree)",
+                    sceneInfo.description.c_str());
+    } else {
+        sceneInfo = world::buildScene(tree, sceneKind, options.sceneSize);
+        const voxel::TreeStats treeStats = tree.stats();
+        TV_LOG_INFO("scene: %s (%llu voxels, %llu nodes, %.2f MiB CPU, built in %.3f s)",
+                    sceneInfo.description.c_str(), static_cast<unsigned long long>(treeStats.voxelCount),
+                    static_cast<unsigned long long>(treeStats.nodeCount),
+                    static_cast<double>(treeStats.bytes) / kMiB, sceneInfo.buildSeconds);
+    }
 
     // Render-side objects. Declared after Swapchain so they are destroyed before it.
     // Construction order: allocator and heap first (everything below may allocate or hold indices
@@ -3172,7 +3471,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     // M8: the scene is a voxel::World built from the tree (the same voxels, LOD and lights). Edits
     // change the world; the GPU copy is updated in place per commit. The tree stays for the checks
     // that read it.
-    voxel::World voxelWorld = voxel::World::fromTree(tree, lodMaterials(materials), options.editWorkers);
+    voxel::World voxelWorld = streaming
+                                  ? voxel::World(8, lodMaterials(materials), options.editWorkers)
+                                  : voxel::World::fromTree(tree, lodMaterials(materials), options.editWorkers);
+    if (streaming) voxelWorld.setSource(streamSource);
     LightList lights = buildLightList(voxelWorld.view(), materials);
     gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
     // M11: the hardware scene follows the world. It is built by the first frame whose backend is
@@ -3252,6 +3554,69 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     bool denoiseOn = options.denoise;
     bool taaOn = options.taa;
 
+    // M12 streaming (voxel/stream.hpp, voxel/world.hpp "Streaming"). The policy's settings come from
+    // the streaming options. It reruns when the camera has moved kStreamPolicyMoveVoxels since its last
+    // run, when a tier changed in the last commit, or every kStreamPolicyFrames frames. --stream-check
+    // settles the world at its frames kStreamSettleFrame and kStreamFinalFrame (below).
+    const bool streamChecking = options.streamCheck;
+    voxel::StreamSettings streamSettings;
+    streamSettings.streamBias = options.streamBias;
+    streamSettings.viewDistance = static_cast<float>(options.streamDistance / kMetresPerVoxel); // 0 = unlimited
+    streamSettings.prefetch = 0.0f;
+    bool streamPolicyRun = false;      // the policy has run
+    vec3 streamPolicyCamera{};         // the camera at its last run
+    uint64_t streamPolicyFrame = 0;    // the frame of its last run
+    bool streamTiersChanged = false;   // the last commit integrated tier requests
+    bool streamWholeUpload = false;    // this frame settled the world: the GPU copy is uploaded whole
+    // --stream-check: the fly goes along +x from the start camera (frame 0) to kStreamFinalFrame.
+    const vec3 streamStart = camera.position;
+    const vec3 streamDirection(1.0f, 0.0f, 0.0f);
+    const float streamLength = static_cast<float>(kStreamFlyFraction * static_cast<double>(options.sceneSize));
+
+    // The tiers the policy asks for at `at` (nearest first), requested in the world. Returns how many.
+    auto requestStreamTiers = [&](const Camera& at, uint32_t renderHeight) -> size_t {
+        const float scale = voxel::lodScale(options.streamBias, std::tan(0.5f * at.verticalFov), renderHeight);
+        const std::vector<voxel::StreamRequest> requests = voxel::StreamPolicy::update(
+            *streamSource, at.position, scale, streamSettings,
+            [&](ivec3 c) { return voxelWorld.requestedTier(c); });
+        for (const voxel::StreamRequest& r : requests) voxelWorld.requestTier(r.chunkMin, r.tier, r.distance);
+        return requests.size();
+    };
+    // Settles the policy at `at`: requests, then waiting commits until none is pending (at most
+    // kStreamSettleRounds rounds). The commits are not recorded: the caller uploads the GPU copy whole.
+    // Returns the rounds used.
+    auto settleStream = [&](const Camera& at, uint32_t renderHeight) -> uint32_t {
+        uint32_t round = 0;
+        for (; round < kStreamSettleRounds; ++round) {
+            const size_t requested = requestStreamTiers(at, renderHeight);
+            if (requested == 0 && !voxelWorld.dirty()) break;
+            voxel::CommitOptions drain;
+            drain.wait = true;
+            voxelWorld.commit(drain);
+        }
+        return round;
+    };
+    // Logs the streaming state after a settle or an upload (the GPU copy is current).
+    auto logStreamState = [&](const char* label, double ms) {
+        const voxel::World::StreamStats s = voxelWorld.streamStats();
+        TV_LOG_INFO("stream %s: %.1f ms; tiers Full %u, L2 %u, L3 %u, L4 %u; pending %u; retained %u (%.1f MiB); "
+                    "generated %llu; content %llu voxels; GPU scene %.1f MiB",
+                    label, ms, s.chunks[1], s.chunks[2], s.chunks[3], s.chunks[4], s.requestsPending, s.retained,
+                    static_cast<double>(s.retainedBytes) / kMiB, static_cast<unsigned long long>(s.generated),
+                    static_cast<unsigned long long>(s.contentVoxels), static_cast<double>(gpuScene.bytes()) / kMiB);
+    };
+    // --stream-wait: the startup settle, then the GPU copy uploaded whole (no frame has used it yet).
+    if (streaming && options.streamWait && !streamChecking) {
+        const auto settleStart = std::chrono::steady_clock::now();
+        const uint32_t rounds = settleStream(camera, streamRenderHeight(options, swapchain.extent()));
+        if (rounds == kStreamSettleRounds)
+            TV_LOG_WARN("stream: the startup settle did not finish in %u rounds (requests remain)", kStreamSettleRounds);
+        lights = buildLightList(voxelWorld.view(), materials);
+        gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
+        logStreamState("startup settle", std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - settleStart).count());
+    }
+
     // The check modes keep the camera and view fixed, so the accumulation is not reset by input.
     // They also force the path view and fix denoise/TAA (parseOptions), so F5/F6 are locked too.
     const bool referencing = options.ptReference != 0;
@@ -3288,7 +3653,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
     const bool waterFrozen = options.waterStill;
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
                           cacheChecking || stabilityChecking || lodChecking || editChecking ||
-                          objectChecking || physicsChecking || waterChecking || backendChecking;
+                          objectChecking || physicsChecking || waterChecking || backendChecking ||
+                          streamChecking;
     // --backend-check spawns them too (still, so both backends see the same objects).
     const bool objectsEnabled = options.objects != 0 &&
                                 !(temporalChecking || denoiseChecking || taaChecking || cacheChecking ||
@@ -3599,6 +3965,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                               camera.right() * static_cast<float>(kTemporalMoveFraction * options.sceneSize);
             camera.yaw += static_cast<float>(kTemporalYawDeg * kDegToRad);
         }
+        // --stream-check: the camera flies along +x from its start to the final position at frame
+        // kStreamFinalFrame (frame 0 is at the start).
+        if (streamChecking) {
+            const float t = static_cast<float>(std::min<uint64_t>(frameNumber, kStreamFinalFrame)) /
+                            static_cast<float>(kStreamFinalFrame);
+            camera.position = streamStart + streamDirection * (streamLength * t);
+        }
         // M8 edit tools (interactive): the left button erases and the right button places stone at
         // the voxel under the screen centre, repeated while held. --edit-check: its scripted edit
         // for this frame (committed below, in this frame).
@@ -3606,11 +3979,16 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             const double tNow = std::chrono::duration<double>(now - startTime).count();
             // The edit buttons only act while the mouse is captured (a capturing click is consumed).
             const bool captured = window.mouseCaptured();
+            // M12: a streamed world's coarse chunks are picked through their LOD view (at the stream scale).
+            const float pickScale = voxel::lodScale(options.streamBias, std::tan(0.5f * camera.verticalFov),
+                                                    streamRenderHeight(options, swapchain.extent()));
+            const std::optional<voxel::LodView> pick = pickTruncatedView(voxelWorld, camera.position, pickScale);
+            const voxel::LodView* pickLod = pick ? &*pick : nullptr;
             if (!captured || !window.mouseDown(MouseButton::Left)) nextEraseAt = 0.0;
             if (!captured || !window.mouseDown(MouseButton::Right)) nextPlaceAt = 0.0;
             if (captured && window.mouseDown(MouseButton::Left) && tNow >= nextEraseAt) {
                 ivec3 lo, hi;
-                if (brushAtCentre(voxelWorld, camera, options.brushRadius, false, lo, hi)) {
+                if (brushAtCentre(voxelWorld, camera, options.brushRadius, false, lo, hi, pickLod)) {
                     if (physicsOn)
                         detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings, islandDensity(waterOn));
                     if (waterOn) waterSim->resampleGround(voxelWorld, lo, hi);
@@ -3620,7 +3998,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             }
             if (captured && window.mouseDown(MouseButton::Right) && tNow >= nextPlaceAt) {
                 ivec3 lo, hi;
-                if (brushAtCentre(voxelWorld, camera, options.brushRadius, true, lo, hi)) {
+                if (brushAtCentre(voxelWorld, camera, options.brushRadius, true, lo, hi, pickLod)) {
                     if (physicsOn)
                         detachToBodies(voxelWorld, physicsScene, lo, hi, detachSettings, islandDensity(waterOn));
                     if (waterOn) waterSim->resampleGround(voxelWorld, lo, hi);
@@ -3639,7 +4017,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         for (uint32_t i = 0; i < kDebugViewCount; ++i) {
             if (!scripted && window.keyPressed(kViewKeys[i])) view = i;
         }
-        if (!referencing && !lodChecking && window.keyPressed(Key::Tab)) counting = !counting;
+        if (!referencing && !lodChecking && !streamChecking && window.keyPressed(Key::Tab)) counting = !counting;
         if (!denoiseLocked && window.keyPressed(Key::F5)) denoiseOn = !denoiseOn;
         if (!taaLocked && window.keyPressed(Key::F6)) taaOn = !taaOn;
         if (!scripted && window.keyPressed(Key::F7)) lightCacheOn = !lightCacheOn;
@@ -3719,23 +4097,64 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             hull.object.transform = hullTransform(hull, waterRest);
         }
 
+        // M12 streaming: the policy's tier requests for this frame (they are submitted by the commit
+        // below). --stream-check settles at its two frames instead: the policy is run until nothing is
+        // pending, then the GPU copy is uploaded whole after the commit (streamWholeUpload).
+        streamWholeUpload = false;
+        double streamSettleMs = 0.0; // the settle of this frame (logged after its upload)
+        if (streaming) {
+            const uint32_t renderHeight = streamRenderHeight(options, swapchain.extent());
+            if (streamChecking && (frameNumber == kStreamSettleFrame || frameNumber == kStreamFinalFrame)) {
+                context.waitIdle(); // the GPU copy is replaced whole below; nothing may still read it
+                const auto settleStart = std::chrono::steady_clock::now();
+                const uint32_t rounds = settleStream(camera, renderHeight);
+                if (rounds == kStreamSettleRounds)
+                    TV_LOG_ERROR("stream-check: frame %llu did not settle in %u rounds",
+                                 static_cast<unsigned long long>(frameNumber), kStreamSettleRounds);
+                streamWholeUpload = true;
+                streamPolicyRun = true;
+                streamPolicyCamera = camera.position;
+                streamPolicyFrame = frameNumber;
+                streamSettleMs = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - settleStart).count();
+            } else {
+                const bool moved = !streamPolicyRun ||
+                                   length(camera.position - streamPolicyCamera) > kStreamPolicyMoveVoxels;
+                if (moved || streamTiersChanged || frameNumber >= streamPolicyFrame + kStreamPolicyFrames) {
+                    requestStreamTiers(camera, renderHeight);
+                    streamPolicyRun = true;
+                    streamPolicyCamera = camera.position;
+                    streamPolicyFrame = frameNumber;
+                }
+            }
+        }
+
         // M8: commit the world's edits and update the GPU scene in place, recorded before any pass
         // of this frame. Commits never wait for the chunk workers (--edit-check settles each edit
         // over the following frames). An update that cannot be done in place (a grown array, or
         // more than the staging buffer holds) uploads the whole world, after the device is idle.
         {
             voxel::CommitOptions commitOptions;
-            commitOptions.maxChunks = options.editBudget;
+            // M12: a streamed world takes the tier results of --stream-budget per commit; while an edit
+            // waits, the edit budget is added (World has one maxChunks for both; dirty chunks go first).
+            commitOptions.maxChunks = streaming ? options.streamBudget + (hudPending > 0 ? options.editBudget : 0)
+                                                : options.editBudget;
             commitOptions.now = std::chrono::duration<double>(now - startTime).count();
             commitOptions.settleSeconds = options.editSettleMs * 0.001;
             // --physics-check: every commit completes, so the last frame's world is clean. A frame whose
             // step baked a body waits too: the baked voxels show in the frame the body disappears.
             commitOptions.wait = physicsChecking || waterChecking || bakedThisFrame;
             const auto commitStart = std::chrono::steady_clock::now();
-            const voxel::CommitResult commit = voxelWorld.commit(commitOptions);
+            // A settled frame's commits were drained by the settle (its GPU copy is uploaded whole below).
+            const voxel::CommitResult commit = streamWholeUpload ? voxel::CommitResult{}
+                                                                 : voxelWorld.commit(commitOptions);
+            streamTiersChanged = commit.chunksStreamed != 0;
             const auto updateStart = std::chrono::steady_clock::now();
             CommitRecord record;
-            record.valid = commit.changed() || commit.lightsChanged;
+            // Growth counts too: a grown array is uploaded whole even when no range was written
+            // (World::CommitResult: changed() ignores the grown flags).
+            record.valid = commit.changed() || commit.lightsChanged || commit.nodesGrown ||
+                           commit.attrsGrown || commit.lodRecordsGrown;
             record.chunksRebuilt = commit.chunksRebuilt;
             record.chunksPending = commit.chunksPending;
             record.commitMs = std::chrono::duration<double, std::milli>(updateStart - commitStart).count();
@@ -3757,6 +4176,14 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                 record.updateMs = std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - updateStart).count();
                 lastCommit = record;
+            }
+            if (streamWholeUpload) {
+                context.waitIdle();
+                lights = buildLightList(voxelWorld.view(), materials);
+                gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, frameNumber);
+                renderer.sceneEdited();
+                inPlace = false;
+                logStreamState("settle (stream-check)", streamSettleMs);
             }
             // M11: the hardware scene follows the world. While the hardware backend is active it is
             // updated here: a full build when it is stale (the first hardware frame, or a change made
@@ -3855,6 +4282,7 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // --lod-check: phase p = frameNumber / F; phase 0 is LOD off, phase 1 LOD on (--lod-bias).
         params.lod.enabled = lodChecking ? frameNumber / options.lodCheck == 1 : lodOn;
         params.lod.bias = options.lodBias;
+        params.lod.truncated = voxelWorld.hasTruncation(); // M12: coarse chunks (their nodes are bound)
         if (cacheNoising) params.pathTrace.seed = kCacheNoiseSeeds[noisePhase % 2];
         if (options.hasSun) params.sunDirection = sunDirection(options.sun[0], options.sun[1]);
         // --pt-reference warm-up: the sun is turned by 90 degrees, then the real sun returns and
@@ -3901,7 +4329,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
-            if (verifying || cacheChecking || editChecking || objectChecking || physicsChecking || waterChecking)
+            if (verifying || cacheChecking || editChecking || objectChecking || physicsChecking || waterChecking ||
+                streamChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
                                        static_cast<uint32_t>(sizeof(VisibilityTexel)));
             if (objectChecking)
@@ -3920,6 +4349,10 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                     static_cast<uint32_t>(sizeof(VisibilityTexel)));
             backendRecord.recorded = true;
         }
+        // --stream-check: frame 0 (the settled world) is verified after the frame, as the temporal check.
+        if (streamChecking && frameNumber == kStreamSettleFrame)
+            verifyReadback.addPass(graph, "stream_readback", visibility, renderExtent,
+                                   static_cast<uint32_t>(sizeof(VisibilityTexel)));
         if (temporalFrame) {
             temporalRecorded = true;
             verifyReadback.addPass(graph, "temporal_readback", visibility, renderExtent,
@@ -3941,6 +4374,8 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
         // graph.execute, since the present pass reads its address.
         if (showOverlay) {
             const MemoryStats memoryStats = allocator.stats();
+            const voxel::World::StreamStats streamNow =
+                streaming ? voxelWorld.streamStats() : voxel::World::StreamStats{};
             const OverlayInfo info{context,
                                    extent,
                                    renderExtent,
@@ -3991,7 +4426,9 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                                    hull.on,
                                    renderer.lastBackend(),
                                    hwAvailable,
-                                   renderer.hwStats()};
+                                   renderer.hwStats(),
+                                   streaming,
+                                   streamNow};
             buildOverlay(debugText, info);
         } else {
             debugText.clear();
@@ -4129,6 +4566,34 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             phase.msPerFrame = millisecondsPer(lodPhaseStart, split, options.lodCheck - 1);
         }
 
+        // --stream-check, frame 0 (settled from empty): the policy's tiers, the full-world comparison (b)
+        // and the traversal check of frame 0 (its readback was added with the frame). Nothing changed the
+        // world since frame 0's settle: the camera moves only in the next frame.
+        if (streamChecking && frameNumber == kStreamSettleFrame + 1) {
+            context.waitIdle();
+            const uint32_t renderHeight = streamRenderHeight(options, swapchain.extent());
+            const float scale = voxel::lodScale(options.lodBias, std::tan(0.5f * camera.verticalFov), renderHeight);
+            bool passed = checkStreamTiers(voxelWorld, *streamSource, streamSettings, camera.position, scale,
+                                           /*strict*/ true, "stream-check (a) frame 0");
+            if (options.sceneSize <= kStreamValidateMaxSize && !voxelWorld.validate()) {
+                TV_LOG_ERROR("stream-check (a): World::validate failed at frame 0");
+                passed = false;
+            }
+            if (options.sceneSize <= kStreamExactMaxSize) {
+                voxel::VoxelTree full(8);
+                world::buildTerrain(full, options.sceneSize, /*watertight*/ true);
+                const std::vector<voxel::LodMaterial> lodMats = lodMaterials(materials);
+                passed = checkStreamExact(voxelWorld, full, lodMats, camera, scale, options.editWorkers) && passed;
+            } else {
+                TV_LOG_INFO("stream-check (b): skipped (--scene-size above %u)", kStreamExactMaxSize);
+            }
+            const voxel::LodData worldLod = worldLodData(voxelWorld);
+            if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options, counting, &worldLod,
+                                 renderer.lastObjectSlots(), nullptr))
+                passed = false;
+            TV_LOG_INFO("stream-check frame 0: %s", passed ? "PASSED" : "FAILED");
+            if (!passed) runFailed = true;
+        }
         if (temporalFrame) {
             // Idle the device, so the history and the visibility readback are both this frame's.
             context.waitIdle();
@@ -4173,6 +4638,29 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
             runFailed = true;
         }
     }
+    // --stream-check, the last frame (settled at the fly's end): the tiers within the hysteresis band,
+    // the world's own checks and the traversal check of that frame.
+    if (streamChecking) {
+        if (!lastFrameRecorded) {
+            TV_LOG_ERROR("stream-check: the last frame was not rendered");
+            runFailed = true;
+        } else {
+            const uint32_t renderHeight = streamRenderHeight(options, swapchain.extent());
+            const float scale = voxel::lodScale(options.lodBias, std::tan(0.5f * camera.verticalFov), renderHeight);
+            bool passed = checkStreamTiers(voxelWorld, *streamSource, streamSettings, camera.position, scale,
+                                           /*strict*/ false, "stream-check (c) last frame");
+            if (options.sceneSize <= kStreamValidateMaxSize && !voxelWorld.validate()) {
+                TV_LOG_ERROR("stream-check (c): World::validate failed at the last frame");
+                passed = false;
+            }
+            const voxel::LodData worldLod = worldLodData(voxelWorld);
+            if (!verifyLastFrame(voxelWorld.view(), renderer, verifyReadback, options, lastFrameCounted, &worldLod,
+                                 renderer.lastObjectSlots(), nullptr))
+                passed = false;
+            TV_LOG_INFO("stream-check last frame: %s", passed ? "PASSED" : "FAILED");
+            if (!passed) runFailed = true;
+        }
+    }
     if (verifying || editChecking || screenshotting) {
         if (!lastFrameRecorded) {
             TV_LOG_ERROR("verify/screenshot: the last frame was not rendered");
@@ -4187,6 +4675,13 @@ static void runScoped(const AppOptions& options, bool& validationActive, bool& r
                     runFailed = true;
                 // The world's LOD against a full rebuild, so the check above is not only
                 // comparing the world with itself (--edit-check validates in runEditCheck).
+                // A streamed world has tier requests pending after the last frame: drain them (the GPU
+                // copy is not used after this) before the validation.
+                if (verifying && streaming) {
+                    voxel::CommitOptions drain;
+                    drain.wait = true;
+                    voxelWorld.commit(drain);
+                }
                 if (verifying && !voxelWorld.validate()) runFailed = true;
             }
             if (screenshotting) {

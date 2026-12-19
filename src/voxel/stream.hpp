@@ -1,0 +1,87 @@
+#pragma once
+// Streaming (M12, docs/PLAN.md §6 "As built (M12)"): chunk sources and the distance policy
+// that picks each chunk's tier.
+//
+// Tiers (ChunkTier). A resident chunk is either Full (every voxel, editable) or coarse: tier
+// L2 / L3 / L4 keeps the chunk's nodes of level >= 2 / 3 / 4 (truncate.hpp), so the
+// traversal stops inside it at cells of truncatedCellSize(tier) = 8 / 32 / 128 voxels or
+// larger. Absent = not resident (draws nothing).
+//
+// Policy (StreamPolicy::desiredTier). For the chunk with min corner chunkMin, let d be the
+// distance from the camera to the chunk's box [chunkMin, chunkMin + 256) (0 inside),
+// minus `prefetch` (clamped at 0). With scale = lodScale(streamBias, tanHalfFovY, height)
+// (lod.hpp), the chunk gets the coarsest tier t in {L4, L3, L2} with
+//     d * scale >= truncatedCellSize(t) * (1 + kStreamSafety)
+// and Full if none qualifies; Absent if d > viewDistance (viewDistance <= 0: unlimited) or
+// the source has no content there. Every point of the chunk is at least d from the camera,
+// so every group of a truncated node satisfies lodIsLeaf at lodScale(streamBias): with
+// lodBias >= streamBias (and a still camera, prefetch 0) a fully streamed view is the same
+// image as the fully resident world (truncate.hpp). A larger streamBias trades visible
+// coarsening at mid distance for memory.
+//
+// Hysteresis (StreamPolicy::update): a chunk is moved to a finer tier as soon as the policy
+// asks; it is moved to a coarser tier (or Absent) only when the policy asks for it with d
+// shrunk by kStreamHysteresis (d / kStreamHysteresis still qualifies), so a camera hovering
+// at a threshold does not make a chunk flip every frame.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "core/math.hpp"
+#include "voxel/tree.hpp"
+
+namespace tv::voxel {
+
+enum class ChunkTier : uint8_t { Absent = 0, Full = 1, L2 = 2, L3 = 3, L4 = 4 };
+
+inline constexpr float kStreamSafety = 1.0f / 64.0f; // float rounding margin of the policy
+inline constexpr float kStreamHysteresis = 1.25f;
+
+// Where streamed content comes from. Deterministic and thread-safe: World calls generate()
+// on its worker threads, concurrently.
+class ChunkSource {
+public:
+    virtual ~ChunkSource() = default;
+    // All content lies inside [boundsMin, boundsMax) (voxels, world coordinates).
+    virtual ivec3 boundsMin() const = 0;
+    virtual ivec3 boundsMax() const = 0;
+    // False only if the chunk at chunkMin (a multiple of 256) certainly has no solid voxel.
+    // Cheap after the first call for a chunk column (implementations may cache).
+    virtual bool mayHaveContent(ivec3 chunkMin) const = 0;
+    // Writes the chunk's voxels inside the chunk-local box [localMin, localMax) (within
+    // [0, 256)^3) into `chunk` (a VoxelTree of level kChunkLevel in chunk-local coordinates,
+    // world voxel = chunkMin + local). Voxels of `chunk` outside the box are left alone.
+    // World uses sub-boxes to read a neighbour's border layer without generating it whole.
+    virtual void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, VoxelTree& chunk) const = 0;
+};
+
+struct StreamSettings {
+    float streamBias = 2.0f;     // pixels per truncated cell (>= lodBias would be invisible)
+    float viewDistance = 0.0f;   // voxels; 0 = unlimited
+    float prefetch = 0.0f;       // voxels subtracted from d (motion margin)
+};
+
+struct StreamRequest {
+    ivec3 chunkMin{};
+    ChunkTier tier = ChunkTier::Absent;
+    float distance = 0.0f; // d of the policy (priority: nearer first)
+};
+
+class StreamPolicy {
+public:
+    // Pure function of the inputs (no hysteresis). scale = lodScale(streamBias, ...).
+    static ChunkTier desiredTier(ivec3 chunkMin, vec3 camera, float scale, const StreamSettings& s,
+                                 bool hasContent);
+    // Requests for every chunk of the source's bounds whose tier should change from
+    // `current` (a function chunkMin -> committed or requested tier), applying the hysteresis
+    // rule, sorted by distance (ties z, y, x). Chunks the source says have no content are
+    // never requested (except to make a resident one Absent).
+    // Cost: one desiredTier per chunk of the bounds within viewDistance (+ hysteresis);
+    // callers run it when the camera has moved or tiers changed, not necessarily every frame.
+    static std::vector<StreamRequest> update(const ChunkSource& source, vec3 camera, float scale,
+                                             const StreamSettings& s,
+                                             const std::function<ChunkTier(ivec3)>& current);
+};
+
+} // namespace tv::voxel

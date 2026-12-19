@@ -39,6 +39,16 @@ struct TerrainDesc {
     float sandLine = 36.0f;
     bool storeNormals = true;     // heightfield-gradient normal normalize(-dh/dx, 1, -dh/dz),
                                   // octahedral-encoded, same for every voxel of a column
+    // M12: the tree holds the world shifted by -origin: world voxel p is written at tree
+    // position p - origin (clipped to the tree). minCorner/maxExclusive, heights, noise and
+    // material bands are all in world coordinates, so generating a region chunk by chunk
+    // (origin = chunkMin, region clipped to the chunk) writes exactly the voxels a single
+    // generation of the whole region writes.
+    ivec3 origin{0, 0, 0};
+    // M12: steep slopes: a column also stores the voxels down to (and including) the
+    // surface height of its lowest 4-neighbour (columns outside the region count as their
+    // own height), so the side walls of steep steps have no holes. false = `shell` only.
+    bool watertight = false;
 };
 // Heightfield terrain: column (x,z) is solid for y - minCorner.y < height(x,z). Replaces the
 // region's previous contents (voxels in the region that are not terrain are erased). Material
@@ -48,6 +58,15 @@ struct TerrainDesc {
 // a tile that lie entirely above the tile's maximum height (or below its minimum - shell) are
 // skipped without evaluating voxels.
 void generateTerrain(voxel::VoxelTree& tree, const TerrainDesc& desc);
+// M12 (streaming): generateTerrain restricted to writing the world voxels inside
+// [windowMin, windowMax) (world coordinates; the region, watertight neighbours and heights are
+// still the whole desc's, so windows of a region together write what one generateTerrain does).
+void generateTerrainWindow(voxel::VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
+                           ivec3 windowMax);
+// M12: the y range [lowY, highY] (world voxels) of every voxel the columns x in [x0, x1),
+// z in [z0, z1) of the region can store; false if those columns store nothing.
+bool terrainStoredRange(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+                        int32_t& lowY, int32_t& highY);
 
 // `count` solid spheres with radii in [minRadius, maxRadius], centres uniformly inside the
 // region; materials cycle through kStone, kDirt, kSand. Spheres are written with fillSphere

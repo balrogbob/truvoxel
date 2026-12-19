@@ -620,10 +620,13 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lightCount = scene.lightCount();
     uniforms.lightTotalPower = scene.lightTotalPower();
     // Level of detail (M7, voxel/lod.hpp): the same LodView for every traversal of the frame.
+    // Truncated nodes (M12, lod.hpp "Truncation") need the LOD nodes and records bound even with
+    // the distance LOD off; then lodScale stays 0 (no distance leaves).
+    const bool lodBound = params.lod.enabled || params.lod.truncated;
     uniforms.lodScale =
         params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
-    uniforms.lodNodes = params.lod.enabled ? scene.lod() : 0;
-    uniforms.lodRecords = params.lod.enabled ? scene.lodRecords() : 0;
+    uniforms.lodNodes = lodBound ? scene.lod() : 0;
+    uniforms.lodRecords = lodBound ? scene.lodRecords() : 0;
 
     // M11 backend. Hardware with the scene available (and decomposable: rootLevel >= 2): the
     // hw_build pass (below) writes hwTlas and hwPrims once the build is recorded; the cull mask

@@ -12,6 +12,7 @@
 #include "world/noise.hpp"
 
 namespace tv::world {
+
 namespace {
 
 using voxel::childCoord;
@@ -49,9 +50,13 @@ struct Box {
     }
 };
 
+Box intersect(const Box& a, const Box& b) {
+    return Box{max(a.lo, b.lo), min(a.hi, b.hi)};
+}
+
 // Packs one brick from per-voxel attributes (material 0 = empty) into the sampler outputs.
 // buildRegion rounds the region out to whole bricks, so voxels of the brick outside `box`
-// keep whatever the tree already holds.
+// keep whatever the tree already holds. `box` and `origin` are in tree coordinates.
 void commitBrick(const VoxelTree& tree, ivec3 origin, const Box& box,
                  std::array<VoxelAttr, 64>& cell, uint64_t& mask, VoxelAttr* attrs) {
     if (!box.containsBrick(origin)) {
@@ -75,20 +80,22 @@ void commitBrick(const VoxelTree& tree, ivec3 origin, const Box& box,
     }
 }
 
-// Fills the box voxel by voxel: fn(p) returns the attribute of voxel p (material 0 = empty)
-// and is only called for voxels inside the box.
+// Fills the world box (voxels p with p in `worldBox`, tree position p - origin) voxel by voxel:
+// fn(p) returns the attribute of world voxel p (material 0 = empty) and is only called for
+// voxels inside the box.
 template <typename VoxelFn>
-void buildBoxed(VoxelTree& tree, const Box& box, VoxelFn&& fn) {
+void buildBoxed(VoxelTree& tree, const Box& worldBox, ivec3 origin, VoxelFn&& fn) {
+    const Box box{worldBox.lo - origin, worldBox.hi - origin};
     if (box.empty())
         return;
-    tree.buildRegion(box.lo, box.hi, [&](ivec3 origin, uint64_t& mask, VoxelAttr* attrs) {
+    tree.buildRegion(box.lo, box.hi, [&](ivec3 treeOrigin, uint64_t& mask, VoxelAttr* attrs) {
         std::array<VoxelAttr, 64> cell{};
         for (uint32_t i = 0; i < 64; ++i) {
-            const ivec3 p = origin + childCoord(i);
+            const ivec3 p = treeOrigin + childCoord(i);
             if (box.contains(p))
-                cell[i] = fn(p);
+                cell[i] = fn(p + origin);
         }
-        commitBrick(tree, origin, box, cell, mask, attrs);
+        commitBrick(tree, treeOrigin, box, cell, mask, attrs);
     });
 }
 
@@ -99,8 +106,8 @@ float terrainHeight(const TerrainDesc& desc, int32_t x, int32_t z) {
     return desc.baseHeight + desc.amplitude * fbm2(p, desc.octaves, desc.seed);
 }
 
-// Heights of the columns [x0, x1) x [z0, z1) plus a one-column border, so that normals can
-// use central differences across the edges of the columns.
+// Heights of the columns [x0, x1) x [z0, z1) plus a one-column border, so that normals and
+// the watertight neighbour rule can use the columns next to the edges.
 class Heightfield {
 public:
     Heightfield(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1)
@@ -129,24 +136,50 @@ private:
 // Material band of a column, from its height relative to TerrainDesc::snowLine / sandLine.
 enum class Band : uint8_t { Grass, Sand, Snow };
 
+// Local y of the true top solid voxel of a column with height h: ceil(h) - 1.
+int32_t surfaceOf(float h) {
+    return static_cast<int32_t>(std::ceil(clampHeight(h))) - 1;
+}
+
 // Terrain data of one column, derived from the cached heights.
 struct Column {
     int32_t surface = -1; // local y of the true top solid voxel: ceil(height) - 1
     int32_t top = -1;     // local y of the highest stored voxel: min(surface, regionTop)
+    int32_t low = 0;      // local y of the lowest stored voxel (0 when unshelled)
     uint16_t normal = 0;
     Band band = Band::Grass;
 };
 
+// `region` is the whole terrain region (TerrainDesc::minCorner/maxExclusive), which decides
+// which neighbours count for the watertight rule, whatever window is being written.
 Column describeColumn(const TerrainDesc& desc, const Heightfield& field, int32_t x, int32_t z,
-                      int32_t regionTop) {
+                      const Box& region) {
     const float h = field.at(x, z);
+    const int32_t regionTop = region.hi.y - region.lo.y - 1;
     Column c;
-    c.surface = static_cast<int32_t>(std::ceil(clampHeight(h))) - 1;
+    c.surface = surfaceOf(h);
     c.top = std::min(c.surface, regionTop);
     if (h >= desc.snowLine)
         c.band = Band::Snow;
     else if (h < desc.sandLine)
         c.band = Band::Sand;
+    if (desc.shell != 0) {
+        const int32_t shell = static_cast<int32_t>(desc.shell);
+        int32_t low = c.top + 1 - shell;
+        if (desc.watertight) {
+            // Lowest of the 4-neighbour heights; a neighbour outside the region counts as h.
+            float lowest = clampHeight(h);
+            const int32_t nx[4] = {x - 1, x + 1, x, x};
+            const int32_t nz[4] = {z, z, z - 1, z + 1};
+            for (int k = 0; k < 4; ++k) {
+                if (nx[k] >= region.lo.x && nx[k] < region.hi.x && nz[k] >= region.lo.z &&
+                    nz[k] < region.hi.z)
+                    lowest = std::min(lowest, clampHeight(field.at(nx[k], nz[k])));
+            }
+            low = std::min(low, surfaceOf(lowest));
+        }
+        c.low = std::max(low, 0);
+    }
     if (desc.storeNormals) {
         const float dhdx = 0.5f * (field.at(x + 1, z) - field.at(x - 1, z));
         const float dhdz = 0.5f * (field.at(x, z + 1) - field.at(x, z - 1));
@@ -173,31 +206,33 @@ int32_t nextTileEdge(int32_t c, int32_t limit) {
     return static_cast<int32_t>(std::min<int64_t>(limit, v - offset + kTileColumns));
 }
 
-// Writes the terrain of the columns [x0, x1) x [z0, z1) inside `region`.
-void generateTile(VoxelTree& tree, const TerrainDesc& desc, const Box& region, int32_t regionTop,
+// Writes the terrain of the columns [x0, x1) x [z0, z1) inside `win` (a window of world
+// voxels, already intersected with the region). Voxels of the window outside the stored band
+// of each column are erased; the rest is written.
+void generateTile(VoxelTree& tree, const TerrainDesc& desc, const Box& region, const Box& win,
                   int32_t x0, int32_t z0, int32_t x1, int32_t z1) {
     const Heightfield field(desc, x0, z0, x1, z1);
     const int32_t spanX = x1 - x0;
     const int32_t spanZ = z1 - z0;
     std::vector<Column> columns(static_cast<std::size_t>(spanX) * static_cast<std::size_t>(spanZ));
-    int32_t lowestTop = std::numeric_limits<int32_t>::max();
+    int32_t lowestLow = std::numeric_limits<int32_t>::max();
     int32_t highestTop = std::numeric_limits<int32_t>::min();
     for (int32_t dz = 0; dz < spanZ; ++dz) {
         for (int32_t dx = 0; dx < spanX; ++dx) {
-            const Column c = describeColumn(desc, field, x0 + dx, z0 + dz, regionTop);
+            const Column c = describeColumn(desc, field, x0 + dx, z0 + dz, region);
             columns[static_cast<std::size_t>(dx) + static_cast<std::size_t>(dz) * static_cast<std::size_t>(spanX)] = c;
-            lowestTop = std::min(lowestTop, c.top);
+            lowestLow = std::min(lowestLow, c.low);
             highestTop = std::max(highestTop, c.top);
         }
     }
 
-    // Stored voxels of the tile lie in local y [lowestTop + 1 - shell, highestTop] (from the
-    // region bottom when unshelled). Bricks outside that band hold no voxels and are not
-    // visited; the slabs above and below are erased instead, so the region ends up empty there.
-    const bool shelled = desc.shell != 0;
-    const int32_t shell = static_cast<int32_t>(desc.shell);
-    int64_t yLo = int64_t{region.lo.y} + (shelled ? std::max<int64_t>(int64_t{lowestTop} + 1 - shell, 0) : 0);
-    yLo -= ((yLo % 4) + 4) % 4; // brick aligned
+    // Stored voxels of the tile lie in local y [lowestLow, highestTop]. Bricks outside that band
+    // hold no voxels and are not visited; the slabs above and below are erased instead, so the
+    // region ends up empty there. The band's bottom is brick aligned in tree coordinates.
+    int64_t yLo = int64_t{region.lo.y} + lowestLow;
+    int64_t aligned = yLo - desc.origin.y;
+    aligned -= ((aligned % 4) + 4) % 4;
+    yLo = aligned + desc.origin.y;
     yLo = std::max<int64_t>(yLo, region.lo.y);
     int64_t yHi = int64_t{region.lo.y} + int64_t{highestTop} + 1;
     yHi = std::clamp<int64_t>(yHi, region.lo.y, region.hi.y);
@@ -205,20 +240,27 @@ void generateTile(VoxelTree& tree, const TerrainDesc& desc, const Box& region, i
     const int32_t y0 = static_cast<int32_t>(yLo);
     const int32_t y1 = static_cast<int32_t>(yHi);
 
-    if (region.lo.y < y0)
-        tree.eraseBox(ivec3(x0, region.lo.y, z0), ivec3(x1, y0, z1));
-    if (y1 < region.hi.y)
-        tree.eraseBox(ivec3(x0, y1, z0), ivec3(x1, region.hi.y, z1));
+    // Window parts outside the band are erased (the window's own y range only).
+    const ivec3 colLo(x0, 0, z0);
+    const ivec3 colHi(x1, 0, z1);
+    const int32_t below = std::min(y0, win.hi.y);
+    if (win.lo.y < below)
+        tree.eraseBox(ivec3(colLo.x, win.lo.y, colLo.z) - desc.origin,
+                      ivec3(colHi.x, below, colHi.z) - desc.origin);
+    const int32_t above = std::max(y1, win.lo.y);
+    if (above < win.hi.y)
+        tree.eraseBox(ivec3(colLo.x, above, colLo.z) - desc.origin,
+                      ivec3(colHi.x, win.hi.y, colHi.z) - desc.origin);
 
-    const Box stored{ivec3(x0, y0, z0), ivec3(x1, y1, z1)};
-    buildBoxed(tree, stored, [&](ivec3 p) -> VoxelAttr {
+    const Box stored{ivec3(x0, std::max(y0, win.lo.y), z0), ivec3(x1, std::min(y1, win.hi.y), z1)};
+    buildBoxed(tree, stored, desc.origin, [&](ivec3 p) -> VoxelAttr {
         const std::size_t index = static_cast<std::size_t>(p.x - x0) +
                                   static_cast<std::size_t>(p.z - z0) * static_cast<std::size_t>(spanX);
         const Column& c = columns[index];
         const int32_t localY = p.y - desc.minCorner.y;
         if (localY > c.top)
             return {};
-        if (shelled && localY < c.top + 1 - shell)
+        if (localY < c.low)
             return {};
         return VoxelAttr{terrainMaterial(c.band, c.surface - localY), c.normal};
     });
@@ -249,20 +291,48 @@ private:
 
 } // namespace
 
-void generateTerrain(VoxelTree& tree, const TerrainDesc& desc) {
+void generateTerrainWindow(VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
+                           ivec3 windowMax) {
     const Box region{desc.minCorner, desc.maxExclusive};
-    if (region.empty())
+    const Box win = intersect(region, Box{windowMin, windowMax});
+    if (win.empty())
         return;
-    const int32_t regionTop = region.hi.y - region.lo.y - 1; // local y of the top voxel
-    for (int32_t x0 = region.lo.x; x0 < region.hi.x;) {
-        const int32_t x1 = nextTileEdge(x0, region.hi.x);
-        for (int32_t z0 = region.lo.z; z0 < region.hi.z;) {
-            const int32_t z1 = nextTileEdge(z0, region.hi.z);
-            generateTile(tree, desc, region, regionTop, x0, z0, x1, z1);
+    for (int32_t x0 = win.lo.x; x0 < win.hi.x;) {
+        const int32_t x1 = nextTileEdge(x0, win.hi.x);
+        for (int32_t z0 = win.lo.z; z0 < win.hi.z;) {
+            const int32_t z1 = nextTileEdge(z0, win.hi.z);
+            generateTile(tree, desc, region, win, x0, z0, x1, z1);
             z0 = z1;
         }
         x0 = x1;
     }
+}
+
+bool terrainStoredRange(const TerrainDesc& desc, int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+                        int32_t& lowY, int32_t& highY) {
+    const Box region{desc.minCorner, desc.maxExclusive};
+    if (region.empty())
+        return false;
+    const Box cols = intersect(region, Box{ivec3(x0, region.lo.y, z0), ivec3(x1, region.hi.y, z1)});
+    if (cols.lo.x >= cols.hi.x || cols.lo.z >= cols.hi.z)
+        return false;
+    const Heightfield field(desc, cols.lo.x, cols.lo.z, cols.hi.x, cols.hi.z);
+    int32_t low = std::numeric_limits<int32_t>::max();
+    int32_t high = std::numeric_limits<int32_t>::min();
+    for (int32_t z = cols.lo.z; z < cols.hi.z; ++z) {
+        for (int32_t x = cols.lo.x; x < cols.hi.x; ++x) {
+            const Column c = describeColumn(desc, field, x, z, region);
+            low = std::min(low, region.lo.y + c.low);
+            high = std::max(high, region.lo.y + c.top);
+        }
+    }
+    lowY = low;
+    highY = high;
+    return true;
+}
+
+void generateTerrain(VoxelTree& tree, const TerrainDesc& desc) {
+    generateTerrainWindow(tree, desc, desc.minCorner, desc.maxExclusive);
 }
 
 void generateSpheres(VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, uint32_t count,
@@ -290,7 +360,7 @@ void generateRandom(VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, float 
                     uint32_t seed) {
     const Box box{minCorner, maxExclusive};
     const double threshold = static_cast<double>(density);
-    buildBoxed(tree, box, [&](ivec3 p) -> VoxelAttr {
+    buildBoxed(tree, box, ivec3{}, [&](ivec3 p) -> VoxelAttr {
         const double u = static_cast<double>(hash3(p.x, p.y, p.z, seed)) / 4294967296.0;
         if (!(u < threshold))
             return {};
@@ -302,7 +372,7 @@ void generateRandom(VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, float 
 void generateBlobs(VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, float wavelength,
                    float threshold, uint32_t seed) {
     const Box box{minCorner, maxExclusive};
-    buildBoxed(tree, box, [&](ivec3 p) -> VoxelAttr {
+    buildBoxed(tree, box, ivec3{}, [&](ivec3 p) -> VoxelAttr {
         // Sample at voxel centres, in units of the wavelength.
         const vec3 q = (vec3(p) + vec3(0.5f)) / wavelength;
         if (fbm3(q, 4, seed) > threshold)

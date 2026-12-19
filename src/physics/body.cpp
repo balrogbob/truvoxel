@@ -21,7 +21,8 @@ template <typename F>
 void walkBricks(TreeView v, uint32_t idx, uint32_t level, ivec3 origin, F& f) {
     const Node& n = v.nodes[idx];
     const uint64_t m = n.mask();
-    if (m == 0)
+    // A truncated node (M12) has no stored children: the region below it reads as empty.
+    if (m == 0 || voxel::isTruncated(n))
         return;
     if (level == 1) {
         f(origin, m);

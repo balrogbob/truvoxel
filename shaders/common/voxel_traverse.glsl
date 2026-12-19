@@ -22,8 +22,9 @@ struct TvHit {
     uint level;  // lodLevel e of the hit cell (RayHit::lodLevel); 0 for a voxel
 };
 
-// LOD state of one frame (lod.hpp, LodView). scale <= 0 (or no node data) = LOD off: the
-// traversal never dereferences nodes then.
+// LOD state of one frame (lod.hpp, LodView). scale <= 0 = distance LOD off: no distance leaves.
+// No node data (nodes == 0) = LOD off and the tree has no truncated nodes. With node data the
+// traversal reads the NodeLod of a truncated node (M12) even when scale <= 0.
 struct TvLod {
     TvNodeLodRef nodes;  // NodeLod[node count], parallel to the nodes
     vec3 camera;         // tree space (FrameUniforms::cameraPosition)
@@ -214,8 +215,9 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
         // Descend while the child is a node. Stop at an empty cell (skip it; size and cellMin
         // are set for the exit below) or at a solid cell (hit). With LOD on (lodOn) each node of
         // level L is checked in this order (lod.hpp, raycast.cpp lod steps 1, 3); with LOD off
-        // only steps 2 and 4 run, which is the pre-M7 plain descent:
-        // 1. the group of v (2 x 2 x 2 children, size 2 sc) if it is a leaf;
+        // only steps 2 and 4 run, which is the pre-M7 plain descent. A truncated node (level >= 2)
+        // runs step 1 unconditionally and never descends (its children are not stored):
+        // 1. the group of v (2 x 2 x 2 children, size 2 sc) if it is a leaf (always, when truncated);
         // 2. the child of v: at L == 1 the voxel itself;
         // 3. at L >= 2 the child if it is a leaf: solid iff its mask bit and its collapsed bit;
         // 4. otherwise the child node if its mask bit is set, else an empty child.
@@ -235,11 +237,15 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
             const uint nodeIdx = nodeAt[level];
             const uvec4 n = nodes.n[nodeIdx];
 
-            // 1. Group leaf (lod.hpp step 1), LOD on only.
-            if (lodOn) {
+            // 1. Group leaf (lod.hpp step 1). A truncated node (M12, level >= 2, TV_NODE_TRUNCATED)
+            // always stops here, whatever lodIsLeaf says and with the distance LOD off (lod.hpp
+            // "Truncation"); its LOD nodes are bound (the renderer guarantees it). The short
+            // circuit keeps the non-truncated evaluation identical to the LOD-on path.
+            const bool truncated = level >= 2 && (n.w & TV_NODE_TRUNCATED) != 0u;
+            if (lodOn || truncated) {
                 const int gsize = 2 * sc;
                 const ivec3 gmin = ivec3(v.x & ~(gsize - 1), v.y & ~(gsize - 1), v.z & ~(gsize - 1));
-                if (tvLodIsLeaf(lod, gmin, gsize)) {
+                if (truncated || tvLodIsLeaf(lod, gmin, gsize)) {
                     const uint g = (lx >> 1u) | ((ly >> 1u) << 1u) | ((lz >> 1u) << 2u); // childGroup
                     const TvNodeLod ln = lod.nodes.l[nodeIdx];
                     if (((ln.b.x >> g) & 1u) != 0u) {

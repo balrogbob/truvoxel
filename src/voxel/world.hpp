@@ -83,6 +83,38 @@
 // worker: a chunk's rebuild typically appears one or two commits after its edit.
 // workerThreads (constructor): 0 = max(1, hardware_concurrency - 1); 1 = still a background
 // thread. The public API is not thread-safe (main thread only).
+//
+// Streaming (M12, stream.hpp, truncate.hpp, docs/PLAN.md §6 "As built (M12)"). Every chunk
+// has a committed tier (ChunkTier): chunks made by edits or fromTree are Full. requestTier()
+// asks for another one; requests are jobs like dirty chunks (same budget, maxChunks, and
+// workers) and are submitted after the dirty chunks of the commit, nearest `priority` first.
+//   - Content of a request: the chunk's retained full tree if it has one (a chunk that was
+//     edited, or made by fromTree/edits in a World without a source, keeps its full tree in
+//     CPU memory when it leaves Full: the source could not give it back), else the source
+//     (setSource) generates it on the worker. A chunk with neither (no source, never had
+//     content) becomes Absent.
+//   - The worker builds the full chunk's block and subtree LOD exactly as for an edit, with
+//     the border taken from the neighbours: a Full neighbour's tree (snapshot on the main
+//     thread, as now), a retained tree, or the source's generate() on the 4-voxel layer
+//     touching the face. For a coarse tier it then truncates the result (truncateTree on
+//     the chunk's tree with keepLevel = tier: L4 keeps only the chunk root, flagged
+//     truncated, and the chunk's block is empty) and returns that instead.
+//   - Integration places the result like a rebuilt chunk; the chunk root's sums are those
+//     of the full content, so the top region's LOD (and the image) is as if the chunk were
+//     Full. A chunk with no solid voxel after generation is Absent (as an empty chunk now).
+//   - A request for the committed tier (and no newer request) is dropped. A newer request
+//     replaces an older one not yet submitted; a request made while a job for the chunk is
+//     in flight is submitted after that result is integrated.
+//   - LOD-dirty coarse chunks (a Full neighbour was edited at the border) are rebuilt the
+//     same way (from the retained tree or the source).
+// Edits only change Full chunks: an edit (or part of one) inside a chunk that is not Full is
+// dropped and counted in editsDropped() (callers keep edits near the camera, where chunks are
+// Full). get()/readBrick() report non-Full chunks as empty. A Full chunk edited and then
+// requested coarse keeps its full tree (retained) so a later Full request restores it.
+// validate() checks coarse chunks against the truncation of their full content (regenerated
+// from the retained tree or the source).
+// view() of a World with coarse chunks has truncated nodes: traverse it with lodNodes()
+// (lod.hpp, "Truncation"); hasTruncation() says whether any chunk is coarse.
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -92,6 +124,7 @@
 #include "core/math.hpp"
 #include "voxel/format.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/stream.hpp"
 #include "voxel/tree.hpp"
 #include "voxel/tree_view.hpp"
 
@@ -128,12 +161,14 @@ struct CommitResult {
     bool lodRecordsGrown = false; // lodNodes grow with nodes (same length)
     bool lightsChanged = false;
     // M11: min corners of the chunks whose voxels this commit integrated (the dirty chunks
-    // rebuilt, emptied chunks included; not LOD-dirty-only chunks), sorted by z, y, x, no
+    // rebuilt, emptied chunks included, and (M12) chunks whose tier changed; not
+    // LOD-dirty-only chunks), sorted by z, y, x, no
     // duplicates. Their fine boxes (hw_boxes.hpp) may have changed; the coarse boxes may have
     // changed iff this is non-empty. A full world upload after construction is not a commit:
     // consumers rebuild everything then.
     std::vector<ivec3> chunksChanged;
     uint32_t chunksRebuilt = 0;      // results integrated in this commit (voxels changed)
+    uint32_t chunksStreamed = 0;     // M12: tier-request results integrated in this commit
     uint32_t chunksLodRebuilt = 0;   // integrated results of LOD-dirty-only chunks
     uint32_t chunksPending = 0;      // dirty or LOD-dirty chunks not yet submitted
     uint32_t chunksInFlight = 0;     // jobs running after this commit
@@ -176,7 +211,26 @@ public:
     void eraseSphere(vec3 center, float radius);
     void buildRegion(ivec3 minCorner, ivec3 maxExclusive, const VoxelTree::BrickSampler& sampler);
 
-    bool dirty() const; // any chunk dirty, LOD-dirty or in flight
+    // Streaming (see above). setSource before requesting tiers of chunks that have no
+    // retained tree. The source is shared with the workers (kept alive by the World).
+    void setSource(std::shared_ptr<const ChunkSource> source);
+    void requestTier(ivec3 chunkMin, ChunkTier tier, float priority = 0.0f);
+    ChunkTier chunkTier(ivec3 chunkMin) const;          // committed tier (Absent if none)
+    ChunkTier requestedTier(ivec3 chunkMin) const;      // pending request, else committed
+    bool hasTruncation() const;                          // any committed coarse chunk
+    struct StreamStats {
+        uint32_t chunks[5] = {};      // committed chunks per tier (index = ChunkTier value)
+        uint32_t requestsPending = 0; // tier requests not yet submitted
+        uint32_t retained = 0;        // full trees kept for non-Full chunks
+        uint64_t retainedBytes = 0;
+        uint64_t editsDropped = 0;    // edits that hit a non-Full chunk (since construction)
+        uint64_t generated = 0;       // chunks generated by the source (since construction)
+        uint64_t contentVoxels = 0;   // solid voxels of the full content of every committed
+                                      // chunk, whatever its tier (the world's size)
+    };
+    StreamStats streamStats() const;
+
+    bool dirty() const; // any chunk dirty, LOD-dirty, requested or in flight
     CommitResult commit(const CommitOptions& options = {});
     // Re-lays the flat arrays out with no free blocks (as fromTree does). Invalidates
     // indices; the caller uploads everything. Pending edits are committed first.

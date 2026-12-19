@@ -19,6 +19,9 @@ std::optional<VoxelAttr> TreeView::get(ivec3 p) const {
         return std::nullopt;
     uint32_t n = 0;
     for (uint32_t level = rootLevel; level > 1; --level) {
+        // A truncated node's children are not stored: the region below it reads as empty.
+        if (isTruncated(nodes[n]))
+            return std::nullopt;
         const uint64_t m = nodes[n].mask();
         const int shift = 2 * (static_cast<int>(level) - 1);
         const uint32_t i = childIndex(ivec3((p.x >> shift) & 3, (p.y >> shift) & 3,
@@ -39,6 +42,9 @@ std::optional<uint32_t> TreeView::nodeAt(ivec3 p, uint32_t level) const {
         return std::nullopt;
     uint32_t n = 0;
     for (uint32_t l = rootLevel; l > level; --l) {
+        // Below a truncated node nothing is stored (nodeAt of the node itself still works).
+        if (isTruncated(nodes[n]))
+            return std::nullopt;
         const uint64_t m = nodes[n].mask();
         const int shift = 2 * (static_cast<int>(l) - 1);
         const uint32_t i = childIndex(ivec3((p.x >> shift) & 3, (p.y >> shift) & 3,

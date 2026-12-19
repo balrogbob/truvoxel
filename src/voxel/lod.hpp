@@ -39,6 +39,17 @@
 // With LOD off (no LOD data or scale <= 0) steps 1 and 3 never fire and this is the plain
 // tree: the cell is the voxel when solid (e = 0) and the coarsest empty child otherwise.
 //
+// Truncation (M12, format.hpp kNodeTruncated). At a truncated node N (level L >= 2) step 1
+// fires whatever lodIsLeaf says, also with scale <= 0: the cell is the group of v
+// (groupMin, e = 2L - 1), solid iff bit g of lod[N].groups, record = groupRecord(N, g).
+// This needs the LOD nodes: a traversal of a tree that has truncated nodes must be given
+// them (LodView::nodes non-empty; asserted when a truncated node is reached without them).
+// LOD is "on" (distance leaves) iff LodView::enabled(); truncation applies whenever
+// LodView::nodes is non-empty. The LOD data of a truncated node is the data its full
+// subtree had (World builds it before dropping the children), so where every group of a
+// truncated node is a lodIsLeaf leaf anyway, the traversal is the same as on the full tree
+// (hit cell, t, normal, record content).
+//
 // Collapsed data (NodeLod, built bottom-up by buildLod, one per node, parallel to
 // tree.nodes()):
 //   level 1 node: collapsed = mask (a voxel is solid as itself).

@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <string>
 
+#include <memory>
+
 #include "render/camera.hpp"
 
 namespace tv::voxel {
 class VoxelTree;
+class ChunkSource;
 }
 
 namespace tv::world {
@@ -37,6 +40,16 @@ struct SceneInfo {
     Camera defaultCamera;
     double buildSeconds = 0.0;
 };
+
+// M12: the terrain scene of `size` as a streamed chunk source: its content is exactly what
+// buildScene(tree, Terrain, size) writes into a rootLevel-8 tree, with TerrainDesc::watertight
+// set to `watertight` (buildScene's terrain uses false). `size` 64..32768, multiple of 64
+// (beyond 16384 the tree is not built whole; only streamed). info receives the description
+// and default camera buildScene would give (buildSeconds 0).
+std::shared_ptr<voxel::ChunkSource> terrainSource(uint32_t size, bool watertight, SceneInfo* info = nullptr);
+// Same terrain built into a tree (for comparisons with the streamed world): equal to
+// buildScene(tree, Terrain, size) when watertight is false.
+SceneInfo buildTerrain(voxel::VoxelTree& tree, uint32_t size, bool watertight);
 
 // Clears `tree` (must be rootLevel 8) and builds the scene. `size` is in voxels (columns per
 // side for terrain), 64..16384, multiple of 64 (asserted). Terrain: placed at the centre of

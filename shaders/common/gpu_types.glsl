@@ -125,7 +125,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tv
     TvMaterial m[];
 };
 
-// voxel::Node: uvec4(maskLo, maskHi, childBase, reserved).
+// voxel::Node: uvec4(maskLo, maskHi, childBase, reserved). reserved bit 0 = truncated (M12,
+// format.hpp kNodeTruncated): at level >= 2 the node has no stored children; its groups are the
+// LOD cells (voxel_traverse.glsl, lod.hpp "Truncation").
+#define TV_NODE_TRUNCATED 1u
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvNodeRef {
     uvec4 n[];
 };

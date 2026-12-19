@@ -22,7 +22,9 @@ namespace {
 constexpr uint32_t kFineLevel = kHwFineExponent / 2;
 
 // Appends the fine boxes below `node` (at `level` >= kFineLevel, min corner `min`) in tree
-// order. Empty nodes (never stored below the root) add nothing.
+// order. Empty nodes (never stored below the root) add nothing. A truncated node (M12) has no
+// stored children: a truncated level-2 node is still a fine box (its groups are walked), a
+// truncated node above level 2 has no fine boxes at all (its groups are coarse boxes).
 void collectFine(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
                  std::vector<HwBox>& out) {
     const Node& n = tree.nodes[node];
@@ -33,6 +35,8 @@ void collectFine(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
         out.push_back(HwBox{min, kHwFineExponent, kHwBoxWalk});
         return;
     }
+    if (isTruncated(n))
+        return;
     const int32_t sc = levelSize(level - 1);
     for (uint64_t m = mask; m != 0; m &= m - 1) {
         const uint32_t i = static_cast<uint32_t>(std::countr_zero(m));
@@ -48,6 +52,8 @@ void collectFine(TreeView tree, uint32_t node, uint32_t level, ivec3 min,
 // level >= minLevel below it (never the node itself). minLevel = 3 gives every coarse box of
 // the subtree (the root itself gets no box, see hw_boxes.hpp); minLevel = 5 gives the boxes
 // with e >= 9 (a group of a level-L node has e = 2L - 1, a node of level L has e = 2L).
+// A truncated node (M12) gets its group boxes but no node boxes below it and no descent: its
+// children are not stored.
 void collectCoarse(TreeView tree, uint32_t node, uint32_t level, ivec3 min, uint32_t minLevel,
                    std::vector<HwBox>& out) {
     const Node& n = tree.nodes[node];
@@ -64,6 +70,8 @@ void collectCoarse(TreeView tree, uint32_t node, uint32_t level, ivec3 min, uint
                         static_cast<int32_t>(g >> 2) * 2 * sc};
         out.push_back(HwBox{min + off, 2 * level - 1, kHwBoxCell});
     }
+    if (isTruncated(n))
+        return;
     for (uint64_t m = mask; m != 0; m &= m - 1) {
         const uint32_t i = static_cast<uint32_t>(std::countr_zero(m));
         const uint32_t child = n.childBase + rankBelow(mask, i);
@@ -221,7 +229,9 @@ RayHit raycastBoxes(TreeView tree, std::span<const HwBox> fine, std::span<const 
     };
     for (const HwBox& b : fine)
         consider(b);
-    if (lod != nullptr && lod->enabled())
+    // Coarse boxes: with LOD on, and with truncated nodes (M12), whose groups are cells even
+    // with LOD off. Otherwise a coarse box can never hit (LOD off stops at voxels only).
+    if (lod != nullptr && !lod->nodes.empty())
         for (const HwBox& b : coarse)
             consider(b);
     best.steps = steps;

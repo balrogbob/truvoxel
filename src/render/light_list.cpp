@@ -124,6 +124,11 @@ LightList buildLightList(voxel::TreeView tree,
             continue;
         }
 
+        // A truncated node (M12) stores no children: nothing below it is a light (it is
+        // treated as empty; light_list.hpp).
+        if (voxel::isTruncated(n))
+            continue;
+
         // Interior node: push the non-empty children in reverse bit order.
         const int32_t childSize = voxel::levelSize(f.level - 1);
         for (int i = 63; i >= 0; --i) {

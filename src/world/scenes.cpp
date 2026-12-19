@@ -7,8 +7,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 #include "core/log.hpp"
+#include "voxel/stream.hpp"
 #include "voxel/tree.hpp"
 #include "world/generators.hpp"
 
@@ -27,6 +31,98 @@ constexpr int32_t kFloorBaseY = 30000;       // lights scene: floor slab bottom
 constexpr int32_t kFloorThickness = 2;
 constexpr float kLightsCameraPitch = -0.61086524f; // -35 degrees
 constexpr float kOccluderCameraPitch = -0.95993109f; // -55 degrees
+
+// The terrain scene's descriptor (see buildScene): size columns per side, centred in x/z.
+TerrainDesc terrainDesc(uint32_t size, bool watertight) {
+    const int32_t half = static_cast<int32_t>(size / 2);
+    const int32_t s = static_cast<int32_t>(size);
+    const int32_t h = static_cast<int32_t>(size / 2);
+    const float fs = static_cast<float>(size);
+    const ivec3 minCorner(kCentre - half, kTerrainBaseY, kCentre - half);
+    TerrainDesc desc;
+    desc.minCorner = minCorner;
+    desc.maxExclusive = minCorner + ivec3(s, h, s);
+    desc.baseHeight = fs / 8.0f;
+    desc.amplitude = fs / 6.0f;
+    desc.wavelength = fs / 2.0f;
+    desc.octaves = 6;
+    desc.seed = 1;
+    desc.shell = 3;
+    // Band lines are relative to the terrain's own height range (the defaults are absolute
+    // voxel heights that would make every column snow at this size).
+    desc.sandLine = desc.baseHeight - desc.amplitude * 0.25f;
+    desc.snowLine = desc.baseHeight + desc.amplitude * 0.25f;
+    desc.watertight = watertight;
+    return desc;
+}
+
+std::string terrainDescription(uint32_t size) {
+    const float meters = static_cast<float>(size) * kVoxelMeters;
+    char text[160];
+    std::snprintf(text, sizeof text, "terrain %ux%u columns (%.2f m)", size, size,
+                  static_cast<double>(meters));
+    return text;
+}
+
+// Terrain as a streamed source: each chunk is generated from the descriptor with origin = the
+// chunk's min corner, so it holds exactly the voxels the whole-region generation writes there.
+// The y range of a chunk column (256 x 256 columns) is computed once and cached; the cache is
+// shared by the World's worker threads and guarded by a mutex.
+class TerrainSource final : public voxel::ChunkSource {
+public:
+    explicit TerrainSource(const TerrainDesc& desc) : m_desc(desc) {}
+
+    ivec3 boundsMin() const override { return m_desc.minCorner; }
+    ivec3 boundsMax() const override { return m_desc.maxExclusive; }
+
+    bool mayHaveContent(ivec3 chunkMin) const override {
+        const Extent e = columnExtent(chunkMin.x, chunkMin.z);
+        if (!e.any)
+            return false;
+        return chunkMin.y <= e.high && chunkMin.y + kChunk > e.low;
+    }
+
+    void generate(ivec3 chunkMin, ivec3 localMin, ivec3 localMax, voxel::VoxelTree& chunk) const override {
+        TerrainDesc desc = m_desc;
+        desc.origin = chunkMin;
+        generateTerrainWindow(chunk, desc, chunkMin + localMin, chunkMin + localMax);
+    }
+
+private:
+    static constexpr int32_t kChunk = 256;
+
+    struct Extent {
+        bool any = false;
+        int32_t low = 0;  // world y of the lowest stored voxel of any column in the chunk column
+        int32_t high = 0; // world y of the highest stored voxel
+    };
+
+    // Chunk column containing (x, z) (chunk mins are multiples of kChunk).
+    Extent columnExtent(int32_t x, int32_t z) const {
+        const int32_t bx = x - (((x % kChunk) + kChunk) % kChunk);
+        const int32_t bz = z - (((z % kChunk) + kChunk) % kChunk);
+        const uint64_t key = (uint64_t{static_cast<uint32_t>(bx)} << 32) | static_cast<uint32_t>(bz);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto it = m_cache.find(key);
+            if (it != m_cache.end())
+                return it->second;
+        }
+        Extent e;
+        int32_t low = 0;
+        int32_t high = 0;
+        e.any = terrainStoredRange(m_desc, bx, bz, bx + kChunk, bz + kChunk, low, high);
+        e.low = low;
+        e.high = high;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_cache.emplace(key, e);
+        return e;
+    }
+
+    TerrainDesc m_desc;
+    mutable std::mutex m_mutex;
+    mutable std::unordered_map<uint64_t, Extent> m_cache;
+};
 
 // Writes `material` (no stored normal) over [minCorner, maxExclusive).
 void fillRegion(voxel::VoxelTree& tree, ivec3 minCorner, ivec3 maxExclusive, uint16_t material) {
@@ -193,6 +289,8 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint
     TV_ASSERT(kind != SceneKind::Occluder || variant <= 1, "occluder variant=%u", variant);
 
     const auto start = std::chrono::steady_clock::now();
+    if (kind == SceneKind::Terrain)
+        return buildTerrain(tree, size, false);
     tree.clear();
 
     const int32_t half = static_cast<int32_t>(size / 2);
@@ -204,28 +302,8 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint
     SceneInfo info;
     char text[160];
     switch (kind) {
-    case SceneKind::Terrain: {
-        const ivec3 minCorner(kCentre - half, kTerrainBaseY, kCentre - half);
-        const ivec3 maxExclusive = minCorner + ivec3(s, h, s);
-        TerrainDesc desc;
-        desc.minCorner = minCorner;
-        desc.maxExclusive = maxExclusive;
-        desc.baseHeight = fs / 8.0f;
-        desc.amplitude = fs / 6.0f;
-        desc.wavelength = fs / 2.0f;
-        desc.octaves = 6;
-        desc.seed = 1;
-        desc.shell = 3;
-        // Band lines are relative to the terrain's own height range (the defaults are absolute
-        // voxel heights that would make every column snow at this size).
-        desc.sandLine = desc.baseHeight - desc.amplitude * 0.25f;
-        desc.snowLine = desc.baseHeight + desc.amplitude * 0.25f;
-        generateTerrain(tree, desc);
-        std::snprintf(text, sizeof text, "terrain %ux%u columns (%.2f m)", size, size,
-                      static_cast<double>(meters));
-        info.defaultCamera = terrainCamera(minCorner, size);
-        break;
-    }
+    case SceneKind::Terrain:
+        break; // built by buildTerrain (returned above)
     case SceneKind::Blobs: {
         const ivec3 minCorner(kCentre - half, kCentre - static_cast<int32_t>(size / 4),
                               kCentre - half);
@@ -380,6 +458,33 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint
     const auto end = std::chrono::steady_clock::now();
     info.buildSeconds = std::chrono::duration<double>(end - start).count();
     return info;
+}
+
+SceneInfo buildTerrain(voxel::VoxelTree& tree, uint32_t size, bool watertight) {
+    TV_ASSERT(tree.rootLevel() == 8, "rootLevel=%u", tree.rootLevel());
+    TV_ASSERT(size >= 64 && size <= 16384 && size % 64 == 0, "terrain size=%u", size);
+    const auto start = std::chrono::steady_clock::now();
+    tree.clear();
+    const TerrainDesc desc = terrainDesc(size, watertight);
+    generateTerrain(tree, desc);
+    tree.compact();
+    const auto end = std::chrono::steady_clock::now();
+    SceneInfo info;
+    info.description = terrainDescription(size);
+    info.defaultCamera = terrainCamera(desc.minCorner, size);
+    info.buildSeconds = std::chrono::duration<double>(end - start).count();
+    return info;
+}
+
+std::shared_ptr<voxel::ChunkSource> terrainSource(uint32_t size, bool watertight, SceneInfo* info) {
+    TV_ASSERT(size >= 64 && size <= 32768 && size % 64 == 0, "terrain size=%u", size);
+    const TerrainDesc desc = terrainDesc(size, watertight);
+    if (info != nullptr) {
+        info->description = terrainDescription(size);
+        info->defaultCamera = terrainCamera(desc.minCorner, size);
+        info->buildSeconds = 0.0;
+    }
+    return std::make_shared<TerrainSource>(desc);
 }
 
 } // namespace tv::world

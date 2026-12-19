@@ -81,6 +81,8 @@ add_library(tv_voxel STATIC
     src/voxel/object.cpp
     src/voxel/water_surface.cpp
     src/voxel/hw_boxes.cpp
+    src/voxel/truncate.cpp
+    src/voxel/stream.cpp
     src/world/noise.cpp
     src/world/generators.cpp
 )
@@ -234,6 +236,9 @@ if(BUILD_TESTING)
         tests/physics_islands_test.cpp
         tests/water_surface_test.cpp
         tests/hw_boxes_test.cpp
+        tests/truncate_test.cpp
+        tests/stream_test.cpp
+        tests/world_stream_test.cpp
         tests/water_sim_test.cpp
         tests/buoyancy_test.cpp
         tests/water_optics_test.cpp
@@ -423,4 +428,19 @@ if(BUILD_TESTING)
     set_tests_properties(gpu_verify_hw_lod gpu_backend_check gpu_backend_check_lod_objects
                          gpu_pt_hw gpu_edit_check_hw
                          PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # M12 streaming (--stream, --stream-check; docs/PLAN.md §6 "As built (M12)"): the streamed terrain
+    # settled from empty against the policy (tiers, World::validate), the traversal check of that frame,
+    # the streamed image against the resident world (CPU primary rays at the streaming bias, LOD on),
+    # a fly across the terrain with non-waiting commits, a settle at its end and the checks again. The
+    # hw variant runs the same on the hardware backend (exit 77 without hardware ray tracing). The bias
+    # test streams at --stream-bias 4 (the check forces --lod-bias to the streaming bias).
+    add_test(NAME gpu_stream_check COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --stream-check --render-size 96x54 --validation)
+    add_test(NAME gpu_stream_check_hw COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --stream-check --backend hw --render-size 96x54 --validation)
+    add_test(NAME gpu_stream_bias COMMAND truvoxel --scene terrain --scene-size 2048 --stream
+             --stream-bias 4 --stream-check --render-size 96x54 --validation)
+    set_tests_properties(gpu_stream_check gpu_stream_bias PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_stream_check_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()

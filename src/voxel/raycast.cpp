@@ -168,8 +168,10 @@ RayHit raycastReference(TreeView tree, const Ray& ray, float tMax, const LodView
         return r;
     const int32_t extent = tree.extent();
     const uint32_t cap = iterationCap(tree);
-    const bool useLod = lod != nullptr && lod->enabled();
-    if (useLod)
+    // Truncated nodes (M12, lod.hpp "Truncation") need the LOD nodes even with LOD off, so
+    // the LOD query runs whenever the view has nodes (it is the plain answer when disabled).
+    const bool useNodes = lod != nullptr && !lod->nodes.empty();
+    if (useNodes)
         checkView(tree, *lod);
     ivec3 v = e.voxel;
     ivec3 normal = e.normal;
@@ -194,7 +196,7 @@ RayHit raycastReference(TreeView tree, const Ray& ray, float tMax, const LodView
 
     for (uint32_t it = 0; it < cap; ++it) {
         r.steps = it + 1;
-        if (useLod) {
+        if (useNodes) {
             const LodCell cell = lodQuery(tree, lod, v);
             if (cell.solid) {
                 r.hit = true;
@@ -267,7 +269,9 @@ RayHit traverse(TreeView tree, const Ray& ray, float tMax, const LodView* lod, i
     const uint32_t cap = 3u * static_cast<uint32_t>(boxSize) + 8u;
     const bool walk = kind == kHwBoxWalk;
     const bool useLod = lod != nullptr && lod->enabled();
-    if (useLod)
+    // Truncated nodes (M12, lod.hpp "Truncation") need the LOD nodes even with LOD off.
+    const bool useNodes = lod != nullptr && !lod->nodes.empty();
+    if (useNodes)
         checkView(tree, *lod);
 
     // nodeAt[L] is the node at level L whose cell contains the current voxel. Levels above
@@ -311,6 +315,22 @@ RayHit traverse(TreeView tree, const Ray& ray, float tMax, const LodView* lod, i
             const ivec3 local{(v.x >> shift) & 3, (v.y >> shift) & 3, (v.z >> shift) & 3};
             const uint32_t i = childIndex(local);
             const int32_t sc = levelSize(level - 1);
+
+            // Truncation (M12): a truncated node has no stored children, so its groups are the
+            // cells whatever the camera (lod.hpp, "Truncation").
+            if (isTruncated(n)) {
+                TV_ASSERT(useNodes, "truncated node %u reached without LOD nodes", node);
+                const int32_t gSize = 2 * sc;
+                st.cellMin = ivec3{v.x & ~(gSize - 1), v.y & ~(gSize - 1), v.z & ~(gSize - 1)};
+                st.size = gSize;
+                const uint32_t g = childGroup(i);
+                if (((lod->nodes[node].groups >> g) & 1u) != 0) {
+                    st.solid = true;
+                    st.level = 2 * level - 1;
+                    st.record = lodGroupRecord(lod->nodes[node], g);
+                }
+                break;
+            }
 
             // Lod step 1: the group of v (2 sc per axis) as one cell.
             if (useLod) {

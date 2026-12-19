@@ -295,6 +295,46 @@ struct AppOptions {
     // (lodLevel > 4). objects: object instances exist in the TLAS and the verified frame has a hit
     // on an object. Bit flags (HwExpect).
     uint32_t hwExpect = 0;
+    // M12 streaming (voxel/stream.hpp, voxel/world.hpp "Streaming", docs/PLAN.md §6 "As built
+    // (M12)"). --stream (terrain only; --scene-size up to 32768 with it, 16384 otherwise): the scene
+    // is the streamed terrain source of world::terrainSource (watertight), the world starts empty
+    // and each frame asks the policy (StreamPolicy::update, lodScale(--stream-bias)) for the tiers
+    // of the chunks around the camera. The policy runs when the camera has moved 32 voxels (1/8
+    // chunk) since its last run, when a tier changed in the last commit, or every 30 frames. Edits
+    // keep their budget; the commit's budget is --stream-budget N tier results per commit, plus
+    // --edit-budget while an edit waits (World has one maxChunks for both). Refused with --water,
+    // --physics, --water-check and --physics-check (they read the world far from the camera), and
+    // with every check mode but --verify and --stream-check. The overlay shows the tier counts, the
+    // pending and retained chunks, the content voxels (streamStats().contentVoxels) and the GPU bytes.
+    // --stream-bias PX (0.25..16, default 2): pixels per truncated cell (a larger bias coarsens
+    // more at mid distance, for less memory). --stream-distance M (0..1000 m, default 0 =
+    // unlimited): chunks beyond it are not resident. --stream-wait: at startup, settle the policy
+    // (wait commits until every requested tier is integrated) before the first frame. --stream
+    // needs --lod on together with --verify (the CPU side traverses the truncated nodes with LOD).
+    bool stream = false;
+    float streamBias = 2.0f;      // --stream-bias PX (0.25..16)
+    float streamDistance = 0.0f;  // --stream-distance M (0..1000); 0 = unlimited
+    uint32_t streamBudget = 16;   // --stream-budget N (1..65536): tier results per commit
+    bool streamWait = false;      // --stream-wait
+    // --stream-check (implies --stream; 42 frames, shaded, count on, LOD on at lodBias = streamBias:
+    // --lod-bias is overridden so that the streamed image equals the resident one). Scripted:
+    //  (a) frame 0: settle the policy from empty (wait commits until no request is pending), then
+    //      the --verify traversal check of frame 0 (GPU visibility vs CPU ray cast of world.view()
+    //      with LOD and truncation), World::validate() when --scene-size <= 1024, and every chunk
+    //      that may have content has committed tier == StreamPolicy::desiredTier (Absent only for
+    //      chunks without content);
+    //  (b) when --scene-size <= 2048: the full world (buildTerrain, World::fromTree) against the
+    //      streamed one: CPU primary rays on a 160x90 grid from the camera, LOD on at the same scale;
+    //      hit, t, voxel, lodLevel, normal and the record content must match, except at most 0.1 %
+    //      of the rays (grazing); at least 1 % of the rays must hit (a non-vacuous comparison: the LOD
+    //      bias thins distant terrain, so a large --stream-bias gives sparse default views);
+    //  (c) frames 1..40: the camera moves 0.4 * size voxels along +x with non-waiting commits (budget
+    //      --stream-budget); frame 41: the policy is settled again at the final camera (commits wait,
+    //      the GPU copy is uploaded whole), then the traversal check and (a)'s checks, where the
+    //      hysteresis (kStreamHysteresis) may keep a chunk finer than desiredTier, and no chunk may be
+    //      coarser than desiredTier at scale * kStreamHysteresis.
+    // Logs tier counts, content voxels, GPU MiB, generated chunks and the settle times. Exit 1 on failure.
+    bool streamCheck = false;
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
     // skips, exit code 77, when hardware ray tracing is unavailable).
     bool checkRun = false;

@@ -513,7 +513,9 @@ bool lodIsLeaf(const LodView& view, ivec3 cellMin, int32_t size) {
 
 LodCell lodQuery(TreeView tree, const LodView* view, ivec3 v) {
     const bool on = view != nullptr && view->enabled();
-    if (on)
+    // Truncated nodes (lod.hpp, "Truncation") need the LOD nodes whether or not LOD is on.
+    const bool haveNodes = view != nullptr && !view->nodes.empty();
+    if (haveNodes)
         TV_ASSERT(view->nodes.size() == tree.nodes.size(),
                   "stale LodView: %zu entries for a tree of %zu nodes", view->nodes.size(),
                   tree.nodes.size());
@@ -539,6 +541,21 @@ LodCell lodQuery(TreeView tree, const LodView* view, ivec3 v) {
         const ivec3 local{(v.x >> shift) & 3, (v.y >> shift) & 3, (v.z >> shift) & 3};
         const uint32_t i = childIndex(local);
         const int32_t sc = levelSize(level - 1);
+
+        // Truncation: a truncated node's groups are its cells, whatever the camera.
+        if (isTruncated(n)) {
+            TV_ASSERT(haveNodes, "truncated node %u reached without LOD nodes", node);
+            const int32_t gSize = 2 * sc;
+            const uint32_t g = childGroup(i);
+            out.cellMin = ivec3{v.x & ~(gSize - 1), v.y & ~(gSize - 1), v.z & ~(gSize - 1)};
+            out.level = 2 * level - 1;
+            if (((view->nodes[node].groups >> g) & 1u) != 0) {
+                out.solid = true;
+                out.record = lodGroupRecord(view->nodes[node], g);
+                out.attr = recordAttr(out.record);
+            }
+            return out;
+        }
 
         // Step 1: the group of v.
         if (on) {

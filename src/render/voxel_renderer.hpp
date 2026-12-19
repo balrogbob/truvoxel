@@ -173,12 +173,17 @@ struct PathTraceSettings {
 
 // Level of detail (M7, voxel/lod.hpp). FrameUniforms::lodScale = enabled ?
 // voxel::lodScale(bias, tanHalfFovY, renderExtent.height) : 0; lodNodes = enabled ?
-// scene.lod() : 0; lodRecords = enabled ? scene.lodRecords() : 0. Applies to every view (the
+// scene.lod() : 0; lodRecords likewise (M12: both also when `truncated`). Applies to every view (the
 // debug views show the simplified scene too).
 struct LodSettings {
     bool enabled = true;
     float bias = 1.0f;   // cell width on screen, in pixels, at which a cell becomes a leaf
                          // (0.25..8)
+    // M12: the scene has truncated nodes (World::hasTruncation()). Then the LOD nodes and
+    // records are bound (FrameUniforms::lodNodes/lodRecords != 0) even when !enabled (lodScale stays 0: no distance
+    // leaves, but truncated nodes stop at their groups, lod.hpp "Truncation"), and the
+    // hardware backend traces the coarse cell boxes whenever lodNodes != 0.
+    bool truncated = false;
 };
 
 // Ray tracing backend of a frame (M11). Hardware: the "hw" shader variants trace the world and
