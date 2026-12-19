@@ -275,10 +275,10 @@ if(BUILD_TESTING)
     target_compile_definitions(tv_tests PRIVATE TV_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
     target_include_directories(tv_tests PRIVATE ${PROJECT_SOURCE_DIR}/tests)
     tv_configure_target(tv_tests)
-    # Four shards (tests by registration index mod 4) so each process stays well inside the
-    # CI timeout in MSVC Debug (the whole suite alone took ~170 s there by M11).
-    foreach(shard RANGE 3)
-        add_test(NAME unit_${shard} COMMAND tv_tests --shard ${shard}/4)
+    # Six shards (tests by registration index mod 6) so each process stays well inside the
+    # CI timeout in MSVC Debug (the whole suite alone took ~170 s there by M11, ~335 s by M13d).
+    foreach(shard RANGE 5)
+        add_test(NAME unit_${shard} COMMAND tv_tests --shard ${shard}/6)
         set_tests_properties(unit_${shard} PROPERTIES LABELS cpu TIMEOUT 180)
     endforeach()
 
