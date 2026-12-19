@@ -1,0 +1,311 @@
+#version 460
+
+// GPU path tracer (M4): one sample per pixel per frame, following the estimator written step by
+// step in src/render/pt_common.hpp. The first hit comes from the visibility buffer written by
+// primary.comp; the bounces trace through the same voxel DDA (voxel_traverse.glsl) in
+// common/pt_path.glsl. Each pixel first gathers its previous history (reprojected with
+// common/reproject.glsl, rule in render/reprojection.hpp), then adds one sample to it when
+// TV_PT_TRACE_SAMPLE is set. With TV_PT_LIGHT_CACHE (M6, render/light_cache.hpp, "Pixels") a
+// pixel whose hit face has a converged cache entry shows the entry instead. With TV_PT_JITTER
+// (TAA on) a shown pixel accumulates over a window of kCacheShowWindow frames instead of
+// replacing its history each frame, so the sub-pixel jitter does not make it shimmer.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/gpu_types.glsl"
+#include "common/camera.glsl"
+#include "common/scene_traverse.glsl"
+#include "common/pt_common.glsl"
+#include "common/reproject.glsl"
+#include "common/light_cache.glsl"
+#include "common/pt_path.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::PathTracePush in src/render/gpu_types.hpp (104 bytes, scalar layout).
+// The field is named outImage because `output` is a reserved word in GLSL.
+layout(push_constant, scalar) uniform PathTracePush {
+    uint64_t frame;          // TvFrameUniforms* (this frame)
+    uint64_t prevFrame;      // TvFrameUniforms* of the previous path-traced frame
+    uint64_t nodes;          // voxel::Node[]
+    uint64_t attrs;          // voxel::VoxelAttr[]
+    uint64_t materials;      // TvMaterial[kMaxMaterials]
+    uint64_t lights;         // TvLight[lightCount]
+    uint64_t historyPrev;    // TvHistory[width * height], previous frame (read)
+    uint64_t historyCur;     // TvHistory[width * height], this frame (written)
+    uint64_t prevVisibility; // VisibilityTexel[width * height] of the previous frame
+    uint visibility;         // storage image index (R32G32B32A32_UINT, read)
+    uint outImage;           // storage image index (R16G16B16A16_SFLOAT, written: mean)
+    uint rootLevel;
+    uint flags;              // TV_PT_* (TRACE_SAMPLE, RESET_HISTORY, SAME_CAMERA, HAVE_PREV, LIGHT_CACHE, JITTER)
+    uint sampleIndex;        // RNG stream index
+    float historyCap;        // >= 1
+    uint64_t cache;          // TvCacheParams* when TV_PT_LIGHT_CACHE (render/light_cache.hpp)
+} pc;
+
+// Radiance of one path sample for the pixel whose first hit is `vis` (hit flag set or a miss),
+// with the primary ray direction dir0. Returns the unclamped radiance estimate. cacheMode is
+// the bounce mode of the cache (TV_PATH_CACHE_*; NONE is the M4 path).
+vec3 estimate(uvec2 pixel, TvPathScene sc, vec3 dir0, uvec4 vis, uint cacheMode) {
+    const TvFrameUniforms f = sc.f;
+    if (!tvVisHit(vis)) {
+        return tvPrimaryMissRadiance(f, normalize(dir0));
+    }
+    // face == 0: the camera starts inside a solid voxel.
+    ivec3 ngi = tvVisNormal(vis);
+    if (ngi == ivec3(0)) {
+        return vec3(0.0);
+    }
+
+    TvRng rng = tvRngForSample(pixel.x, pixel.y, pc.sampleIndex, f.seed);
+    ivec3 x = tvVisVoxel(vis);   // object-local for an object hit (M8)
+    const uint lvl = tvVisLodLevel(vis);   // cell exponent of the first hit (M7); 0 on objects
+    const TvSurface S = tvSurface(sc.materials, sc.records, lvl, vis.w);   // M7: LOD cells blend
+    precise float t = tvVisT(vis);
+    const uint inst = tvVisInstance(vis);   // 0 = world, slot + 1 = object (M8)
+    precise vec3 p;
+    if (inst == 0u) {
+        p = f.cameraPosition + dir0 * t;
+    } else {
+        // The object-space ray the primary traversal used (tvTraceScene: worldToObject of the
+        // camera ray), so pL is the hit point in object space.
+        const TvInstance I = TvInstanceRef(f.instances).i[inst - 1u];
+        precise vec3 oL = tvXformPoint(I.worldToObject, f.cameraPosition);
+        precise vec3 dL = tvXformVector(I.worldToObject, dir0);
+        p = oL + dL * t;
+    }
+
+    const vec3 Le = S.emission;   // light seen directly
+    // M10: a water first surface takes the primary ray's direction (unit) as its incoming direction.
+    return tvPathFromSurfaceAt(sc, cacheMode, inst, Le, x, lvl, ngi, S, p, normalize(dir0), rng);
+}
+
+// History of this pixel's previous-frame surface (render/reprojection.hpp). n = 0 when there is
+// none. Sky pixels only take history from the same pixel with kPtSameCamera; face-0 pixels never.
+TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
+    const TvHistory none = TvHistory(vec3(0.0), 0.0, 0.0);
+    const uint w = f.width;
+    const uint i = pixel.y * w + pixel.x;
+    const bool sameCamera = (pc.flags & TV_PT_SAME_CAMERA) != 0u;
+    const TvFrameUniforms fp = TvFrameRef(pc.prevFrame).f;
+    // M10: the water class of this pixel (taps must match it) and of the history cap.
+    const bool water = tvWaterVis(f, vis);
+
+    if (!tvVisHit(vis)) {
+        if (!sameCamera || tvVisHit(TvVisBufRef(pc.prevVisibility).v[i])) {
+            return none;
+        }
+        TvHistory h = TvHistoryRef(pc.historyPrev).h[i];
+        h.n = min(h.n, pc.historyCap);
+        return h;
+    }
+    const ivec3 nf = tvVisNormal(vis);
+    if (nf == ivec3(0)) {
+        return none;
+    }
+
+    precise vec3 p = tvHitPoint(f, pixel, tvVisT(vis));
+    const float tol = tvReprojectTolerance(f, p);
+    const bool coarse = tvPixelFootprint(f, length(p - f.cameraPosition)) >= 1.0;
+
+    // M8 (reprojection.hpp): an object pixel works in object space. pL is the hit point of the
+    // camera ray in the object's space (the primary traversal's ray); its prev-frame point is
+    // prevObjectToWorld * pL. A moving instance never takes the same-camera shortcut.
+    const uint inst = tvVisInstance(vis);
+    TvInstance I;
+    precise vec3 pL = vec3(0.0);
+    bool moved = false;
+    if (inst != 0u) {
+        I = TvInstanceRef(f.instances).i[inst - 1u];
+        vec3 camOrigin;
+        vec3 camDir;
+        tvCameraRay(f, pixel, camOrigin, camDir);
+        precise vec3 oL = tvXformPoint(I.worldToObject, f.cameraPosition);
+        precise vec3 dL = tvXformVector(I.worldToObject, camDir);
+        pL = oL + dL * tvVisT(vis);
+        moved = (I.flags & TV_INSTANCE_MOVED) != 0u;
+    }
+
+    ivec2 tapPos[4];
+    float tapW[4];
+    uint count = 0u;
+    if (sameCamera && !moved) {
+        tapPos[0] = ivec2(pixel);
+        tapW[0] = 1.0;
+        count = 1u;
+    } else {
+        // Where the surface was in the previous frame: the world point, or for an object
+        // prevObjectToWorld * pL.
+        precise vec3 pPrev = p;
+        if (inst != 0u) {
+            pPrev = tvXformPoint(I.prevObjectToWorld, pL);
+        }
+        vec2 q;
+        if (!tvProjectToPixel(fp, pPrev, q)) {
+            return none;
+        }
+        q += tvJitterCorrection(f, fp); // history lives at unjittered pixel centres
+        if (!tvInsidePrevFrame(fp, q)) {
+            return none;
+        }
+        count = tvBilinearTaps(fp, q, tapPos, tapW);
+    }
+
+    // Weights over the taps that are the same surface (wKept) against all taps (wAll). The
+    // taps nearest q must mostly agree, so a pixel whose own ray was blocked does not borrow a
+    // neighbour's history across a silhouette.
+    float wAll = 0.0;
+    float wSum = 0.0;
+    vec3 mean = vec3(0.0);
+    float lum2 = 0.0;
+    float nSum = 0.0;
+    for (uint k = 0u; k < count; ++k) {
+        const ivec2 tap = tapPos[k];
+        const uint ti = uint(tap.y) * w + uint(tap.x);
+        wAll += tapW[k];
+        const uvec4 prevTexel = TvVisBufRef(pc.prevVisibility).v[ti];
+        bool accepted;
+        if (inst == 0u) {
+            accepted = tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse, water);
+        } else {
+            accepted = tvTapAcceptedObject(fp, prevTexel, tap, inst, nf, pL, tol, coarse, I);
+        }
+        if (!accepted) {
+            continue;
+        }
+        const TvHistory hk = TvHistoryRef(pc.historyPrev).h[ti];
+        wSum += tapW[k];
+        mean += tapW[k] * hk.mean;
+        lum2 += tapW[k] * hk.lum2;
+        nSum += tapW[k] * hk.n;
+    }
+    if (!(wSum > 0.0) || !(wSum >= TV_REPROJECT_MIN_WEIGHT * wAll)) {
+        return none;
+    }
+    const float inv = 1.0 / wSum;
+    TvHistory h;
+    h.mean = mean * inv;
+    h.lum2 = lum2 * inv;
+    h.n = min(nSum * inv, pc.historyCap);
+    // M10: a water pixel is view dependent (its reflection and refraction change with the camera),
+    // so its history is capped unless the camera did not move (SAME_CAMERA).
+    if (water && !sameCamera) {
+        h.n = min(h.n, TV_WATER_HISTORY_CAP);
+    }
+    return h;
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= f.width || pixel.y >= f.height) {
+        return;
+    }
+    const uint i = pixel.y * f.width + pixel.x;
+
+    const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
+    TvCacheParamsRef cp = TvCacheParamsRef(pc.cache);
+    const uint wh = f.width * f.height;
+    const vec3 Le = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                              tvVisLodLevel(vis), vis.w).emission;
+
+    // Light cache, Pixels rule: a hit face with a converged entry (floor(n) >= kCacheShowSamples)
+    // is shown, not traced. A hit face with an entry below that falls back to the M5 path with
+    // the entry as a ceiling on the history (below).
+    uint cacheMode = TV_PATH_CACHE_NONE;
+    bool haveEntry = false;
+    TvCacheEntry entry;
+    // M8: an object pixel is never shown from, gathered into or inserted into the cache; it is
+    // traced like a cache-off pixel.
+    // M10: a water first surface never uses the cache (it is traced like an object pixel).
+    if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis) && tvVisInstance(vis) == 0u &&
+        !tvWaterVis(f, vis)) {
+        const uint face = tvVisFaceCode(vis);
+        if (face != 0u) {
+            TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
+            bool created;
+            const int slot = tvCacheLookupOrInsert(
+                cp, tvCacheKey(tvVisVoxel(vis), face, tvVisLodLevel(vis)), created);
+            if (slot >= 0) {
+                TvCacheEntryRef entries = TvCacheEntryRef(cp.p.entries);
+                tvCacheUseVisible(cp, uint(slot), wh);
+                entry = entries.e[slot];
+                // Span: the face's width on screen in pixels (light_cache.hpp, "Pixels"). A
+                // non-positive depth counts as a gathered face.
+                const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
+                const float z = dot(hp - f.cameraPosition, f.cameraForward);
+                const float span = z > 0.0 ? (float(tvVisCellSize(vis)) * float(f.height)) / (2.0 * f.tanHalfFovY * z) : 1e30;
+                if (floor(entry.n) >= kCacheShowSamples && span <= cp.p.showFootprint) {
+                    const TvHistory shown = tvCacheDisplayHistory(Le, entry, pc.historyCap);
+                    TvHistory h = shown;
+                    if ((pc.flags & TV_PT_JITTER) != 0u) {
+                        h = TvHistory(vec3(0.0), 0.0, 0.0);
+                        if ((pc.flags & TV_PT_RESET_HISTORY) == 0u && (pc.flags & TV_PT_HAVE_PREV) != 0u) {
+                            h = gatherHistory(pixel, f, vis);
+                            if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
+                            if ((pc.flags & TV_PT_OBJECTS_MOVED) != 0u) h.n = min(h.n, kObjectHistoryCap);
+                        }
+                        if (h.n == 0.0) {
+                            h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
+                        } else {
+                            h.n = min(h.n, min(floor(entry.n), kCacheShowWindow));
+                            h.n = min(h.n + 1.0, pc.historyCap);
+                            h.mean = h.mean + (shown.mean - h.mean) / h.n;
+                            h.lum2 = h.lum2 + (shown.lum2 - h.lum2) / h.n;
+                        }
+                    }
+                    TvHistoryRef(pc.historyCur).h[i] = h;
+                    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(h.mean), 1.0));
+                    return;
+                }
+                haveEntry = true;
+                cacheMode = TV_PATH_CACHE_LOOKUP;
+            }
+        }
+    }
+
+    // History is gathered only when it is valid and not reset; otherwise n starts at 0.
+    const bool haveHistory = (pc.flags & TV_PT_RESET_HISTORY) == 0u &&
+                             (pc.flags & TV_PT_HAVE_PREV) != 0u;
+    TvHistory h = TvHistory(vec3(0.0), 0.0, 0.0);
+    if (haveHistory) {
+        h = gatherHistory(pixel, f, vis);
+        // M8: after an in-place scene edit, history weight is capped so the view re-converges.
+        if ((pc.flags & TV_PT_EDITED) != 0u) h.n = min(h.n, kEditHistoryCap);
+        // M8: after a moving object changed the scene, the same cap (kObjectHistoryCap).
+        if ((pc.flags & TV_PT_OBJECTS_MOVED) != 0u) h.n = min(h.n, kObjectHistoryCap);
+    }
+    // A gather pixel with no history of its own starts from the face's value with the weight of
+    // kCacheSeedSamples samples (per-pixel detail then fades in over a few frames).
+    if (haveEntry && h.n == 0.0 && floor(entry.n) >= kCacheReadSamples) {
+        h = tvCacheDisplayHistory(Le, entry, kCacheSeedSamples);
+    }
+    // A pixel never trusts its own history more than the face's entry: history gathered from
+    // an older light must not outlast the entry that was cut for it.
+    if (haveEntry && h.n > floor(entry.n)) {
+        h = tvCacheDisplayHistory(Le, entry, pc.historyCap);
+    }
+
+    if ((pc.flags & TV_PT_TRACE_SAMPLE) != 0u) {
+        vec3 origin;
+        vec3 dir0;
+        tvCameraRay(f, pixel, origin, dir0);
+        TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
+                                           TvMaterialRef(pc.materials),
+                                           TvLodRecordRef(f.lodRecords), TvLightRef(pc.lights),
+                                           cp, pc.rootLevel, tvLodFromFrame(f));
+        const vec3 Ls = tvSanitize(estimate(pixel, sc, dir0, vis, cacheMode));
+        const float lum = tvLuminance(Ls);
+        h.n = min(h.n + 1.0, pc.historyCap);
+        h.mean = h.mean + (Ls - h.mean) / h.n;
+        h.lum2 = h.lum2 + (lum * lum - h.lum2) / h.n;
+    }
+
+    TvHistoryRef(pc.historyCur).h[i] = h;
+    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(tvHalfSafe(h.mean), 1.0));
+}

@@ -1,0 +1,108 @@
+#version 460
+
+// Light cache, commit (render/light_cache.hpp, "Commit"): applies the refresh result of work
+// item i (same ranges and result indices as cache_refresh.comp) to its entry, with change
+// detection. The float operations follow the header's order; `precise` keeps them unfused.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/gpu_types.glsl"
+#include "common/pt_common.glsl"
+#include "common/light_cache.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Must match tv::CachePush (src/render/gpu_types.hpp), 64 bytes, scalar layout.
+layout(push_constant, scalar) uniform CachePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t params;     // TvCacheParams*
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t lights;     // TvLight[lightCount]
+    uint rootLevel;
+    uint mode;           // 0 visible list, 1 background window, 2 carry list
+    uint64_t rebuild;    // cache_rebuild: TvCacheRebuild* (unused here)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    TvCacheParamsRef cp = TvCacheParamsRef(pc.params);
+    TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
+    const uint wh = f.width * f.height;
+
+    uint index;
+    if (pc.mode == 0u) {
+        if (i >= min(counters.visibleCount, wh)) {
+            return;
+        }
+        index = i;
+    } else if (pc.mode == 2u) {
+        if (i >= counters.carryCount) {
+            return;
+        }
+        index = wh + i;
+    } else {
+        if (i >= counters.backgroundCount) {
+            return;
+        }
+        index = 5u * wh + i;
+    }
+
+    const TvCacheResult r = TvCacheResultRef(cp.p.results).r[index];
+    if (r.count == 0u) {
+        return;
+    }
+    TvCacheEntryRef entries = TvCacheEntryRef(cp.p.entries);
+    const uint slot = r.slot;
+    const float S = float(r.count);
+    precise vec3 m = r.sum / S;
+    precise float m2 = r.sumLum2 / S;
+
+    precise vec3 mean = entries.e[slot].mean;
+    precise float var = entries.e[slot].var;
+    // n = integer sample count + run state in eighths (light_cache.hpp, "Commit"): state 0 no
+    // run, 1..2 a run of batches above the mean, 5..6 (4 | length) below it.
+    const float eN = entries.e[slot].n;
+    const float nc = floor(eN);
+    const uint stateIn = uint(fract(eN) * 8.0 + 0.5);
+    uint state = 0u;
+    precise float lMean = tvLuminance(mean);
+    precise float lBatch = tvLuminance(m);
+
+    // Change detection: a run of kCacheDetectRuns batches on one side of the mean cuts.
+    if ((cp.p.flags & TV_CACHE_DETECT) != 0u && nc >= kCacheDetectMinSamples) {
+        precise float thr = kCacheDetectSigma * sqrt(var * (1.0 / S + kCacheGrowth / nc))
+                          + kCacheDetectRelative * max(lMean, lBatch) + kCacheDetectAbsolute;
+        if (abs(lBatch - lMean) > thr) {
+            const uint dir = lBatch > lMean ? 0u : 4u;
+            const uint len = stateIn & 3u;
+            const uint run = ((stateIn & 4u) == dir && len != 0u) ? len + 1u : 1u;
+            if (run >= kCacheDetectRuns) {
+                // Cut: the batch is the new mean with one sample of weight; var is kept.
+                entries.e[slot].mean = m;
+                entries.e[slot].n = kCacheResetSamples;
+                atomicAdd(counters.resets, 1u);
+                return;
+            }
+            state = dir | run;
+        }
+    }
+
+    // Update: growth weight for the mean, plain weight for var (the batch's mean square
+    // deviation from the stored mean; a new entry's mean is 0, so it uses its own spread).
+    precise float nInt = min(nc + S, cp.p.cap);
+    precise float nNew = nInt + float(state) * 0.125;
+    precise float w = min(1.0, kCacheGrowth * S / nInt);
+    precise float wv = S / nInt;
+    precise float d = nc == 0.0 ? max(0.0, m2 - lBatch * lBatch)
+                                : max(0.0, m2 - 2.0 * lMean * lBatch + lMean * lMean);
+    entries.e[slot].mean = mean + (m - mean) * w;
+    entries.e[slot].var = var + (d - var) * wv;
+    entries.e[slot].n = nNew;
+}

@@ -1,0 +1,152 @@
+#version 460
+
+// Primary visibility: one camera ray per pixel traced through the sparse 64-tree
+// (voxel_traverse.glsl), written to the visibility image. With countUnique, each hit voxel is
+// inserted into the unique-voxel hash set and the per-frame statistics are accumulated
+// (docs/PLAN.md section 3.2; src/render/voxel_renderer.hpp describes the layout).
+// Every invocation reaches the barriers when countUnique is set; countUnique is uniform across
+// the workgroup, so the barriers are in uniform control flow. Out-of-range pixels only skip work.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/gpu_types.glsl"
+#include "common/camera.glsl"
+#include "common/scene_traverse.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::PrimaryPush (src/render/gpu_types.hpp), scalar layout, 64 bytes.
+layout(push_constant, scalar) uniform PrimaryPush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t hashTable;  // uint64_t[hashMask + 1]; slot value = tvHashSlotValue (see gpu_types.hpp)
+    uint64_t stats;      // TvFrameStats*
+    uint64_t visibilityCopy; // TvVisBufRef: persistent copy of the texels; 0 = do not write
+    uint visibility;     // tvUImages2D index (render size, R32G32B32A32_UINT)
+    uint rootLevel;
+    uint hashMask;       // capacity - 1
+    uint reserved;
+} pc;
+
+// Per-workgroup reduction of the statistics (flushed by local invocation 0 once per workgroup).
+shared uint sHits;
+shared uint sSteps;
+shared uint sMaxSteps;
+shared uint sUnique;
+shared uint sOverflow;
+
+// splitmix64 finalizer.
+uint64_t tvHash64(uint64_t k) {
+    uint64_t z = k;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
+    return z ^ (z >> 31u);
+}
+
+void main() {
+    const TvFrameUniforms frame = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    const bool inRange = pixel.x < frame.width && pixel.y < frame.height;
+    const bool counting = frame.countUnique != 0u;   // uniform across the workgroup
+
+    if (counting) {
+        if (gl_LocalInvocationIndex == 0u) {
+            sHits = 0u;
+            sSteps = 0u;
+            sMaxSteps = 0u;
+            sUnique = 0u;
+            sOverflow = 0u;
+        }
+        barrier();
+    }
+
+    if (inRange) {
+        vec3 origin;
+        vec3 dir;
+        tvCameraRay(frame, pixel, origin, dir);
+        // M8: the world and the frame's moving objects (scene_traverse.glsl). Object hits store
+        // their object-local voxel and normal (tvPackObjectVisibility).
+        const TvSceneHit sh = tvTraceScene(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
+                                           tvLodFromFrame(frame), pc.rootLevel, frame, origin, dir,
+                                           TV_FAR);
+        const TvHit hit = sh.hit;
+        const bool objectHit = sh.instance != 0u;
+
+        uvec4 texel;
+        if (objectHit) {
+            texel = tvPackObjectVisibility(sh.instance, hit.voxel, hit.normal, hit.t, hit.attr);
+        } else {
+            texel = tvPackVisibility(hit.hit, hit.voxel, hit.normal, hit.level, hit.steps, hit.t,
+                                     hit.attr);
+        }
+        imageStore(tvUImages2D[pc.visibility], ivec2(pixel), texel);
+        if (pc.visibilityCopy != 0ul) {
+            TvVisBufRef(pc.visibilityCopy).v[pixel.y * frame.width + pixel.x] = texel;
+        }
+
+        if (counting) {
+            if (hit.hit) {
+                atomicAdd(sHits, 1u);
+            }
+            // Unique-voxel hash set: world hits only (an object's voxel is in object space, not
+            // a world voxel; objects are not counted as unique world voxels). M10: water hits
+            // (instance 0, level 0, the water material) are not world voxels either.
+            const bool waterHit = hit.hit && !objectHit && hit.level == 0u &&
+                                  tvIsWaterMaterial(frame, hit.attr & 0xFFFFu);
+            if (hit.hit && !objectHit && !waterHit) {
+                // Unique-voxel hash set (tvHashSlotValue, see gpu_types.hpp). Probe at most 64
+                // slots from hash(key) & mask. Plain load first: equal to this frame's value ->
+                // already counted; same epoch with another key -> next slot; otherwise (empty or
+                // stale) CAS; on failure re-examine the value returned at the same slot.
+                const uint64_t key = tvVoxelKey(hit.voxel);
+                const uint64_t value = tvHashSlotValue(hit.voxel, frame.hashEpoch);
+                const uint epoch = frame.hashEpoch & 0xFFFFu;
+                const uint base = uint(tvHash64(key) & uint64_t(pc.hashMask));
+                TvHashRef table = TvHashRef(pc.hashTable);
+                bool done = false;
+                for (uint k = 0u; k < 64u && !done; ++k) {
+                    const uint slot = (base + k) & pc.hashMask;
+                    uint64_t observed = table.slots[slot];
+                    for (;;) {
+                        if (observed == value) {
+                            done = true;                        // already counted this frame
+                            break;
+                        }
+                        if (uint((observed >> 48) & 0xFFFFul) == epoch) {
+                            break;                              // live entry, other key: next slot
+                        }
+                        // Empty or stale slot: try to claim it.
+                        const uint64_t prev = atomicCompSwap(table.slots[slot], observed, value);
+                        if (prev == observed) {
+                            atomicAdd(sUnique, 1u);             // new voxel
+                            done = true;
+                            break;
+                        }
+                        observed = prev;                        // lost the race: re-examine
+                    }
+                }
+                if (!done) {
+                    atomicAdd(sOverflow, 1u);
+                }
+            }
+
+            atomicAdd(sSteps, hit.steps);   // <= 64 * (3 * 65536 + 8): fits in 32 bits
+            atomicMax(sMaxSteps, hit.steps);   // hit.steps: sum over the world and objects
+        }
+    }
+
+    if (counting) {
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            TvStatsRef st = TvStatsRef(pc.stats);
+            atomicAdd(st.s.uniqueVoxels, sUnique);
+            atomicAdd(st.s.hashOverflow, sOverflow);
+            atomicAdd(st.s.hitPixels, sHits);
+            atomicAdd(st.s.totalSteps, uint64_t(sSteps));
+            atomicMax(st.s.maxSteps, sMaxSteps);
+        }
+    }
+}

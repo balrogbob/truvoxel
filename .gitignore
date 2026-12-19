@@ -1,0 +1,22 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+.deps/
+
+# IDE / editor
+.vscode/
+.idea/
+.vs/
+*.user
+*.suo
+*.sln.docstates
+.cache/
+.ccls-cache/
+compile_commands.json
+.clangd/
+
+# OS
+.DS_Store
+Thumbs.db

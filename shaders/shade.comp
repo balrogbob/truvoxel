@@ -1,0 +1,289 @@
+#version 460
+
+// Shade pass: reads the visibility buffer written by primary.comp and produces an HDR colour
+// (R16G16B16A16_SFLOAT) for the selected DebugView (src/render/gpu_types.hpp). Misses and
+// hits are handled here; the sky is recomputed from the camera ray (tvCameraRay, the same
+// operation order as the CPU ray in render/camera.cpp).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/camera.glsl"
+#include "common/reproject.glsl"
+#include "common/pt_common.glsl"
+#include "common/water_traverse.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::ShadePush in src/render/gpu_types.hpp (48 bytes, scalar layout).
+// The field is named outImage because `output` is a reserved word in GLSL.
+layout(push_constant, scalar) uniform ShadePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t history;    // TvHistory[width * height] (History view only)
+    uint64_t cache;      // TvCacheParams* (Cache view with the cache on; else 0)
+    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
+    uint outImage;       // storage image index (R16G16B16A16_SFLOAT, written)
+    float historyCap;    // History view: n / historyCap is the heat-map value
+    uint reserved;
+} pc;
+
+const vec3 kSunColor = vec3(1.6, 1.5, 1.35);
+const vec3 kSkyAmbient = vec3(0.12, 0.16, 0.24);
+const vec3 kSkyHorizon = vec3(0.45, 0.55, 0.75);
+const vec3 kSkyZenith = vec3(0.12, 0.26, 0.60);
+
+// Port of voxel::decodeNormal (src/voxel/format.cpp). Octahedral decode, 8 bits per component.
+float signNonNeg(float v) {
+    return v >= 0.0 ? 1.0 : -1.0;
+}
+
+float clampUnit(float v) {
+    return v < -1.0 ? -1.0 : (v > 1.0 ? 1.0 : v);
+}
+
+float dequantize(uint code) {
+    return (float(code) - 128.0) / 127.0;
+}
+
+vec3 decodeNormal(uint e) {
+    if (e == 0u)
+        return vec3(0.0);
+
+    const uint u = e & 0xFFu;
+    const uint v = (e >> 8) & 0xFFu;
+    float x = clampUnit(dequantize(u));
+    float y = clampUnit(dequantize(v));
+    float z = 1.0 - abs(x) - abs(y);
+
+    if (z < 0.0) {
+        // Unfold the lower hemisphere.
+        const float ux = (1.0 - abs(y)) * signNonNeg(x);
+        const float uy = (1.0 - abs(x)) * signNonNeg(y);
+        x = ux;
+        y = uy;
+    }
+
+    const vec3 n = vec3(x, y, z);
+    const float len = length(n);
+    if (!(len > 0.0))
+        return vec3(0.0, 0.0, 1.0); // unreachable for valid codes
+    return n / len;
+}
+
+// Heat ramp: t = 0 blue, 1/3 green, 2/3 yellow, 1 red (t clamped to [0, 1]).
+vec3 heatRamp(float t) {
+    const float s = clamp(t, 0.0, 1.0) * 3.0;
+    const vec3 c0 = vec3(0.0, 0.0, 1.0);
+    const vec3 c1 = vec3(0.0, 1.0, 0.0);
+    const vec3 c2 = vec3(1.0, 1.0, 0.0);
+    const vec3 c3 = vec3(1.0, 0.0, 0.0);
+    if (s < 1.0)
+        return mix(c0, c1, s);
+    if (s < 2.0)
+        return mix(c1, c2, s - 1.0);
+    return mix(c2, c3, s - 2.0);
+}
+
+// splitmix64 finalizer of a cache key (render/light_cache.hpp cacheHash; same as tvHash64 in
+// primary.comp).
+uint64_t tvCacheHash(uint64_t k) {
+    uint64_t z = k;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ul;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebul;
+    return z ^ (z >> 31u);
+}
+
+// Light cache entry of (voxel, face) as the Pixels rule of render/light_cache.hpp looks it up:
+// probe 32 slots from the hash, stop at an empty slot. Returns false if there is no entry.
+bool cacheLookup(uint64_t cacheParams, ivec3 voxel, uint face, uint lodLevel, out float n) {
+    n = 0.0;
+    if (face == 0u)
+        return false;
+    const TvCacheParams cp = TvCacheParamsRef(cacheParams).p;
+    const uint64_t key = tvCacheKey(voxel, face, lodLevel);
+    const uint64_t h = tvCacheHash(key);
+    for (uint i = 0u; i < 32u; ++i) {
+        const uint slot = uint((h + uint64_t(i)) & uint64_t(cp.mask));
+        const TvCacheEntry e = TvCacheEntryRef(cp.entries).e[slot];
+        if (e.key == key) {
+            n = e.n;
+            return true;
+        }
+        if (e.key == uint64_t(0))
+            return false;
+    }
+    return false;
+}
+
+// Heat map for traversal steps: steps / 64 on the heat ramp (misses use the same scale).
+vec3 heatMap(float steps) {
+    return heatRamp(steps / 64.0);
+}
+
+// Sky gradient for primary misses, with a sun disc.
+vec3 skyColor(vec3 dir, vec3 sun) {
+    const float len = length(dir);
+    const float up = clamp(dir.y / len, 0.0, 1.0);
+    vec3 sky = mix(kSkyHorizon, kSkyZenith, up);
+    const float cosAngle = dot(dir / len, sun);
+    const float disc = smoothstep(0.9995, 0.9999, cosAngle);
+    sky += kSunColor * (10.0 * disc);
+    return sky;
+}
+
+// Object-local vector to world space for an object hit (the tvXformVector order of
+// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
+vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
+    if (inst == 0u)
+        return v;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
+        r[k] = x;
+    }
+    return r;
+}
+
+// Hash of a voxel coordinate (and, for object hits, the instance id; instance 0 adds nothing)
+// to a bright, varied colour (VoxelId view).
+vec3 voxelColor(ivec3 v, uint inst) {
+    uint h = uint(v.x) * 73856093u ^ uint(v.y) * 19349663u ^ uint(v.z) * 83492791u;
+    h ^= inst * 0x27d4eb2du;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    const vec3 c = vec3(float(h & 0xFFu), float((h >> 8) & 0xFFu), float((h >> 16) & 0xFFu)) / 255.0;
+    return 0.25 + 0.75 * c;
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = uvec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= f.width || pixel.y >= f.height)
+        return;
+
+    const uvec4 vis = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
+    const bool hit = tvVisHit(vis);
+    const uint steps = tvVisSteps(vis);
+    const uint view = f.debugView;
+
+    vec3 origin;
+    vec3 dir;
+    tvCameraRay(f, pixel, origin, dir);
+
+    vec3 colour = vec3(0.0);
+    switch (view) {
+    case TV_VIEW_SHADED: {
+        if (!hit) {
+            colour = skyColor(dir, f.sunDirection);
+            break;
+        }
+        const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                      tvVisLodLevel(vis), vis.w);
+        if (tvWaterVis(f, vis)) {
+            // Water (M10, pt_common.hpp "Shaded view"): Fresnel-weighted sky reflection plus the
+            // water voxel's own albedo (S.albedo) lit by the sun and ambient, not the material
+            // below; no light cache. Face normal n, incoming direction normalized.
+            const vec3 d = normalize(dir);
+            const vec3 n = vec3(tvVisNormal(vis));
+            const float cosi = clamp(-dot(d, n), 0.0, 1.0);
+            const float F = tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR));
+            const vec3 r = tvWaterReflect(d, n, cosi);
+            const float ndlW = max(dot(n, f.sunDirection), 0.0);
+            const vec3 litW = kSunColor * ndlW + kSkyAmbient * (0.5 + 0.5 * n.y);
+            colour = F * skyColor(r, f.sunDirection) + (1.0 - F) * (S.albedo * litW);
+            break;
+        }
+        const uint stored = S.storedNormal;
+        // Object hits: the local normal rotated to world space (identity for world pixels).
+        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
+                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
+        const float ndl = max(dot(n, f.sunDirection), 0.0);
+        const vec3 lit = kSunColor * ndl + kSkyAmbient * (0.5 + 0.5 * n.y);
+        colour = S.albedo * lit + S.emission;
+        break;
+    }
+    case TV_VIEW_NORMAL: {
+        if (!hit)
+            break;
+        const uint stored = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                      tvVisLodLevel(vis), vis.w).storedNormal;
+        const vec3 n = tvObjToWorldDir(tvVisInstance(vis), f.instances,
+                                       stored != 0u ? decodeNormal(stored) : vec3(tvVisNormal(vis)));
+        colour = n * 0.5 + 0.5;
+        break;
+    }
+    case TV_VIEW_DEPTH: {
+        if (!hit)
+            break;
+        const float distance = tvVisT(vis) * length(dir);
+        const float maxLog = log2(1.0 + 4.0 * float(f.extent));
+        colour = vec3(clamp(1.0 - log2(1.0 + distance) / maxLog, 0.0, 1.0));
+        break;
+    }
+    case TV_VIEW_STEPS:
+        colour = heatMap(float(steps));
+        break;
+    case TV_VIEW_MATERIAL: {
+        if (!hit)
+            break;
+        colour = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                           tvVisLodLevel(vis), vis.w).albedo;
+        break;
+    }
+    case TV_VIEW_HISTORY: {
+        // Misses are black. n / historyCap on the heat ramp (0 blue .. cap red).
+        if (!hit)
+            break;
+        const uint index = pixel.y * f.width + pixel.x;
+        const float n = TvHistoryRef(pc.history).h[index].n;
+        colour = heatRamp(pc.historyCap > 0.0 ? n / pc.historyCap : 0.0);
+        break;
+    }
+    case TV_VIEW_CACHE: {
+        // Misses black. Hit pixels: the hit face's entry n / cacheCap on the heat ramp; magenta
+        // when the face has no entry (or the cache is off, pc.cache == 0).
+        if (!hit)
+            break;
+        // Object hits never use the light cache: magenta.
+        float n = 0.0;
+        const bool found = !tvVisIsObject(vis) && pc.cache != uint64_t(0) &&
+                           cacheLookup(pc.cache, tvVisVoxel(vis), tvEncodeFace(tvVisNormal(vis)),
+                                       tvVisLodLevel(vis), n);
+        if (!found) {
+            colour = vec3(1.0, 0.0, 1.0);
+            break;
+        }
+        const TvCacheParams cp = TvCacheParamsRef(pc.cache).p;
+        colour = heatRamp(cp.cap > 0.0 ? n / cp.cap : 0.0);
+        // Gathered faces (wider than showFootprint pixels, same span as pathtrace.comp) at half
+        // brightness.
+        const vec3 hp = tvHitPoint(f, pixel, tvVisT(vis));
+        const float z = dot(hp - f.cameraPosition, f.cameraForward);
+        const float span = z > 0.0 ? (float(tvVisCellSize(vis)) * float(f.height)) / (2.0 * f.tanHalfFovY * z) : 1e30;
+        if (span > cp.showFootprint)
+            colour *= 0.5;
+        break;
+    }
+    case TV_VIEW_VOXEL_ID:
+        if (hit)
+            colour = voxelColor(tvVisVoxel(vis), tvVisInstance(vis));
+        break;
+    case TV_VIEW_FACE:
+        if (hit)
+            colour = tvVisWorldNormal(vis, f.instances) * 0.5 + 0.5;
+        break;
+    default:
+        colour = vec3(1.0, 0.0, 1.0); // unknown view: magenta
+        break;
+    }
+
+    imageStore(tvImages2D[pc.outImage], ivec2(pixel), vec4(colour, 1.0));
+}

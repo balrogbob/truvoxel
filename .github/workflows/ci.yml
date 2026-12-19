@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.compiler }}, ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        build_type: [Debug, Release]
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build and runtime packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            clang \
+            glslang-tools \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libwayland-bin \
+            pkg-config \
+            mesa-vulkan-drivers \
+            vulkan-validationlayers \
+            vulkan-tools \
+            xvfb
+
+      - name: Restore FetchContent cache
+        # FetchContent sources live in .deps (see FETCHCONTENT_BASE_DIR below). The *-src trees
+        # and the *-subbuild download projects (whose stamp files stop FetchContent re-cloning)
+        # are cached; both are compiler- and build-type-independent, so one entry per OS serves
+        # all matrix legs and is keyed on the pinned versions.
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/*-src
+            .deps/*-subbuild
+          key: fetchcontent-linux-${{ hashFiles('cmake/Dependencies.cmake') }}
+          restore-keys: |
+            fetchcontent-linux-
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
+          -DTV_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Vulkan driver summary (informational)
+        continue-on-error: true
+        run: vulkaninfo --summary
+
+      - name: Select lavapipe software ICD
+        # Pin the loader to the Mesa lavapipe ICD when its manifest is present.
+        # The file name varies between Mesa packagings, so glob for it.
+        run: |
+          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)
+          if [ -n "$icd" ]; then
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+            echo "Using lavapipe ICD: $icd"
+          else
+            echo "lavapipe ICD manifest not found; relying on loader defaults"
+          fi
+
+      - name: Run tests (GPU smoke test under Xvfb)
+        run: xvfb-run -a ctest --test-dir build --output-on-failure
+
+  windows:
+    name: Windows (${{ matrix.build_type }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install glslang (KhronosGroup/glslang 16.7.0)
+        # Pinned to a tagged release instead of the rolling main-tot release, so CI does not
+        # change underneath us. The Windows zip for this tag ships bin/glslang.exe. CMake's
+        # find_program accepts the name "glslang" as well as "glslangValidator", so no rename
+        # is needed; the bin directory is simply added to PATH.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'glslang'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'glslang.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Remove-Item -Path $zip -Force
+          $bin = Join-Path $dir 'bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          & (Join-Path $bin 'glslang.exe') -v
+
+      - name: Restore FetchContent cache
+        # Same scheme as Linux: .deps/*-src and .deps/*-subbuild are cached, keyed on the pinned
+        # dependency versions and the OS, not on the compiler or build type.
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/*-src
+            .deps/*-subbuild
+          key: fetchcontent-windows-${{ hashFiles('cmake/Dependencies.cmake') }}
+          restore-keys: |
+            fetchcontent-windows-
+
+      - name: Configure (Visual Studio default generator)
+        run: >
+          cmake -S . -B build
+          -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
+          -DTV_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      # Only CPU tests run on Windows: hosted windows-latest runners have no GPU, so the
+      # GPU smoke test (ctest label "gpu") cannot pass there. Linux CI covers it
+      # with lavapipe.
+      - name: CPU unit tests
+        run: ctest --test-dir build -C ${{ matrix.build_type }} -L cpu --output-on-failure

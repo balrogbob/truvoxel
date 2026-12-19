@@ -1,0 +1,69 @@
+#version 460
+
+// Light cache, eviction (render/light_cache.hpp, "Eviction"): item i copies live entry i of the
+// current table into the destination table (cleared by cache_rebuild_clear) when it was seen
+// recently enough, and appends it to the destination live list. Source: params; destination:
+// the GpuCacheRebuild in pc.rebuild. Dispatched as ceil(capacity / 64).
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/gpu_types.glsl"
+#include "common/light_cache.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Must match tv::CachePush (src/render/gpu_types.hpp), 64 bytes, scalar layout.
+layout(push_constant, scalar) uniform CachePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t params;     // TvCacheParams* (the current table: source)
+    uint64_t nodes;      // voxel::Node[]
+    uint64_t attrs;      // voxel::VoxelAttr[]
+    uint64_t materials;  // TvMaterial[kMaxMaterials]
+    uint64_t lights;     // TvLight[lightCount]
+    uint rootLevel;
+    uint mode;           // unused here
+    uint64_t rebuild;    // TvCacheRebuild* (destination)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    TvCacheParamsRef cp = TvCacheParamsRef(pc.params);
+    TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);
+    if (i >= counters.liveCount) {
+        return;
+    }
+    TvCacheRebuildRef rb = TvCacheRebuildRef(pc.rebuild);
+    TvCacheEntryRef src = TvCacheEntryRef(cp.p.entries);
+    const uint slot = TvUintListRef(cp.p.liveList).v[i];
+
+    // Keep when (frameLo - lastSeen) <= maxAge (uint arithmetic). The rebuild runs before this
+    // frame's pathtrace, so the newest tag is frameLo (entries the previous frame queued).
+    const uint seen = src.e[slot].lastSeen;
+    if (cp.p.frameLo - seen > rb.r.maxAge) {
+        return;
+    }
+    // An entry tagged frameLo is listed again by the pixels: the carry list is dropped here.
+    const uint keptSeen = seen == cp.p.frameLo ? cp.p.frameLo - 1u : seen;
+
+    // Insert into the destination (cleared, keys unique): first empty slot of the probe.
+    TvCacheEntryRef dst = TvCacheEntryRef(rb.r.entries);
+    const uint64_t key = src.e[slot].key;
+    const uint mask = rb.r.mask;
+    const uint base = uint(tvCacheHash(key) & uint64_t(mask));
+    for (uint k = 0u; k < kCacheMaxProbe; ++k) {
+        const uint dslot = (base + k) & mask;
+        if (atomicCompSwap(dst.e[dslot].key, 0ul, key) == 0ul) {
+            dst.e[dslot].mean = src.e[slot].mean;
+            dst.e[dslot].var = src.e[slot].var;
+            dst.e[dslot].n = src.e[slot].n;
+            dst.e[dslot].lastSeen = keptSeen;
+            const uint idx = atomicAdd(counters.rebuildCount, 1u);
+            TvUintListRef(rb.r.liveList).v[idx] = dslot;
+            return;
+        }
+    }
+}

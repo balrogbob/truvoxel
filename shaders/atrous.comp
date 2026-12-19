@@ -1,0 +1,173 @@
+#version 460
+
+// One a-trous iteration of the SVGF-style denoiser (src/render/denoise.hpp): edge-avoiding 5x5
+// B3-spline filter with tap spacing `step`, over RGBA32F (illum, var) images. Hit pixels are
+// filtered using the surface normal, the distance off the centre's plane and the illumination
+// difference as edge stops; sky pixels are copied through.
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#include "common/bindless.glsl"
+#include "common/camera.glsl"
+#include "common/pt_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::DenoisePush in src/render/gpu_types.hpp (48 bytes, scalar layout).
+// The fields inImage and outImage are named so because `input` and `output` are reserved.
+layout(push_constant, scalar) uniform DenoisePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t materials;  // TvMaterial[kMaxMaterials] (stored normals via tvSurface)
+    uint64_t history;    // TvHistory[width * height] (unused here)
+    uint visibility;     // storage image index (R32G32B32A32_UINT, read)
+    uint inImage;        // storage image index (RGBA32F illum + var, read)
+    uint outImage;       // storage image index (RGBA32F illum + var, written)
+    uint step;           // tap spacing in pixels (1, 2, 4, 8, 16)
+    uint reserved[2];
+} pc;
+
+const float kKernel5[5] = float[](1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+
+// A pixel takes part in the filter when it hit a voxel with a non-zero face normal.
+bool shadingHit(uvec4 v) {
+    return tvVisHit(v) && tvVisFaceCode(v) != 0u;
+}
+
+// Object-local vector to world space for an object hit (the tvXformVector order of
+// scene_traverse.glsl, same as tvVisWorldNormal in gpu_types.glsl). Identity for world pixels.
+vec3 tvObjToWorldDir(uint inst, uint64_t instances, vec3 v) {
+    if (inst == 0u)
+        return v;
+    TvInstanceRef ir = TvInstanceRef(instances);
+    vec3 r;
+    for (int k = 0; k < 3; ++k) {
+        const vec4 m = ir.i[inst - 1u].objectToWorld[k];
+        precise float x = (m.x * v.x + m.y * v.y) + m.z * v.z;
+        r[k] = x;
+    }
+    return r;
+}
+
+// World-space shading normal of a hit: tvShadingNormal on the stored normal and the (local, for
+// object hits) face, rotated to world space for object hits.
+vec3 tvVisShadingNormal(uvec4 vis, uint stored, uint64_t instances) {
+    return tvObjToWorldDir(tvVisInstance(vis), instances, tvShadingNormal(stored, tvVisNormal(vis)));
+}
+
+// Continuous world position of pixel `pixel` at distance t along its primary ray. Same
+// operation order as hitPoint in src/render/reprojection.hpp (cameraPosition + dir * t).
+vec3 tvHitPointAt(TvFrameUniforms f, uvec2 pixel, float t) {
+    vec3 origin;
+    vec3 dir;
+    tvCameraRay(f, pixel, origin, dir);
+    precise vec3 scaled = dir * t;
+    precise vec3 p = origin + scaled;
+    return p;
+}
+
+// World size of one pixel at `distance` (pixelFootprint in src/render/reprojection.hpp).
+float tvPixelFootprintAt(TvFrameUniforms f, float distance) {
+    precise float fp = 2.0 * f.tanHalfFovY * distance * f.invHeight;
+    return fp;
+}
+
+// 1/4, 1/2, 1/4 separable weight of a 3x3 offset.
+float blur3(int i) {
+    return i == 0 ? 0.5 : 0.25;
+}
+
+void main() {
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const int width = int(f.width);
+    const int height = int(f.height);
+    if (pixel.x >= width || pixel.y >= height)
+        return;
+
+    const vec4 center = imageLoad(tvImages2D[pc.inImage], pixel);
+    const uvec4 centerVis = imageLoad(tvUImages2D[pc.visibility], pixel);
+    // M10: water pixels are not filtered (passed through), like sky.
+    if (!shadingHit(centerVis) || tvWaterVis(f, centerVis)) {
+        imageStore(tvImages2D[pc.outImage], pixel, center);
+        return;
+    }
+
+    // Surface and illumination of the centre.
+    const uvec2 pixelU = uvec2(pixel);
+    precise vec3 pPos = tvHitPointAt(f, pixelU, tvVisT(centerVis));
+    const uint centerInst = tvVisInstance(centerVis);
+    const vec3 nP = tvVisShadingNormal(centerVis,
+                                       tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
+                                                 tvVisLodLevel(centerVis), centerVis.w).storedNormal,
+                                       f.instances);
+    const vec3 illumP = center.rgb;
+    const float footprint = tvPixelFootprintAt(f, length(pPos - f.cameraPosition));
+    const float stepF = float(pc.step);
+
+    // 3x3 blur of the variance over hit neighbours (the centre always counts).
+    float varSum = 0.0;
+    float varWeight = 0.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            const ivec2 q = pixel + ivec2(i, j);
+            if (q.x < 0 || q.y < 0 || q.x >= width || q.y >= height)
+                continue;
+            if (i != 0 || j != 0) {
+                // Taps of another instance (object or world) do not count.
+                const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
+                if (!shadingHit(qv) || tvVisInstance(qv) != centerInst || tvWaterVis(f, qv))
+                    continue;
+            }
+            const float w = blur3(i) * blur3(j);
+            varSum += w * imageLoad(tvImages2D[pc.inImage], q).w;
+            varWeight += w;
+        }
+    }
+    const float varBlur = varSum / varWeight;
+    const float lumP = tvLuminance(illumP);
+    const float sigmaL = 4.0 * sqrt(varBlur) + 1e-4;
+
+    vec3 illumSum = vec3(0.0);
+    float weightSum = 0.0;
+    float varWeightSum = 0.0;
+    for (int j = -2; j <= 2; ++j) {
+        for (int i = -2; i <= 2; ++i) {
+            const ivec2 q = pixel + ivec2(i, j) * ivec2(pc.step);
+            if (q.x < 0 || q.y < 0 || q.x >= width || q.y >= height)
+                continue;
+            const float h = kKernel5[i + 2] * kKernel5[j + 2];
+            const vec4 qSample = imageLoad(tvImages2D[pc.inImage], q);
+            float w;
+            if (i == 0 && j == 0) {
+                // The centre tap: weight h only.
+                w = h;
+            } else {
+                const uvec4 qVis = imageLoad(tvUImages2D[pc.visibility], q);
+                // weight 0 across instances: never blur between object and world or objects.
+                if (!shadingHit(qVis) || tvVisInstance(qVis) != centerInst || tvWaterVis(f, qVis))
+                    continue;
+                precise vec3 pQ = tvHitPointAt(f, uvec2(q), tvVisT(qVis));
+                const vec3 nQ = tvVisShadingNormal(qVis,
+                                                   tvSurface(TvMaterialRef(pc.materials),
+                                                             TvLodRecordRef(f.lodRecords),
+                                                             tvVisLodLevel(qVis), qVis.w).storedNormal,
+                                                   f.instances);
+                const float wn = pow(max(0.0, dot(nP, nQ)), 128.0);
+                const float wp = exp(-abs(dot(nP, pQ - pPos)) / (footprint * stepF + 1e-3));
+                const float wl = exp(-abs(lumP - tvLuminance(qSample.rgb)) / sigmaL);
+                w = h * wn * wp * wl;
+            }
+            illumSum += w * qSample.rgb;
+            weightSum += w;
+            varWeightSum += w * w * qSample.w;
+        }
+    }
+
+    const vec3 illumOut = illumSum / weightSum;
+    const float varOut = varWeightSum / (weightSum * weightSum);
+    imageStore(tvImages2D[pc.outImage], pixel, vec4(illumOut, varOut));
+}
