@@ -362,6 +362,13 @@ struct AppOptions {
     // with --scene models they stand in front of the row (the camera backs off to 3 m from them), otherwise
     // 3 m ahead of the camera. Dropped with a warning in the modes that run no objects (as --objects).
     bool models = false;
+    // M13b --scene materials (app/materials_scene.hpp): eight objects of the specular materials on a checkered
+    // ground, under the sun (default --sun 150,45; the scene kind is Box, the scene is not streamed).
+    // --furnace (needs it): the white furnace variant: no ground, no lamp, every albedo 1, a uniform sky of
+    // radiance 1, no sun, --bounces 8 unless given. --pt-reference then also checks the objects' centres
+    // (smooth metal, glass, pane and dielectrics) against 1 and every object against the CPU reference.
+    bool materials = false;
+    bool furnace = false;
     std::vector<std::string> modelFiles;
     uint32_t modelVpm = 400;
     uint32_t modelPaletteVpm = 64;

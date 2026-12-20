@@ -26,6 +26,16 @@ float bitsFloat(uint32_t bits) { return std::bit_cast<float>(bits); }
 } // namespace
 
 static_assert(offsetof(FrameUniforms, lodRecords) == 200);
+static_assert(offsetof(FrameUniforms, lodMinCell) == 308);
+static_assert(offsetof(FrameUniforms, hasGlass) == 312);
+static_assert(offsetof(FrameUniforms, hasSpecular) == 316);
+static_assert(offsetof(TaaPush, materials) == 48);
+static_assert(offsetof(GpuMaterial, albedo) == 0);
+static_assert(offsetof(GpuMaterial, roughness) == 12);
+static_assert(offsetof(GpuMaterial, emission) == 16);
+static_assert(offsetof(GpuMaterial, metallic) == 28);
+static_assert(offsetof(GpuMaterial, transmission) == 32);
+static_assert(offsetof(GpuMaterial, ior) == 36);
 
 const char* debugViewName(DebugView view) {
     switch (view) {

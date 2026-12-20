@@ -5,6 +5,8 @@
 #define TV_PT_COMMON_GLSL
 
 #include "common/gpu_types.glsl"
+#include "common/voxel_traverse.glsl"
+#include "common/water_traverse.glsl"
 
 #define TV_PI 3.14159265358979323846
 #define TV_RAY_OFFSET (1.0 / 64.0)
@@ -294,11 +296,6 @@ bool tvWaterVis(TvFrameUniforms f, uvec4 v) {
            tvVisLodLevel(v) == 0u && (v.w & 0xFFFFu) == f.waterMaterial;
 }
 
-// Albedo used to demodulate and remodulate a visibility texel: vec3(1) for water (denoiser).
-vec3 tvDenoiseAlbedo(TvFrameUniforms f, uvec4 v, vec3 albedo) {
-    return tvWaterVis(f, v) ? vec3(1.0) : albedo;
-}
-
 // ((1 - ior) / (1 + ior))^2 (waterF0).
 float tvWaterF0(float ior) {
     precise float r = (1.0 - ior) / (1.0 + ior);
@@ -339,6 +336,401 @@ vec3 tvWaterOffset(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, bool refracted)
         }
     }
     return o;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Specular materials (M13b, the rules at the top of pt_common.hpp). Operation for operation with
+// the C++ in pt_common.cpp; every float that carries a direction or a weight is `precise`.
+
+#define TV_MIN_ALPHA 0.0025
+#define TV_DIFFUSE_ROUGHNESS 0.7
+#define TV_GLOSSY_ROUGHNESS 0.35
+#define TV_GLASS_EVENT_CAP 8u
+#define TV_GLASS_SHADOW_CAP 4u
+#define TV_GLASS_MARCH_STEPS 512u
+#define TV_ONE_MINUS_ULP 0.99999994   // 0x1.fffffep-1
+#define TV_DIELECTRIC_F0 0.04
+
+#define TV_BSDF_DIFFUSE 0u
+#define TV_BSDF_SPECULAR 1u
+#define TV_BSDF_GLASS 2u
+
+struct TvBsdf {
+    uint kind;
+    vec3 albedo;
+    float alpha;   // max(roughness^2, TV_MIN_ALPHA)
+    float metallic;
+    float ior;
+    float roughness;   // the material's (the energy compensation table's coordinate)
+};
+
+// bsdfOf: glass iff transmission >= 0.5 and instance == 0 and lodLevel == 0 (on objects and in
+// LOD cells a transmissive material is shaded opaque, metallic 0); diffuse iff not glass,
+// metallic == 0 and roughness >= TV_DIFFUSE_ROUGHNESS (0.7); specular otherwise.
+TvBsdf tvBsdfOf(TvMaterialRef materials, uint material, vec3 albedo, uint instance, uint lodLevel) {
+    const float roughness = materials.m[material].roughness;
+    float metallic = materials.m[material].metallic;
+    const bool transmissive = materials.m[material].transmission >= 0.5;
+    const bool glass = transmissive && instance == 0u && lodLevel == 0u;
+    if (transmissive && !glass) {
+        metallic = 0.0;
+    }
+    TvBsdf b;
+    b.albedo = albedo;
+    b.alpha = max(roughness * roughness, float(TV_MIN_ALPHA));
+    b.roughness = roughness;
+    b.metallic = metallic;
+    b.ior = materials.m[material].ior;
+    if (glass) {
+        b.kind = TV_BSDF_GLASS;
+    } else if (metallic == 0.0 && roughness >= float(TV_DIFFUSE_ROUGHNESS)) {
+        b.kind = TV_BSDF_DIFFUSE;
+    } else {
+        b.kind = TV_BSDF_SPECULAR;
+    }
+    return b;
+}
+
+// Only the kind of tvBsdfOf (no albedo needed).
+uint tvBsdfKind(TvMaterialRef materials, uint material, uint instance, uint lodLevel) {
+    return tvBsdfOf(materials, material, vec3(0.0), instance, lodLevel).kind;
+}
+
+// surfaceClass: 0 diffuse, 1 water, 2 glossy, 3 sharp.
+uint tvSurfaceClass(TvFrameUniforms f, TvMaterialRef materials, uint material, uint instance,
+                    uint lodLevel) {
+    if (instance == 0u && lodLevel == 0u && tvIsWaterMaterial(f, material)) {
+        return 1u;
+    }
+    const uint kind = tvBsdfKind(materials, material, instance, lodLevel);
+    if (kind == TV_BSDF_DIFFUSE) {
+        return 0u;
+    }
+    if (kind == TV_BSDF_GLASS) {
+        return 3u;
+    }
+    return materials.m[material].roughness >= float(TV_GLOSSY_ROUGHNESS) ? 2u : 3u;
+}
+
+// Class of a visibility texel (0 for a miss). `records` are the LodRecords of the texel's own
+// frame (read at lodLevel > 0 only), f its frame's uniforms (the water material).
+uint tvVisClass(TvFrameUniforms f, TvMaterialRef materials, TvLodRecordRef records, uvec4 v) {
+    if (!tvVisHit(v)) {
+        return 0u;
+    }
+    if (tvWaterVis(f, v)) {
+        return 1u;
+    }
+    if (f.hasSpecular == 0u) {
+        return 0u;   // no specular or glass material in the table: every other surface is diffuse
+    }
+    const uint inst = tvVisInstance(v);
+    const uint lvl = tvVisLodLevel(v);
+    uint material;
+    if (lvl == 0u) {
+        material = min(v.w & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+    } else {
+        material = min(records.r[v.w].z >> 16u, TV_MAX_MATERIALS - 1u);
+    }
+    return tvSurfaceClass(f, materials, material, inst, lvl);
+}
+
+// Classes 1 (water) and 3 (sharp) demodulate and remodulate with albedo vec3(1).
+vec3 tvDenoiseAlbedo(uint cls, vec3 albedo) {
+    return (cls == 1u || cls == 3u) ? vec3(1.0) : albedo;
+}
+
+// Schlick per channel: c = clamp(cosTheta, 0, 1), k = 1 - c, k5 = (k * k) * (k * k) * k.
+vec3 tvSchlick(float cosTheta, vec3 f0) {
+    const float c = clamp(cosTheta, 0.0, 1.0);
+    const float k = 1.0 - c;
+    const float k5 = (k * k) * (k * k) * k;
+    return f0 + (vec3(1.0) - f0) * k5;
+}
+
+// GGX / Trowbridge-Reitz.
+float tvGgxD(float nh, float alpha) {
+    precise float a2 = alpha * alpha;
+    const float c = clamp(nh, 0.0, 1.0);
+    precise float d = (1.0 - c * c) + (c * c) * a2;
+    precise float r = a2 / (float(TV_PI) * d * d);
+    return r;
+}
+
+// Smith Lambda for GGX.
+float tvSmithLambda(float nx, float alpha) {
+    const float c = clamp(nx, 1e-7, 1.0);
+    precise float t2 = (1.0 - c * c) / (c * c);
+    precise float r = (-1.0 + sqrt(1.0 + alpha * alpha * t2)) * 0.5;
+    return r;
+}
+
+// Height-correlated Smith G2.
+float tvSmithG2(float nl, float nv, float alpha) {
+    precise float r = 1.0 / (1.0 + tvSmithLambda(nl, alpha) + tvSmithLambda(nv, alpha));
+    return r;
+}
+
+float tvSmithG1(float nv, float alpha) {
+    precise float r = 1.0 / (1.0 + tvSmithLambda(nv, alpha));
+    return r;
+}
+
+// Visible-normal sample (Heitz 2018) in the frame tvOrthonormalBasis(n) = (t, bt, n).
+vec3 tvSampleGgxVndf(vec3 n, vec3 v, float alpha, float u0, float u1) {
+    vec3 t;
+    vec3 bt;
+    tvOrthonormalBasis(n, t, bt);
+    const vec3 ve = vec3(dot(v, t), dot(v, bt), dot(v, n));
+    const vec3 vh = normalize(vec3(alpha * ve.x, alpha * ve.y, ve.z));
+    precise float len2 = vh.x * vh.x + vh.y * vh.y;
+    vec3 T1 = vec3(1.0, 0.0, 0.0);
+    if (len2 > 0.0) {
+        T1 = vec3(-vh.y, vh.x, 0.0) / sqrt(len2);
+    }
+    const vec3 T2 = cross(vh, T1);
+    precise float r = sqrt(u0);
+    precise float phi = 2.0 * float(TV_PI) * u1;
+    const float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    const float s = 0.5 * (1.0 + vh.z);
+    t2 = (1.0 - s) * sqrt(1.0 - t1 * t1) + s * t2;
+    precise vec3 nh = T1 * t1 + T2 * t2 + vh * sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2));
+    const vec3 me = normalize(vec3(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
+    precise vec3 m = t * me.x + bt * me.y + n * me.z;
+    precise vec3 l = m * (2.0 * dot(v, m)) - v;
+    return normalize(l);
+}
+
+// Density of tvSampleGgxVndf for l.
+float tvGgxPdf(vec3 n, vec3 v, vec3 l, float alpha) {
+    const float nl = dot(n, l);
+    const float nv = dot(n, v);
+    if (nl <= 0.0 || nv <= 0.0) {
+        return 0.0;
+    }
+    const vec3 h = normalize(l + v);
+    precise float r = tvGgxD(dot(n, h), alpha) * tvSmithG1(nv, alpha) / (4.0 * nv);
+    return r;
+}
+
+vec3 tvSpecularF0(TvBsdf b) {
+    return vec3(float(TV_DIELECTRIC_F0) * (1.0 - b.metallic)) + b.albedo * b.metallic;
+}
+
+// GGX single-scattering directional albedo table (pt_common.hpp, ggxEss): 32 x 32 floats,
+// row-major j * 32 + i, mu = max(i / 31, 1e-3), roughness = j / 31. The same file the C++
+// includes.
+const float kTvGgxEss[1024] = float[1024](
+#include "common/ggx_ess.inc"
+);
+
+// Bilinear lookup of the table (pt_common.hpp, ggxEss).
+float tvGgxEss(float nv, float roughness) {
+    const float x = clamp(nv, 0.0, 1.0) * 31.0;
+    const float y = clamp(roughness, 0.0, 1.0) * 31.0;
+    const int i0 = min(int(x), 30);
+    const int j0 = min(int(y), 30);
+    const float fx = x - float(i0);
+    const float fy = y - float(j0);
+    const int b0 = j0 * 32 + i0;
+    const int b1 = b0 + 32;
+    precise float e0 = kTvGgxEss[b0] + (kTvGgxEss[b0 + 1] - kTvGgxEss[b0]) * fx;
+    precise float e1 = kTvGgxEss[b1] + (kTvGgxEss[b1 + 1] - kTvGgxEss[b1]) * fx;
+    precise float e = e0 + (e1 - e0) * fy;
+    return e;
+}
+
+// The specular BSDF f(l) (0 if dot(n, l) <= 0 or dot(n, v) <= 0).
+vec3 tvSpecularEval(TvBsdf b, vec3 n, vec3 v, vec3 l) {
+    const float nl = dot(n, l);
+    const float nv = dot(n, v);
+    if (nl <= 0.0 || nv <= 0.0) {
+        return vec3(0.0);
+    }
+    const vec3 F0 = tvSpecularF0(b);
+    const vec3 Fv = tvSchlick(nv, F0);
+    const vec3 h = normalize(l + v);
+    precise float dg = tvGgxD(dot(n, h), b.alpha) * tvSmithG2(nl, nv, b.alpha);
+    precise vec3 fSpec0 = (tvSchlick(dot(v, h), F0) * dg) / (4.0 * nl * nv);
+    // Energy compensation: 1 + F0 (1 - E) / E.
+    const float E = tvGgxEss(nv, b.roughness);
+    precise float ratio = (1.0 - E) / E;
+    precise vec3 fSpec = fSpec0 * (vec3(1.0) + F0 * ratio);
+    precise vec3 fDiff = (1.0 - b.metallic) * b.albedo / float(TV_PI) * (vec3(1.0) - Fv);
+    return fSpec + fDiff;
+}
+
+// pSpec: probability of the GGX lobe in the mixture.
+float tvSpecularLobeProb(TvBsdf b, vec3 n, vec3 v) {
+    const vec3 Fv = tvSchlick(dot(n, v), tvSpecularF0(b));
+    const float wS = tvLuminance(Fv);
+    const float wD = tvLuminance((1.0 - b.metallic) * b.albedo * (vec3(1.0) - Fv));
+    return (wS + wD) > 0.0 ? wS / (wS + wD) : 1.0;
+}
+
+// Mixture pdf of direction l.
+float tvSpecularPdf(TvBsdf b, vec3 n, vec3 v, vec3 l) {
+    const float pSpec = tvSpecularLobeProb(b, n, v);
+    return pSpec * tvGgxPdf(n, v, l, b.alpha) + (1.0 - pSpec) * max(dot(n, l), 0.0) / float(TV_PI);
+}
+
+// Exact unpolarized Fresnel for eta = n_incident / n_transmitted, cosi in [0, 1].
+float tvFresnelDielectric(float cosi, float eta) {
+    precise float s2 = eta * eta * (1.0 - cosi * cosi);
+    if (s2 >= 1.0) {
+        return 1.0;
+    }
+    precise float ct = sqrt(1.0 - s2);
+    precise float rs = (eta * cosi - ct) / (eta * cosi + ct);
+    precise float rp = (cosi - eta * ct) / (cosi + eta * ct);
+    precise float r = 0.5 * (rs * rs + rp * rp);
+    return r;
+}
+
+// Point lookup in a tree (TreeView::get, with the truncation told apart): found + attr, or
+// truncated (the descent met a truncated node: nothing is stored below it), or neither (empty or
+// outside).
+struct TvTreeGet {
+    bool found;
+    uint attr;
+    bool truncated;
+};
+
+TvTreeGet tvTreeGet(TvNodeRef nodes, TvAttrRef attrs, uint rootLevel, ivec3 p) {
+    TvTreeGet r;
+    r.found = false;
+    r.attr = 0u;
+    r.truncated = false;
+    rootLevel = min(rootLevel, 8u);
+    const int extentShift = 2 * int(rootLevel);
+    if (any(lessThan(p, ivec3(0))) || any(greaterThanEqual(p, ivec3(1 << extentShift)))) {
+        return r;
+    }
+    uint n = 0u;
+    for (uint level = rootLevel; level > 1u; --level) {
+        const uvec4 node = nodes.n[n];
+        if ((node.w & TV_NODE_TRUNCATED) != 0u) {
+            r.truncated = true;
+            return r;
+        }
+        const int shift = 2 * (int(level) - 1);
+        const uint i = uint((p.x >> shift) & 3) + 4u * uint((p.y >> shift) & 3) +
+                       16u * uint((p.z >> shift) & 3);
+        if (!tvMaskBit(node, i)) {
+            return r;
+        }
+        n = node.z + tvMaskRank(node, i);
+    }
+    const uvec4 leaf = nodes.n[n];
+    const uint i = uint(p.x & 3) + 4u * uint(p.y & 3) + 16u * uint(p.z & 3);
+    if (!tvMaskBit(leaf, i)) {
+        return r;
+    }
+    r.found = true;
+    r.attr = attrs.a[leaf.z + tvMaskRank(leaf, i)];
+    return r;
+}
+
+#define TV_MARCH_EXIT 0u
+#define TV_MARCH_BLOCKED 1u
+#define TV_MARCH_CAPPED 2u
+
+struct TvGlassMarch {
+    uint kind;
+    ivec3 voxel;
+    ivec3 nOut;
+    vec3 point;
+    float t;
+    uint surface;   // Blocked by a voxel: its surface id (attr word); 0 otherwise
+};
+
+// Glass march (pt_common.hpp, glassMarch): Amanatides-Woo through the voxels of the tree from
+// `origin` (inside voxel `start`) along `dir` (any length; t in units of dir).
+TvGlassMarch tvGlassMarch(TvMaterialRef materials, TvNodeRef nodes, TvAttrRef attrs, uint rootLevel,
+                          vec3 origin, vec3 dir, ivec3 start) {
+    TvGlassMarch r;
+    r.kind = TV_MARCH_CAPPED;
+    r.voxel = ivec3(0);
+    r.nOut = ivec3(0);
+    r.point = vec3(0.0);
+    r.t = 0.0;
+    r.surface = 0u;
+
+    ivec3 c = start;
+    ivec3 stepDir = ivec3(0);
+    vec3 tNext = vec3(3.0e38);
+    vec3 tDelta = vec3(3.0e38);
+    for (int a = 0; a < 3; ++a) {
+        precise float da = dir[a];
+        if (da > 0.0) {
+            stepDir[a] = 1;
+            precise float tn = (float(c[a] + 1) - origin[a]) / da;
+            precise float td = 1.0 / da;
+            tNext[a] = tn;
+            tDelta[a] = td;
+        } else if (da < 0.0) {
+            stepDir[a] = -1;
+            precise float tn = (float(c[a]) - origin[a]) / da;
+            precise float td = -1.0 / da;
+            tNext[a] = tn;
+            tDelta[a] = td;
+        }
+    }
+    for (uint it = 0u; it < TV_GLASS_MARCH_STEPS; ++it) {
+        // The smallest next-boundary t (ties: x, then y, then z).
+        int a = 0;
+        if (tNext.y < tNext.x) {
+            a = 1;
+        }
+        if (tNext[2] < tNext[a]) {
+            a = 2;
+        }
+        const float t = tNext[a];
+        if (!(t < 3.0e38)) {
+            // No boundary ahead (a zero direction): never leaves.
+            return r;
+        }
+        ivec3 nOut = ivec3(0);
+        nOut[a] = stepDir[a];
+        ivec3 cn = c;
+        cn[a] += stepDir[a];
+        const TvTreeGet g = tvTreeGet(nodes, attrs, rootLevel, cn);
+        if (!g.found) {
+            if (g.truncated) {
+                r.kind = TV_MARCH_BLOCKED;
+                r.voxel = c;
+                r.nOut = ivec3(0);
+                precise vec3 ptr = origin + dir * t;
+                r.point = ptr;
+                r.t = t;
+                return r;
+            }
+            r.kind = TV_MARCH_EXIT;
+            r.voxel = c;
+            r.nOut = nOut;
+            precise vec3 pt = origin + dir * t;
+            r.point = pt;
+            r.t = t;
+            return r;
+        }
+        const uint m = min(g.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+        if (!(materials.m[m].transmission >= 0.5)) {
+            r.kind = TV_MARCH_BLOCKED;
+            r.voxel = c;
+            r.nOut = nOut;
+            precise vec3 pb = origin + dir * t;
+            r.point = pb;
+            r.t = t;
+            r.surface = g.attr;
+            return r;
+        }
+        c = cn;
+        precise float tn2 = tNext[a] + tDelta[a];
+        tNext[a] = tn2;
+    }
+    return r;   // Capped
 }
 
 #endif // TV_PT_COMMON_GLSL

@@ -13,6 +13,7 @@
 #include "gpu/resources.hpp"
 #include "gpu/upload.hpp"
 #include "gpu/vk.hpp"
+#include "render/pt_common.hpp"
 #include "voxel/format.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/tree.hpp"
@@ -22,6 +23,31 @@
 namespace tv {
 
 namespace {
+
+// M13b: does the material table have a glass material (transmission >= 0.5)? Glass is the only
+// thing the shadow walk of the path tracer looks for (pt_common.hpp, "Glass shadow transmittance").
+bool anyGlass(std::span<const GpuMaterial, kMaxMaterials> materials) {
+    for (const GpuMaterial& m : materials) {
+        if (m.transmission >= 0.5f) return true;
+    }
+    return false;
+}
+
+// M13b: is any material of the table not diffuse-kind (pt::bsdfOf: metallic != 0, roughness <
+// kDiffuseRoughness or transmission >= 0.5)? When none is, every surface is Lambertian and the
+// path tracer and the denoiser skip the material loads of the kind tests (FrameUniforms::
+// hasSpecular). An all-zero entry is an unused table slot (never referenced by a voxel) and does
+// not count; entry 0 is unused by definition.
+bool anySpecular(std::span<const GpuMaterial, kMaxMaterials> materials) {
+    static const GpuMaterial kZero{};
+    for (uint32_t i = 1; i < kMaxMaterials; ++i) {
+        const GpuMaterial& m = materials[i];
+        if (std::memcmp(&m, &kZero, sizeof(GpuMaterial)) == 0) continue;
+        if (m.metallic != 0.0f || m.roughness < pt::kDiffuseRoughness || m.transmission >= 0.5f)
+            return true;
+    }
+    return false;
+}
 
 constexpr VkDeviceSize kMinBufferBytes = 16; // an empty attribute array still gets a valid address
 
@@ -91,7 +117,7 @@ VkDeviceSize rangeBytes(const std::vector<voxel::ElementRange>& ranges, size_t e
 } // namespace
 
 void defaultMaterials(std::span<GpuMaterial, kMaxMaterials> out) {
-    const GpuMaterial unused{vec3(1.0f, 0.0f, 1.0f), 1.0f, vec3(0.0f), 0.0f};
+    const GpuMaterial unused{vec3(1.0f, 0.0f, 1.0f), 1.0f, vec3(0.0f), 0.0f, 0.0f, 1.5f, {0u, 0u}};
     std::fill(out.begin(), out.end(), unused);
 
     auto set = [&out](world::Material id, vec3 albedo, vec3 emission = vec3(0.0f)) {
@@ -100,6 +126,8 @@ void defaultMaterials(std::span<GpuMaterial, kMaxMaterials> out) {
         m.roughness = 1.0f;
         m.emission = emission;
         m.metallic = 0.0f;
+        m.transmission = 0.0f;
+        m.ior = 1.5f;
     };
     set(world::kGrass, vec3(0.20f, 0.42f, 0.10f));
     set(world::kDirt, vec3(0.36f, 0.25f, 0.15f));
@@ -183,6 +211,8 @@ void GpuVoxelScene::upload(const voxel::VoxelTree& tree,
     m_lights = lightBuffer;
     m_lightCount = static_cast<uint32_t>(lights.lights.size());
     m_lightTotalPower = lights.totalPower;
+    m_hasGlass = anyGlass(materials);
+    m_hasSpecular = anySpecular(materials);
     ++m_generation;
     m_rootLevel = tree.rootLevel();
     const voxel::TreeStats stats = tree.stats();
@@ -233,6 +263,8 @@ void GpuVoxelScene::upload(const voxel::World& world,
     m_lights = lightBuffer;
     m_lightCount = static_cast<uint32_t>(lights.lights.size());
     m_lightTotalPower = lights.totalPower;
+    m_hasGlass = anyGlass(materials);
+    m_hasSpecular = anySpecular(materials);
     ++m_generation;
     m_rootLevel = world.rootLevel();
     m_voxelCount = world.voxelCount();

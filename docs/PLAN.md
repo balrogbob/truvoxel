@@ -376,7 +376,36 @@ far away; nothing holds a whole city at full resolution. Animated models become 
 voxel object per part (M8), posed every frame from their clips. Materials store roughness,
 metallic, transmission and ior; their shading (GGX, glass) is M13b, because it changes the
 bit-exact estimator shared with the CPU reference, the light cache rule and the denoiser's
-demodulation. Until then glass and metal render with their albedo.
+demodulation.
+
+Specular materials (M13b; the full rules are in render/pt_common.hpp "Specular materials").
+Three kinds: diffuse (metallic 0, roughness >= 0.7, no transmission; the imported assets'
+metallic 0 / roughness 0.85 stay diffuse, keeping the light cache: the M4-M13 estimator bit for
+bit, so every existing scene is unchanged), specular (GGX metallic-roughness, single
+scattering: height-correlated Smith G2, Schlick Fresnel with F0 = mix(0.04, albedo, metallic),
+a diffuse lobe weighted by (1 - metallic)(1 - F); one-sample MIS between visible-normal GGX
+sampling and cosine sampling; sun and emissive NEE with the BSDF), and glass (transmission >=
+0.5; a delta dielectric with exact Fresnel and total internal reflection, refracting into the
+voxel run and out of it: the inside is walked voxel by voxel through the tree, so a pane or a
+block of any shape refracts twice; tinted by its albedo on entry; events capped at 8 per path,
+not counted as bounces). Glass is a world-voxel feature: on objects and in collapsed LOD cells it
+shades as an opaque surface. Sun shadow rays cross world glass straight (no refraction), tinted, so
+rooms behind windows get sun (lamps behind glass are reached by refracted bounces only); a pure delta chain from the camera (water, glass) sees the sun disk
+on escape, so the sun shows in reflections and through windows without double counting. Glossy
+and glass surfaces never use the light cache (view dependent). The denoiser classifies pixels
+(diffuse, water, glossy, sharp): glossy is filtered within its class, water and sharp pass
+through; reprojection keeps taps of the same class, with short histories for the view-dependent
+classes. The specular lobe has multiple-scattering energy compensation (Turquin 2019: scaled by
+1 + F0 (1 - E) / E from a shared 32 x 32 table of the lobe's directional albedo E), so a rough
+white metal is as bright as a smooth one in a white furnace instead of losing up to ~70% (on
+faceted voxel spheres the geometric-normal test still drops a few percent of a rough lobe). A march
+blocked by an opaque voxel hits it from inside the glass, and emissive NEE never walks glass (a glass
+hit occludes it, the bounce reaches the lamp), so a lamp behind clear glass is not counted twice.
+`FrameUniforms::hasSpecular` is 0 when no material is specular or glass: the path tracer, the
+light-cache gate and the denoiser's classes then skip every material load of the kind tests, so
+diffuse-only scenes cost what they did before M13b.
+Limits: no rough glass, no absorption with distance in
+glass, glass shadows are not caustics.
 
 Known costs (measured at M13, one thread, Release). The car voxelizes in 3.6 s at 200 voxels/m
 and 18 s at 400 (shell); streaming spreads that over the World workers chunk by chunk. A
@@ -474,7 +503,7 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M13c | Voxelizer speed and density settings (§6.5): exact (bit-identical) voxelizer speed-ups and a multithreaded whole-model path; object scale (parts voxelized at 1/2, 1/4 or 1/8 density keep their size, `--model-objects-scale`); a world detail floor (`--detail N`: nothing finer than 2^N voxels is drawn, coarser streaming tiers allowed), full density stays the default | Car at 400 voxels/m voxelized several times faster with identical voxels; `--detail` and object scale pass the GPU/CPU verify and stream checks; lower-end settings cut part build time and GPU memory |
 | M13d | Streaming speed, exact (§6.5 "Streaming cost"): skip border faces of empty chunks, a per-model emptiness test (`Voxelizer::mayHaveVoxels`) in the model source's content queries and generation, window-clipped sampling for border slabs, bulk tree writes, the calling thread working during a wait settle | The 5-model 400 voxels/m scene settles at least 2x faster with the identical committed world (stream checks, counts) |
 | M13e | Coarse chunk generation (§6.5 "Coarse generation"): ChunkSource::generateCoarse for coarse tiers (models voxelized at 1/4^f density, flat ground exact by majority), World builds LOD from the coarse tree with level and sum remapping; on by default for streaming, off for exactness checks; a tolerance check against the exact path | The 5-model 400 voxels/m scene settles several times faster again; the coarse-generated image stays within the tolerance check of the exact one (`--coarse-check`). Done: settle 74 s → 0.32 s; image diff mean 1.5 / 1.2 % pixels over 32 (limits 3.0 / 3 %) |
-| M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass |
+| M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass. Done: `--scene materials`, GPU matches the CPU reference on both backends (default and through-glass views); furnace: smooth metal, glass and pane 1.00, rough metals 0.92 / 0.87 on voxel spheres (1.00 on flat blocks; the gap is the below-face bounce stop on stair-stepped faces) with multiple-scattering compensation |
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
 
 Deferred tuning (after M9, folded into M14 unless needed earlier):

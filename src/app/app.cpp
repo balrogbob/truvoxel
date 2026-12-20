@@ -52,6 +52,7 @@
 #include "render/stability.hpp"
 #include "render/traversal_check.hpp"
 #include "render/voxel_renderer.hpp"
+#include "app/materials_scene.hpp"
 #include "render/voxel_scene.hpp"
 #include "voxel/lod.hpp"
 #include "voxel/object.hpp"
@@ -281,8 +282,12 @@ void printUsage(std::FILE* out) {
                  "  --no-vsync         do not wait for vblank when presenting\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
-                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, occluder or models\n"
+                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, occluder, models or materials\n"
                  "                     (default terrain)\n"
+                 "                     (materials: M13b, eight specular materials on a checkered ground, size 512\n"
+                 "                     recommended)\n"
+                 "  --furnace          with --scene materials: the white furnace variant (no ground, no lamp, albedo 1,\n"
+                 "                     uniform sky 1, no sun, --bounces 8 unless given)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048; above 16384\n"
                  "                     only with --stream)\n"
                  "  --view NAME        shaded, normal, depth, steps, material, voxel, face, path or\n"
@@ -1578,7 +1583,7 @@ void logCompare(const char* label, const PtCompareResult& result) {
 bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials, const LightList& lights,
                     const VoxelRenderer& renderer, Uploader& uploader, bool lastFrameRendered,
-                    const voxel::WaterSurface* water) {
+                    const voxel::WaterSurface* water, const MaterialsLayout* materialsLayout = nullptr) {
     if (!lastFrameRendered) {
         TV_LOG_ERROR("pt-reference: the last frame was not rendered");
         return false;
@@ -1637,6 +1642,60 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
         const PtCompareResult furnace = comparePtImages(gpu, analytic);
         logCompare("GPU vs furnace", furnace);
         passed = passed && furnace.passed();
+    }
+
+    // M13b --furnace: the mean of each object's centre pixels (rays passing within kFurnaceRegion of the
+    // object's radius of its centre) in the GPU and the CPU image. White smooth metal, glass and the pane
+    // return the sky radiance 1 (energy conserving delta events; the Fresnel terms add to 1). The rough and very
+    // rough white metals have the Turquin energy compensation (pt_common.hpp ggxEss), which restores the energy
+    // a single-scatter GGX loses (0.844 and 0.269 before it; 1.00 on a flat block, tests/specular_test.cpp).
+    // On these voxel spheres the rule "stop when the bounce is below the geometric face" (a stair-stepped
+    // face under a smooth shading normal) still drops a share of the lobe (measured 0.92 and 0.87 at 400 spp,
+    // 1.00 and 1.02 without the rule): they must lie in [minMean, 1 + tolerance] and agree with the CPU image;
+    // the dielectrics are held to the CPU image only (|GPU mean - CPU mean|).
+    if (options.furnace && materialsLayout) {
+        constexpr float kFurnaceRegion = 0.5f;
+        constexpr double kFurnaceTolerance = 0.03; // white metals, glass, pane: |mean - 1|
+        constexpr double kFurnaceCpuTolerance = 0.06; // the dielectrics: |GPU mean - CPU mean| (noise, 64 spp)
+        static const char* const names[kMaterialsObjectCount] = {
+            "smooth metal", "rough metal", "very rough metal", "glossy dielectric",
+            "smooth dielectric", "clear glass", "tinted pane", "lit glass"};
+        static const bool mustBeOne[kMaterialsObjectCount] = {true, false, false, false, false, true, true, true};
+        // Lower bounds of the compensated rough metals (0 for the others): see above.
+        static const double minMean[kMaterialsObjectCount] = {0.0, 0.88, 0.80, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (uint32_t i = 0; i < kMaterialsObjectCount; ++i) {
+            const MaterialsObject& o = materialsLayout->objects[i];
+            const vec3 toObject = o.centre - frame.cameraPosition;
+            double sumGpu = 0.0, sumCpu = 0.0;
+            uint32_t n = 0;
+            for (uint32_t py = 0; py < gpu.height; ++py) {
+                for (uint32_t px = 0; px < gpu.width; ++px) {
+                    const voxel::Ray ray = cameraRay(frame, px, py);
+                    const vec3 dir = normalize(ray.direction);
+                    const float along = dot(dir, toObject);
+                    if (along <= 0.0f) continue;
+                    const vec3 perp = toObject - dir * along;
+                    if (length(perp) > kFurnaceRegion * o.radius) continue;
+                    const size_t k = static_cast<size_t>(py) * gpu.width + px;
+                    sumGpu += pt::luminance(gpu.mean[k]);
+                    sumCpu += pt::luminance(cpu.mean[k]);
+                    ++n;
+                }
+            }
+            if (n == 0) {
+                TV_LOG_ERROR("pt-reference: furnace: no pixel on %s", names[i]);
+                passed = false;
+                continue;
+            }
+            const double meanGpu = sumGpu / n, meanCpu = sumCpu / n;
+            const bool ok = mustBeOne[i] ? std::abs(meanGpu - 1.0) <= kFurnaceTolerance
+                                         : std::abs(meanGpu - meanCpu) <= kFurnaceCpuTolerance &&
+                                               meanGpu >= minMean[i] && meanGpu <= 1.0 + kFurnaceTolerance;
+            TV_LOG_INFO("pt-reference: furnace %-17s %3u px: GPU mean %.4f, CPU mean %.4f (%s)", names[i], n,
+                        meanGpu, meanCpu,
+                        mustBeOne[i] ? (ok ? "expect 1: ok" : "expect 1: FAILED") : (ok ? "vs CPU: ok" : "vs CPU: FAILED"));
+            passed = passed && ok;
+        }
     }
 
     TV_LOG_INFO("pt-reference: %s", passed ? "PASSED" : "FAILED");
@@ -3125,6 +3184,7 @@ AppOptions parseOptions(int argc, char** argv) {
     bool tileGiven = false;
     bool backendGiven = false;
     bool streamOptionGiven = false; // --stream-bias, --stream-distance, --stream-budget, --stream-wait
+    bool bouncesGiven = false;      // M13b: --furnace defaults --bounces to 8
     bool modelVpmGiven = false;     // M13: --model-vpm, --model-palette-vpm, --model-anim (checked below)
     bool modelPaletteGiven = false;
     bool modelAnimGiven = false;
@@ -3167,15 +3227,23 @@ AppOptions parseOptions(int argc, char** argv) {
             // M13: "models" is not a world::SceneKind (scenes.cpp cannot depend on content); it sets
             // opts.models and the terrain's kind (the models' ground is the terrain's height). Every
             // --scene sets opts.models, so the last --scene wins.
+            if (std::strcmp(value, "materials") == 0) {
+                opts.materials = true;
+                opts.models = false;
+                opts.scene = static_cast<uint32_t>(world::SceneKind::Box);
+                continue;
+            }
             if (std::strcmp(value, "models") == 0) {
+                opts.materials = false;
                 opts.models = true;
                 opts.scene = static_cast<uint32_t>(world::SceneKind::Terrain);
                 continue;
             }
             world::SceneKind kind{};
             if (!world::parseSceneKind(value, kind))
-                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights, occluder or models, got '" + value + "'");
+                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights, occluder, models or materials, got '" + value + "'");
             opts.models = false;
+            opts.materials = false;
             opts.scene = static_cast<uint32_t>(kind);
         } else if (std::strcmp(arg, "--model") == 0) {
             opts.modelFiles.emplace_back(takeValue(argc, argv, i));
@@ -3227,7 +3295,10 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.verifyStride = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxDimension);
         } else if (std::strcmp(arg, "--screenshot") == 0) {
             opts.screenshot = takeValue(argc, argv, i);
+        } else if (std::strcmp(arg, "--furnace") == 0) {
+            opts.furnace = true;
         } else if (std::strcmp(arg, "--bounces") == 0) {
+            bouncesGiven = true;
             opts.bounces = parseUnsigned(arg, takeValue(argc, argv, i), 0, kMaxBounces);
         } else if (std::strcmp(arg, "--spp") == 0) {
             opts.maxSamples = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxPtSamples);
@@ -3384,6 +3455,19 @@ AppOptions parseOptions(int argc, char** argv) {
     // above kMaxSceneSize is streamed only (the whole tree is never built for it).
     if (opts.streamCheck) opts.stream = true;
     if (opts.coarseCheck) opts.stream = true;
+    // M13b: --scene materials is built whole (not streamed), without the terrain's checks and options.
+    if (opts.furnace && !opts.materials) usageError("--furnace needs --scene materials");
+    if (opts.materials) {
+        if (opts.stream) usageError("--scene materials is not streamed");
+        if (opts.water || opts.physics || opts.waterCheck != 0 || opts.physicsCheck != 0)
+            usageError("--scene materials has no water or physics");
+        if (opts.furnace && !bouncesGiven) opts.bounces = 8;
+        if (!opts.hasSun) {
+            opts.hasSun = true;
+            opts.sun[0] = 150.0f;
+            opts.sun[1] = 45.0f;
+        }
+    }
     if (opts.models) opts.stream = true; // M13: --scene models is streamed (as the terrain)
     if (!opts.stream && streamOptionGiven)
         usageError("--stream-bias, --stream-distance, --stream-budget, --stream-wait and --stream-exact need --stream");
@@ -4140,6 +4224,7 @@ struct ImportedContent {
     std::shared_ptr<content::ModelSceneSource> models;
     world::SceneInfo modelsInfo;
     std::unique_ptr<ModelParts> parts;
+    MaterialsLayout materialsLayout; // M13b --scene materials: the objects and their interned materials
 };
 
 // The M13 content loaded before the window: the models of --scene models (content::modelScene, with a
@@ -4157,6 +4242,7 @@ bool loadImportedContent(const AppOptions& options, ImportedContent& imported) {
         std::copy(builtin.begin() + content::kFirstImportedMaterial, builtin.end(),
                   entries.begin() + content::kFirstImportedMaterial);
     }
+    if (options.materials) imported.materialsLayout = internMaterialsScene(table, options.sceneSize, options.furnace);
     const content::ModelSettings settings = modelSettings(options);
     if (options.models) {
         // Each file is loaded once: modelScene builds the instances (and their palettes); the per-model
@@ -4253,6 +4339,13 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         sceneInfo = modelsInfo;
         TV_LOG_INFO("scene: %s (streamed: chunks made as the camera moves; no whole tree)",
                     sceneInfo.description.c_str());
+    } else if (options.materials) {
+        sceneInfo = buildMaterialsScene(tree, imported.materialsLayout, options.sceneSize, options.furnace);
+        const voxel::TreeStats treeStats = tree.stats();
+        TV_LOG_INFO("scene: %s (%llu voxels, %llu nodes, %.2f MiB CPU, built in %.3f s)",
+                    sceneInfo.description.c_str(), static_cast<unsigned long long>(treeStats.voxelCount),
+                    static_cast<unsigned long long>(treeStats.nodeCount),
+                    static_cast<double>(treeStats.bytes) / kMiB, sceneInfo.buildSeconds);
     } else if (streaming) {
         streamSource = world::terrainSource(options.sceneSize, /*watertight*/ true, &sceneInfo);
         TV_LOG_INFO("scene: %s (streamed: chunks made as the camera moves; no whole tree)",
@@ -4311,7 +4404,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     // passes on. M13: its built-in entries are the defaultMaterials of the run's start, its imports
     // (--scene models, --model-objects) are interned already.
     const std::span<const GpuMaterial, kMaxMaterials> materials(materialTable.entries());
-    if (options.models || modelParts)
+    if (options.models || modelParts || options.materials)
         TV_LOG_INFO("material table: %u entries of %u (%u built-in), %llu full hits",
                     materialTable.size(), kMaxMaterials, materialTable.reserved(),
                     static_cast<unsigned long long>(materialTable.fullHits()));
@@ -5161,6 +5254,12 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         params.time = elapsed;
         params.pathTrace.maxBounces = options.bounces;
         params.pathTrace.maxSamples = options.maxSamples;
+        if (options.furnace) { // M13b: the white furnace sky: radiance 1 everywhere, no sun
+            params.pathTrace.skyZenith = vec3(1.0f);
+            params.pathTrace.skyHorizon = vec3(1.0f);
+            params.pathTrace.skyGround = vec3(1.0f);
+            params.pathTrace.sunIrradiance = vec3(0.0f);
+        }
         params.pathTrace.denoise = denoiseOn;
         params.pathTrace.taa = taaOn;
         params.pathTrace.historyCap = options.historyCap;
@@ -5701,7 +5800,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     }
     if (referencing &&
         !runPtReference(options, tree, materials, lights, renderer, uploader, lastFrameRecorded,
-                        waterOn ? &waterSurface : nullptr))
+                        waterOn ? &waterSurface : nullptr, options.materials ? &imported.materialsLayout : nullptr))
         runFailed = true;
     if (temporalChecking && !temporalRecorded) {
         TV_LOG_ERROR("temporal-check: frame %u was not rendered (the window closed early?)",

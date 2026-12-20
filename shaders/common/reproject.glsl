@@ -13,6 +13,9 @@
 const float TV_REPROJECT_MIN_WEIGHT = 0.5;   // kReprojectMinWeight
 // M10: history count cap of a water pixel when the camera moved (kWaterHistoryCap).
 const float TV_WATER_HISTORY_CAP = 4.0;
+// M13b: history count cap of a glossy (class 2) pixel when the camera moved (kGlossyHistoryCap);
+// water (1) and sharp (3) pixels use TV_WATER_HISTORY_CAP.
+const float TV_GLOSSY_HISTORY_CAP = 8.0;
 
 // a.x*b.x + a.y*b.y + a.z*b.z, evaluated left to right (the builtin dot() order is not fixed).
 float tvDot3(vec3 a, vec3 b) {
@@ -121,13 +124,14 @@ bool tvInsidePrevFrame(TvFrameUniforms f, vec2 q) {
 // its face code equals nf's; coarse: dot(nPrev, nf) >= 0 (integer normals, exact); and its hit
 // point (from the previous frame's camera) lies within tol of p, measured along nf.
 // M8: a world pixel's tap must also be a world hit (instance 0); object texels never match.
-// M10: the tap's water class (tvWaterVis with the previous frame's water material) must equal the
-// pixel's class `water`: a water tap never feeds ground history and vice versa.
-bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, vec3 p, float tol,
-                   bool coarse, bool water) {
+// M10/M13b: the tap's surface class (tvVisClass with the previous frame's water material and LOD
+// records) must equal the pixel's class `cls`: a water tap never feeds ground history and vice
+// versa, nor does a mirror feed a diffuse pixel.
+bool tvTapAccepted(TvFrameUniforms prev, TvMaterialRef materials, uvec4 prevTexel, ivec2 tap,
+                   ivec3 nf, vec3 p, float tol, bool coarse, uint cls) {
     if (!tvVisHit(prevTexel) || tvVisInstance(prevTexel) != 0u)
         return false;
-    if (tvWaterVis(prev, prevTexel) != water)
+    if (tvVisClass(prev, materials, TvLodRecordRef(prev.lodRecords), prevTexel) != cls)
         return false;
     const uint faceCode = tvVisFaceCode(prevTexel);
     if (faceCode == 0u)
@@ -152,9 +156,13 @@ bool tvTapAccepted(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, ivec3 nf, v
 // dot(nPrev, nf) >= 0); the plane test is in object space: qL = transformPoint(prevWorldToObject,
 // hitPoint(prev, tap, prev t)) and k * |dot(qL - pL, nf)| <= tol (k = the instance's scale). inst = the current frame's record
 // of that slot (its prev matrices are the ones used).
-bool tvTapAcceptedObject(TvFrameUniforms prev, uvec4 prevTexel, ivec2 tap, uint instId, ivec3 nf,
-                         vec3 pL, float tol, bool coarse, TvInstance inst) {
+bool tvTapAcceptedObject(TvFrameUniforms prev, TvMaterialRef materials, uvec4 prevTexel, ivec2 tap,
+                         uint instId, ivec3 nf, vec3 pL, float tol, bool coarse, uint cls,
+                         TvInstance inst) {
     if (!tvVisHit(prevTexel) || tvVisInstance(prevTexel) != instId)
+        return false;
+    // M13b: an object's voxels may differ in surface class (a mirror next to a plain voxel).
+    if (tvVisClass(prev, materials, TvLodRecordRef(prev.lodRecords), prevTexel) != cls)
         return false;
     const uint faceCode = tvVisFaceCode(prevTexel);
     if (faceCode == 0u)

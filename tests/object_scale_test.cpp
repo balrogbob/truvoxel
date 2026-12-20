@@ -458,6 +458,8 @@ TV_TEST(ObjectScalePathReferenceMatchesDoubleResolution) {
     tvtest::MaterialTable materials;
     tv::GpuMaterial lambert{};
     lambert.albedo = vec3(0.5f);
+    lambert.roughness = 1.0f;
+    lambert.ior = 1.5f;
     materials[1] = lambert;
 
     for (int k : {2, 4}) {

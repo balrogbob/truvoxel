@@ -40,6 +40,8 @@ using Materials = tvtest::MaterialTable;
 GpuMaterial material(vec3 albedo, vec3 emission) {
     GpuMaterial m{};
     m.albedo = albedo;
+    m.roughness = 1.0f;
+    m.ior = 1.5f;
     m.emission = emission;
     return m;
 }

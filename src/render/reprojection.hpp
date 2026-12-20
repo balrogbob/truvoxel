@@ -18,16 +18,18 @@
 //         cur.jitter (the GPU's tvJitterCorrection: history lives at unjittered pixel
 //         centres; 0 whenever TAA is off, as in every CPU check); none unless
 //         insidePrevFrame(prev, q); taps = bilinearTaps(prev, q)
-//       each tap is kept if tapAccepted(prev, prevTexel(tap), tap, nf, p, tol, coarse, water),
-//         water = this pixel is water (pt::isWaterSurface of its hit, M10);
+//       each tap is kept if tapAccepted(prev, prevTexel(tap), tap, nf, p, tol, coarse, cls, ...),
+//         cls = this pixel's surface class (texelClass: pt::surfaceClass of its hit, M10/M13b);
 //       wAll = sum of all taps' weights, wKept = sum of kept taps' weights;
 //       none unless wKept > 0 and wKept >= kReprojectMinWeight * wAll (the taps nearest q
 //       must agree: a pixel whose own ray was blocked must not borrow a neighbour's history
 //       across a silhouette); otherwise with weights renormalised over the kept taps
 //       (w / wKept): mean = sum w * mean_i, lum2 = sum w * lum2_i,
-//       n = min(sum w * n_i, historyCap); then, M10, n = min(n, kWaterHistoryCap) for a water
-//       pixel unless kPtSameCamera (a water surface is view dependent: its reflection and
-//       refraction move with the camera, so its history is short).
+//       n = min(sum w * n_i, historyCap); then, unless kPtSameCamera (water, glass and
+//       mirrors are view dependent: their reflection and refraction move with the camera, so
+//       their history is short): n = min(n, kWaterHistoryCap) for class 1 (water, M10) and
+//       class 3 (sharp: glass, or specular with roughness < 0.35, M13b), n = min(n,
+//       kGlossyHistoryCap) for class 2 (glossy specular).
 // "Same surface" is therefore decided geometrically: the previous pixel saw a face whose plane
 // distance to p is within tol. At 2.5 mm per voxel a pixel covers many voxels at distance, so
 // requiring the identical voxel would reject almost all history on any motion. The distance
@@ -59,6 +61,7 @@
 
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
+#include "voxel/lod.hpp"
 
 namespace tv {
 
@@ -67,6 +70,9 @@ inline constexpr float kReprojectMinWeight = 0.5f; // kept bilinear weight / tot
 // M10: history count of a water pixel is capped at this unless the camera did not move
 // (kPtSameCamera); see the rule above. GLSL: TV_WATER_HISTORY_CAP (reproject.glsl).
 inline constexpr float kWaterHistoryCap = 4.0f;
+// M13b: history count cap of a glossy (class 2) pixel unless kPtSameCamera. GLSL:
+// TV_GLOSSY_HISTORY_CAP. Class 1 and 3 pixels use kWaterHistoryCap.
+inline constexpr float kGlossyHistoryCap = 8.0f;
 
 // cur.cameraPosition + cameraRay(cur, px, py).direction * t (precise, in this order).
 vec3 hitPoint(const FrameUniforms& frame, uint32_t px, uint32_t py, float t);
@@ -109,12 +115,23 @@ bool insidePrevFrame(const FrameUniforms& frame, vec2 q);
 //   coarse:  dot(nPrev, nf) >= 0 (integer face normals, so exact);
 // and its hit point q = hitPoint(prev, x, y, prevTexel t) satisfies |dot(q - p, nf)| <= tol
 // (point-to-plane distance; dot as in projectToPixel).
-// M10: the tap's water class must equal the pixel's (`water`, pt::isWaterSurface of the pixel's
-// hit): the class of the tap is pt::isWaterSurface(prev, instance, lodLevel, material), with
-// prev.waterMaterial (the previous frame's water material). A water pixel never takes ground
-// history and ground never takes water history, even where the water level moved by a voxel.
+// M10/M13b: the tap's surface class must equal the pixel's (`cls`, texelClass of the pixel's
+// hit): the class of the tap is texelClass(prev, prevTexel, materials, prevRecords), with
+// prev.waterMaterial (the previous frame's water material) and the previous frame's LodRecords.
+// A water pixel never takes ground history and ground never takes water history, even where the
+// water level moved by a voxel; likewise a mirror never feeds a diffuse pixel. With `materials`
+// null only water is told apart (class 1 vs 0: the M10 rule). `cls` is a bool-compatible
+// uint32_t (false = 0 = diffuse, true = 1 = water).
 bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
-                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, bool water);
+                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, uint32_t cls,
+                 const GpuMaterial* materials = nullptr,
+                 const voxel::LodRecord* prevRecords = nullptr);
+// Surface class of a visibility texel (pt::surfaceClass of its surface, 0 diffuse, 1 water,
+// 2 glossy, 3 sharp; 0 for a miss and for a face-0 texel's material as stored). `records` are
+// the texel's frame's LodRecords (read at lodLevel > 0; null: class 0 there), `materials` null:
+// water or diffuse only.
+uint32_t texelClass(const FrameUniforms& frame, const VisibilityTexel& texel,
+                    const GpuMaterial* materials, const voxel::LodRecord* records);
 // M8: tapAccepted is the world pixel's rule and also requires the tap's texel to have
 // instance 0. For an object pixel (instance k = slot + 1, local face normal nf, local hit
 // point pL; `inst` = the current frame's instances[slot]) the object rule at the top of this
@@ -123,7 +140,10 @@ bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, in
 // order; GpuInstance rows = voxel::Mat3x4).
 bool tapAcceptedObject(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
                        int32_t y, uint32_t instance, ivec3 nf, vec3 pL, float tol, bool coarse,
-                       const GpuInstance& inst);
+                       const GpuInstance& inst, uint32_t cls = 0,
+                       const GpuMaterial* materials = nullptr,
+                       const voxel::LodRecord* prevRecords = nullptr);
+// (M13b: with `materials` non-null the tap's class must also equal `cls`.)
 
 // TAA sub-pixel jitter for frame number f: i = f % 16 + 1;
 // (halton(i, 2) - 0.5, halton(i, 3) - 0.5), halton(i, b) = radical inverse of i in base b.

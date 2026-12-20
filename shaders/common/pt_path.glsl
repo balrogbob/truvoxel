@@ -12,6 +12,11 @@
 // Fresnel event instead of NEE and the cosine bounce; every segment's contribution is multiplied
 // by its water transmittance; a water event is not a bounce (at most TV_WATER_EVENT_CAP per path); the emission after a water event
 // (and of a water hit) has weight 1; no light cache at water.
+// M13b (pt_common.hpp, "Specular materials"): a specular surface (GGX) replaces albedo / pi by
+// its BSDF in both NEEs and takes a GGX / cosine mixture bounce; a glass surface takes Fresnel
+// events (entering: reflect or refract and march; exiting: internal reflection or refract out),
+// at most TV_GLASS_EVENT_CAP per path, not counted as bounces; shadow rays walk through glass
+// (tvGlassWalk); a pure delta chain sees the sun disk; no light cache at glass or specular.
 #ifndef TV_PT_PATH_GLSL
 #define TV_PT_PATH_GLSL
 
@@ -55,13 +60,73 @@ bool tvCellContains(ivec3 x, int s, ivec3 v) {
     return v.x >= x.x && v.x < x.x + s && v.y >= x.y && v.y < x.y + s && v.z >= x.z && v.z < x.z + s;
 }
 
+// M13b glass shadow walk (pt_common.hpp, "Glass shadow transmittance"): is `h` a glass voxel of
+// the world (instance 0, level 0, a material with transmission >= 0.5, not the water material)?
+bool tvIsGlassHit(TvPathScene sc, TvSceneHit h) {
+    if (!h.hit.hit || h.instance != 0u || h.hit.level != 0u || h.hit.normal == ivec3(0)) {
+        return false;
+    }
+    const uint m = min(h.hit.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+    return !tvIsWaterMaterial(sc.f, m) && sc.materials.m[m].transmission >= 0.5;
+}
+
+// Walks a shadow ray (origin o, direction d of any length, segment [0, tMax] in units of d)
+// through world glass voxels straight, from its first trace result h0: up to TV_GLASS_SHADOW_CAP
+// glass hits, each multiplying T by the glass albedo and marching to the glass body's exit; the
+// trace continues from there with the remaining tMax (withWater: the scene trace, else the sun's
+// geometry-only one). Returns 0: the ray reached its end (fin is a miss); 1: `fin` is the hit
+// that decides (a non-glass hit, or the fifth glass hit); 2: the march was blocked (occluded).
+uint tvGlassWalk(TvPathScene sc, vec3 o, vec3 d, float tMax, bool withWater, TvSceneHit h0,
+                 inout vec3 T, out TvSceneHit fin) {
+    TvSceneHit h = h0;
+    precise vec3 oc = o;
+    precise float tm = tMax;
+    for (uint k = 0u;; ++k) {
+        if (!h.hit.hit) {
+            fin = h;
+            return 0u;
+        }
+        if (!tvIsGlassHit(sc, h) || k >= TV_GLASS_SHADOW_CAP) {
+            fin = h;
+            return 1u;
+        }
+        const uint m = min(h.hit.attr & 0xFFFFu, TV_MAX_MATERIALS - 1u);
+        T *= sc.materials.m[m].albedo;
+        precise vec3 hp = h.localOrigin + h.localDir * h.hit.t;
+        const TvGlassMarch r = tvGlassMarch(sc.materials, sc.nodes, sc.attrs, sc.rootLevel,
+                                            tvWaterOffset(h.hit.voxel, h.hit.normal, hp, true), d,
+                                            h.hit.voxel);
+        if (r.kind != TV_MARCH_EXIT) {
+            fin = h;
+            return 2u;
+        }
+        precise vec3 on = tvOffsetFromFace(r.voxel, r.nOut, r.point, 1);
+        precise float adv = dot(on - oc, d) / dot(d, d);
+        tm = tm - adv;
+        oc = on;
+        h = withWater ? tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, sc.f, oc, d, tm)
+                      : tvTraceSceneGeom(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, sc.f, oc, d, tm,
+                                         false);
+    }
+    return 0u;
+}
+
+// Sun shadow ray (o, l) that tvOccludedScene found occluded: with glass in the scene, walk it
+// through the glass (water ignored). Returns true if it stays occluded.
+bool tvSunGlassWalk(TvPathScene sc, vec3 o, vec3 l, inout vec3 T) {
+    const TvSceneHit h0 = tvTraceSceneGeom(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, sc.f, o, l,
+                                           TV_FAR, false);
+    TvSceneHit fin;
+    return tvGlassWalk(sc, o, l, TV_FAR, false, h0, T, fin) != 0u;
+}
+
 // Radiance added by the bounces from a surface point: `L0` is the radiance already accumulated
 // (pathtrace: the emission of the first surface; refresh: 0), beta starts at 1. The surface is
 // cell (x0, lvl0) with face normal ngi0 (non-zero), surface S0 (tvSurface), point p0. inst0 is
 // the surface's instance (0 = world; otherwise slot + 1): for an object, x0, ngi0 and p0 are in
 // the object's space, and the bounce hits are taken from that space to world (M8). dIn0 is the
-// unit direction the path arrived at the first surface with (M10: used only when it is water).
-// Draws exactly 9 numbers per bounce from rng. Returns L.
+// unit direction the path arrived at the first surface with (M10: used by water, M13b: by glass
+// and specular surfaces). Draws exactly 9 numbers per iteration from rng. Returns L.
 vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, ivec3 x0, uint lvl0,
                          ivec3 ngi0, TvSurface S0, vec3 p0, vec3 dIn0, inout TvRng rng) {
     const TvFrameUniforms f = sc.f;
@@ -76,18 +141,60 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
     precise vec3 dIn = dIn0;
     // Water (M10): the current surface is water (world, level 0, water material).
     bool water = inst == 0u && lvl == 0u && tvIsWaterMaterial(f, S.material);
+    // Glass (M13b): gstate 2 = inside glass (exiting): gm is the march result, gd the direction
+    // in the glass, gior the ior of the entered body.
+    uint gstate = 0u;
+    TvGlassMarch gm;
+    gm.kind = TV_MARCH_CAPPED;
+    gm.voxel = ivec3(0);
+    gm.nOut = ivec3(0);
+    gm.point = vec3(0.0);
+    gm.t = 0.0;
+    gm.surface = 0u;
+    vec3 gd = vec3(0.0);
+    float gior = 1.5;
+    // True while every event since the first surface was a water or glass event (a pure delta
+    // chain from the camera): an escaping ray then sees the sun disk (pt_common.hpp, "Sun disk").
+    bool delta = true;
+    // The current surface was reached from inside a glass body (a blocked march): its rays start
+    // in the glass voxel gvox, so a bounce continues as a march inside the glass.
+    bool fromGlass = false;
+    ivec3 gvox = ivec3(0);
+    // A glass march to run at the top of the next iteration (see tvGlassMarch's single call site).
+    bool pendingMarch = false;
+    vec3 mOrigin = vec3(0.0);
+    vec3 mDir = vec3(0.0);
+    ivec3 mStart = ivec3(0);
 
-    // M10: a water event is not a bounce (it does not count against maxBounces); the number of
-    // water events per path is capped at TV_WATER_EVENT_CAP instead. Each loop iteration draws 9
-    // numbers whatever its kind.
+    // M10/M13b: a water or glass event is not a bounce (it does not count against maxBounces);
+    // the water events per path are capped at TV_WATER_EVENT_CAP, the glass events at
+    // TV_GLASS_EVENT_CAP. Each loop iteration draws 9 numbers whatever its kind.
     uint bounces = 0u;
     uint waterEvents = 0u;
+    uint glassEvents = 0u;
     while (true) {
+        if (pendingMarch) {
+            pendingMarch = false;
+            const TvGlassMarch rm = tvGlassMarch(sc.materials, sc.nodes, sc.attrs, sc.rootLevel, mOrigin, mDir, mStart);
+            gm.kind = rm.kind; gm.voxel = rm.voxel; gm.nOut = rm.nOut; gm.point = rm.point; gm.t = rm.t; gm.surface = rm.surface;
+        }
+        // The BSDF of the surface (not needed for water or inside glass).
+        TvBsdf B = TvBsdf(TV_BSDF_DIFFUSE, vec3(0.0), 1.0, 0.0, 1.5, 1.0);
+        bool glassEvent = gstate == 2u;
+        if (!water && !glassEvent && f.hasSpecular != 0u) {
+            B = tvBsdfOf(sc.materials, S.material, S.albedo, inst, lvl);
+            glassEvent = B.kind == TV_BSDF_GLASS;
+        }
         if (water) {
             if (waterEvents >= TV_WATER_EVENT_CAP) {
                 break;
             }
             waterEvents += 1u;
+        } else if (glassEvent) {
+            if (glassEvents >= TV_GLASS_EVENT_CAP) {
+                break;
+            }
+            glassEvents += 1u;
         } else {
             if (bounces >= f.maxBounces) {
                 break;
@@ -103,12 +210,95 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
         const int s = 1 << int(lvl);
         const vec3 albedo = S.albedo;
         const bool onObject = inst != 0u;
+        const bool isSpec = B.kind == TV_BSDF_SPECULAR;
         vec3 ns = vec3(0.0);
         vec3 ng = vec3(0.0);
         precise vec3 o = vec3(0.0);
-        precise vec3 od;   // origin of this bounce's ray (M10: of the water event's ray)
+        precise vec3 od;   // origin of this bounce's ray (M10: of the water / glass event's ray)
         precise vec3 wd;   // its unit direction
-        if (!water) {
+        bool deltaEvent = false;   // the ray is a water or glass event's: its hit is specular
+        float pBounce = 0.0;       // M13b: the mixture pdf of a specular bounce
+        if (gstate == 2u) {
+            // Glass, exiting (M13b): r = the march result. A capped march (or one blocked by a
+            // truncated node, nOut == 0) ends the path; one blocked by an opaque voxel c' hits it
+            // from inside the glass: its face -nOut, point r.point, a specular hit (emission
+            // weight 1), the next surface of the path.
+            if (gm.kind != TV_MARCH_EXIT) {
+                if (gm.kind != TV_MARCH_BLOCKED || gm.nOut == ivec3(0)) {
+                    break;
+                }
+                const TvSurface Sb = tvSurface(sc.materials, sc.records, 0u, gm.surface);
+                if (tvLuminance(Sb.emission) > 0.0) {
+                    L += beta * Sb.emission;
+                }
+                x = gm.voxel + gm.nOut;
+                lvl = 0u;
+                ngi = -gm.nOut;
+                inst = 0u;
+                S = Sb;
+                p = gm.point;
+                water = tvIsWaterMaterial(f, Sb.material);
+                dIn = gd;
+                gstate = 0u;
+                fromGlass = !water;
+                gvox = gm.voxel;
+                continue;
+            }
+            const vec3 n = vec3(gm.nOut);
+            const float cosi = clamp(dot(gd, n), 0.0, 1.0);
+            const float F = tvFresnelDielectric(cosi, gior);
+            if (u[7] < F) {
+                // Internal reflection (always on total internal reflection): march again.
+                precise vec3 gr = gd - n * (2.0 * cosi);
+                gd = gr;
+                // The march runs at the top of the next iteration (one call site: glslang runs
+                // out of memory on several in this loop).
+                mOrigin = tvWaterOffset(gm.voxel, gm.nOut, gm.point, true);
+                mDir = gd;
+                mStart = gm.voxel;
+                pendingMarch = true;
+                continue;
+            }
+            wd = tvWaterRefract(gd, -n, cosi, gior);
+            od = tvWaterOffset(gm.voxel, gm.nOut, gm.point, false);
+            gstate = 0u;
+            deltaEvent = true;
+        } else if (water) {
+            // Water event (M10): a delta dielectric. Fresnel choice with u[7]; beta unchanged.
+            const vec3 n = vec3(ngi);
+            const float cosi = clamp(-dot(dIn, n), 0.0, 1.0);
+            const float F = tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR));
+            if (u[7] < F) {
+                wd = tvWaterReflect(dIn, n, cosi);
+                od = tvWaterOffset(x, ngi, p, false);
+            } else {
+                wd = tvWaterRefract(dIn, n, cosi, 1.0 / TV_WATER_IOR);
+                od = tvWaterOffset(x, ngi, p, true);
+            }
+            deltaEvent = true;
+        } else if (glassEvent) {
+            // Glass, entering (M13b): Fresnel choice with u[7]; reflect, or refract and march to
+            // the body's exit (the next iteration is the exit event).
+            const vec3 n = vec3(ngi);
+            const float cosi = clamp(-dot(dIn, n), 0.0, 1.0);
+            const float F = tvFresnelDielectric(cosi, 1.0 / B.ior);
+            if (u[7] < F) {
+                wd = tvWaterReflect(dIn, n, cosi);
+                od = tvOffsetFromFace(x, ngi, p, 1);
+                deltaEvent = true;
+            } else {
+                const vec3 dr = tvWaterRefract(dIn, n, cosi, 1.0 / B.ior);
+                beta *= S.albedo;
+                mOrigin = tvWaterOffset(x, ngi, p, true);
+                mDir = dr;
+                mStart = x;
+                pendingMarch = true;
+                gd = dr;
+                gior = B.ior;
+                gstate = 2u;
+                continue;
+            }
+        } else {
             // Shading and geometric normals and the ray origin o (pt_common.hpp, M8): world
             // surfaces exactly as before; object surfaces in object space, then to world.
             if (!onObject) {
@@ -121,23 +311,53 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                 ng = tvObjectNormal(I.objectToWorld, vec3(ngi));
                 o = tvXformPoint(I.objectToWorld, tvOffsetFromFace(x, ngi, p, 1));
             }
+            // M13b specular surface: the direction to the viewer v, and n = ns, or ng when ns
+            // faces away from v; neither facing v takes no NEE and ends the path.
+            vec3 vv = vec3(0.0);
+            if (isSpec) {
+                vv = -dIn;
+                if (dot(ns, vv) <= 0.0) {
+                    ns = ng;
+                    if (dot(ns, vv) <= 0.0) {
+                        break;
+                    }
+                }
+            }
 
             // Sun next-event estimation (no MIS). Sun shadows ignore water; the term is
-            // multiplied by the water transmittance of the segment to the sun (M10).
+            // multiplied by the water transmittance of the segment to the sun (M10) and by the
+            // glass transmittance T of the shadow walk (M13b).
             if (any(greaterThan(f.sunRadiance, vec3(0.0)))) {
                 precise vec3 l = tvSampleCone(f.sunDirection, f.sunCosAngle, u[0], u[1]);
-                if (dot(l, ng) > 0.0 && dot(l, ns) > 0.0 &&
-                    !tvOccludedScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f, o, l, TV_FAR)) {
-                    vec3 Ls = beta * albedo / kPi * f.sunRadiance * dot(l, ns) / tvConePdf(f.sunCosAngle);
-                    if (f.waterWidth != 0u) {
-                        Ls *= tvWaterTransmittance(f, o, l, TV_FAR);
+                if (dot(l, ng) > 0.0 && dot(l, ns) > 0.0) {
+                    vec3 T = vec3(1.0);
+                    bool occluded = tvOccludedScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f, o, l, TV_FAR);
+                    // Only an occluded ray can cross glass: look for it then (and only with glass
+                    // in the material table).
+                    if (occluded && f.hasGlass != 0u) {
+                        occluded = tvSunGlassWalk(sc, o, l, T);
                     }
-                    L += Ls;
+                    if (!occluded) {
+                        vec3 Ls;
+                        if (isSpec) {
+                            Ls = beta * tvSpecularEval(B, ns, vv, l) * f.sunRadiance * (dot(l, ns) / tvConePdf(f.sunCosAngle));
+                        } else {
+                            Ls = beta * albedo / kPi * f.sunRadiance * dot(l, ns) / tvConePdf(f.sunCosAngle);
+                        }
+                        if (T != vec3(1.0)) {
+                            Ls *= T;
+                        }
+                        if (f.waterWidth != 0u) {
+                            Ls *= tvWaterTransmittance(f, o, l, TV_FAR);
+                        }
+                        L += Ls;
+                    }
                 }
             }
 
             // Emissive-voxel next-event estimation (MIS, power heuristic). Its visibility trace is
-            // a scene trace, so water between the surface and the light blocks it (M10).
+            // a scene trace, so water (M10) or glass (M13b) between the surface and the light
+            // blocks it.
             if (f.lightCount > 0u) {
                 const uint j = tvAliasSelect(sc.lights, f.lightCount, u[2], u[3]);
                 const TvLight light = sc.lights.l[j];
@@ -160,8 +380,10 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                         // Visible in the world (an object in between occludes it) and the first hit's
                         // cell contains v (pt_common.hpp, "Emissive NEE"): v itself at level 0; under
                         // the detail floor (minCell > 1) a collapsed cell containing v counts too.
-                        const TvSceneHit sh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f,
-                                                           o, d, 1.0 + 1e-3);
+                        TvSceneHit sh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f,
+                                                     o, d, 1.0 + 1e-3);
+                        // A glass hit occludes like water (no walk: a bounce through the glass
+                        // reaches the light with emission weight 1).
                         const bool floorOn = sc.lod.minCell > 1;
                         if (sh.hit.hit && sh.instance == 0u &&
                             (sh.hit.level == 0u || floorOn) &&
@@ -169,9 +391,16 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                             // Level 0: power-heuristic MIS against the bounce. A collapsed cell
                             // under the floor is reached by NEE alone (no MIS; the bounce gives it
                             // weight 0, below), so the weight is 1.
-                            const float wMis = sh.hit.level == 0u
-                                ? tvMisPower(pdfLight, cosS / kPi) : 1.0;
-                            vec3 Ls = beta * albedo / kPi * Le * cosS / pdfLight * wMis;
+                            vec3 Ls;
+                            if (isSpec) {
+                                const float wMis = sh.hit.level == 0u
+                                    ? tvMisPower(pdfLight, tvSpecularPdf(B, ns, vv, ld)) : 1.0;
+                                Ls = beta * tvSpecularEval(B, ns, vv, ld) * Le * (cosS / pdfLight) * wMis;
+                            } else {
+                                const float wMis = sh.hit.level == 0u
+                                    ? tvMisPower(pdfLight, cosS / kPi) : 1.0;
+                                Ls = beta * albedo / kPi * Le * cosS / pdfLight * wMis;
+                            }
                             if (f.waterWidth != 0u) {
                                 Ls *= tvWaterTransmittance(f, o, ld, sqrt(dist2));
                             }
@@ -181,28 +410,54 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
                 }
             }
 
-            // Cosine bounce.
-            precise vec3 wi = tvSampleCosineHemisphere(ns, u[7], u[8]);
-            if (dot(wi, ng) <= 0.0) {
-                break;
-            }
-            beta *= albedo;
-            od = o;
-            wd = wi;
-        } else {
-            // Water event (M10): a delta dielectric. Fresnel choice with u[7]; beta unchanged.
-            const vec3 n = vec3(ngi);
-            const float cosi = clamp(-dot(dIn, n), 0.0, 1.0);
-            const float F = tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR));
-            if (u[7] < F) {
-                wd = tvWaterReflect(dIn, n, cosi);
-                od = tvWaterOffset(x, ngi, p, false);
+            if (!isSpec) {
+                // Cosine bounce.
+                precise vec3 wi = tvSampleCosineHemisphere(ns, u[7], u[8]);
+                if (dot(wi, ng) <= 0.0) {
+                    break;
+                }
+                beta *= albedo;
+                od = o;
+                wd = wi;
             } else {
-                wd = tvWaterRefract(dIn, n, cosi, 1.0 / TV_WATER_IOR);
-                od = tvWaterOffset(x, ngi, p, true);
+                // GGX / cosine mixture bounce (M13b): b0 picks the lobe and is remapped to [0, 1).
+                const float pSpec = tvSpecularLobeProb(B, ns, vv);
+                precise vec3 wi;
+                if (u[7] < pSpec) {
+                    const float uu = min(u[7] / pSpec, float(TV_ONE_MINUS_ULP));
+                    wi = tvSampleGgxVndf(ns, vv, B.alpha, uu, u[8]);
+                } else {
+                    const float uu = min((u[7] - pSpec) / (1.0 - pSpec), float(TV_ONE_MINUS_ULP));
+                    wi = tvSampleCosineHemisphere(ns, uu, u[8]);
+                }
+                if (dot(wi, ng) <= 0.0 || dot(wi, ns) <= 0.0) {
+                    break;
+                }
+                const float pw = tvSpecularPdf(B, ns, vv, wi);
+                if (!(pw > 0.0)) {
+                    break;
+                }
+                beta *= (tvSpecularEval(B, ns, vv, wi) * dot(wi, ns)) / pw;
+                pBounce = pw;
+                od = o;
+                wd = wi;
             }
+            delta = false;
         }
 
+        if (fromGlass) {
+            // The bounce leaves a surface reached from inside glass: its origin is in the glass
+            // voxel gvox, so the ray marches on inside the body (the march runs at the top of
+            // the next iteration).
+            fromGlass = false;
+            mOrigin = od;
+            mDir = wd;
+            mStart = gvox;
+            gd = wd;
+            gstate = 2u;
+            pendingMarch = true;
+            continue;
+        }
         const TvSceneHit bh = tvTraceScene(sc.nodes, sc.attrs, sc.lod, sc.rootLevel, f, od, wd, TV_FAR);
         const TvHit hit = bh.hit;
         // Water absorption of the segment (M10): the part of it below the surface.
@@ -210,7 +465,8 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
             beta *= tvWaterTransmittance(f, od, wd, hit.hit ? hit.t : TV_FAR);
         }
         if (!hit.hit) {
-            L += beta * tvSkyRadiance(f, wd);
+            // A pure delta chain from the camera sees the sun disk (M13b), anything else the sky.
+            L += beta * (delta ? tvPrimaryMissRadiance(f, wd) : tvSkyRadiance(f, wd));
             break;
         }
         if (hit.normal == ivec3(0)) {   // start inside a solid voxel
@@ -221,10 +477,10 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
         // Emission of the bounce hit.
         const TvSurface S2 = tvSurface(sc.materials, sc.records, hit.level, hit.attr);
         const vec3 Le2 = S2.emission;
-        // M10: a water hit, or any hit after a water event, is specular: no light sampling reaches
-        // it, so its emission has weight 1.
+        // M10: a water hit, or any hit after a water or glass event, is specular: no light
+        // sampling reaches it, so its emission has weight 1.
         const bool hitWater = hitInst == 0u && hit.level == 0u && tvIsWaterMaterial(f, S2.material);
-        const bool specular = water || hitWater;
+        const bool specular = deltaEvent || hitWater;
         if (hitInst != 0u) {
             // An object surface: objects are never light-list members, so NEE never reaches them;
             // the bounce takes its emission with weight 1 (world normal, M8).
@@ -238,7 +494,9 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
             const float dist2 = hit.t * hit.t;
             if (tvLuminance(Le2) > 0.0 && f.lightCount > 0u && nF > 0.0 && cosLb > 0.0) {
                 const float pdfLight = tvLuminance(Le2) / f.lightTotalPower * (1.0 / nF) * dist2 / cosLb;
-                L += beta * Le2 * tvMisPower(dot(wd, ns) / kPi, pdfLight);
+                // M13b: a specular surface's bounce pdf is the mixture pdf pBounce.
+                const float pBsdf = isSpec ? pBounce : dot(wd, ns) / kPi;
+                L += beta * Le2 * tvMisPower(pBsdf, pdfLight);
             }
         } else if (sc.lod.minCell > 1 && !specular && f.lightCount > 0u) {
             // Under the detail floor a collapsed emissive cell is reached by NEE (pt_common.hpp,
@@ -251,8 +509,10 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
 
         // Light cache: the bounce hit's face ends the path when it has a usable entry (M6).
         // An object hit never looks up or inserts an entry (M8): the path continues. A water
-        // hit never does either (M10).
-        if (cacheMode != TV_PATH_CACHE_NONE && hitInst == 0u && !hitWater) {
+        // hit never does either (M10), nor does a glass or specular one (M13b).
+        if (cacheMode != TV_PATH_CACHE_NONE && hitInst == 0u && !hitWater &&
+            (f.hasSpecular == 0u ||
+             tvBsdfKind(sc.materials, S2.material, hitInst, hit.level) == TV_BSDF_DIFFUSE)) {
             const uint64_t key = tvCacheKey(hit.voxel, tvEncodeFace(hit.normal), hit.level);
             const uint wh = f.width * f.height;
             int slot;

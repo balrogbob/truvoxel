@@ -14,8 +14,9 @@
 // in [0, 1]); the table stores what it is given.
 //
 // Material fields used by import (M13): albedo (linear), emission (linear radiance),
-// roughness, metallic. Transmission and ior are kept in MaterialInfo for the specular
-// milestone (glass shading is not in the M13 renderer; glass imports as its albedo).
+// roughness, metallic, transmission and ior (M13b: set() and intern() copy MaterialInfo's
+// transmission and ior into the GpuMaterial entry, which the renderer reads; the entry's
+// padding is zeroed).
 #include <cstdint>
 #include <span>
 #include <string>
@@ -63,7 +64,7 @@ std::vector<Rgb8> medianCut(std::span<const Rgb8> colours, uint32_t maxColours);
 uint32_t nearestColour(std::span<const Rgb8> palette, Rgb8 c);
 
 struct MaterialInfo {
-    float transmission = 0.0f; // glTF KHR_materials_transmission / .vox _glass (not shaded in M13)
+    float transmission = 0.0f; // glTF KHR_materials_transmission / .vox _glass; >= 0.5 is glass (M13b)
     float ior = 1.5f;
 };
 

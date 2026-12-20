@@ -85,6 +85,50 @@ bool sceneOccluded(voxel::TreeView tree, const voxel::LodView& view,
     return voxel::raycast(tree, ray, tMax, &view).hit;
 }
 
+// Glass shadow transmittance (pt_common.hpp, "Glass shadow transmittance T"; sun NEE only). `hit` is the first
+// hit of the trace of `ray` (tMax in units of ray.direction) with `water` as given; walks
+// through world glass voxels straight, up to kGlassShadowCap times, and returns the decisive
+// hit (the first hit that is not a crossed glass voxel; hit.hit false when the ray escaped).
+// `blocked` is set when a glass march did not exit. T multiplies by each crossed voxel's albedo.
+voxel::SceneHit glassShadowWalk(voxel::TreeView tree, const FrameUniforms& frame,
+                                std::span<const GpuMaterial, kMaxMaterials> materials,
+                                const voxel::LodView& view,
+                                std::span<const voxel::ObjectSlot> objects,
+                                const voxel::WaterSurface* water, const voxel::Ray& ray,
+                                float tMax, voxel::SceneHit hit, vec3& T, bool& blocked) {
+    blocked = false;
+    T = vec3(1.0f);
+    voxel::Ray cur = ray;
+    float curMax = tMax;
+    for (uint32_t k = 0; k < pt::kGlassShadowCap; ++k) {
+        if (!hit.hit.hit || hit.instance != 0 || hit.hit.lodLevel != 0 ||
+            hit.hit.normal == ivec3{})
+            return hit;
+        const uint32_t m = std::min(uint32_t(hit.hit.attr.material), uint32_t(kMaxMaterials - 1));
+        const GpuMaterial& gm = materials[m];
+        if (!(gm.transmission >= 0.5f) || pt::isWaterSurface(frame, 0, 0, uint16_t(m)))
+            return hit; // not glass (the water material is water, never glass)
+        T = T * gm.albedo;
+        const vec3 hp = hit.localOrigin + hit.localDir * hit.hit.t;
+        const pt::GlassMarch r = pt::glassMarch(
+            materials.data(), tree, pt::waterOffset(hit.hit.voxel, hit.hit.normal, hp, true),
+            ray.direction, hit.hit.voxel);
+        if (r.kind != pt::MarchKind::Exit) {
+            blocked = true;
+            return hit;
+        }
+        const vec3 no = pt::offsetFromFace(r.voxel, r.nOut, r.point, 1);
+        curMax = tMax - dot(no - ray.origin, ray.direction) / dot(ray.direction, ray.direction);
+        cur = {no, ray.direction};
+        if (!(curMax > 0.0f)) {
+            hit = voxel::SceneHit{};
+            return hit;
+        }
+        hit = sceneTrace(tree, view, objects, water, cur, curMax);
+    }
+    return hit;
+}
+
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
 vec3 traceUnchecked(voxel::TreeView tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
@@ -118,13 +162,37 @@ vec3 traceUnchecked(voxel::TreeView tree,
 
     // M10: a water event is not a bounce (it does not count against maxBounces); the number of
     // water events per path is capped at pt::kWaterEventCap instead (pt_common.hpp, "Bounces").
+    // M13b: glass events likewise count against pt::kGlassEventCap.
     uint32_t bounces = 0;
     uint32_t waterEvents = 0;
+    uint32_t glassEvents = 0;
+    // M13b glass state: `exiting` is set after an entering refraction (the march result and
+    // direction are in gr / gd, the glass's ior in glassIor). `chain`: every event since the
+    // primary hit was a water or glass event (the sun disk is then seen, pt_common.hpp).
+    bool exiting = false;
+    bool chain = true;
+    // The current surface was reached from inside a glass body (a blocked march): its rays start
+    // in the glass voxel `glassVoxel`, so a bounce continues as a march inside the glass.
+    bool fromGlass = false;
+    ivec3 glassVoxel{};
+    pt::GlassMarch gr{};
+    vec3 gd{};
+    float glassIor = 1.5f;
     while (true) {
+        pt::Bsdf bsdf;
+        bool glassEvent = false;
+        if (!onWater) {
+            bsdf = pt::bsdfOf(materials[S.material], S.albedo, instance, e);
+            glassEvent = exiting || bsdf.kind == pt::BsdfKind::Glass;
+        }
         if (onWater) {
             if (waterEvents >= pt::kWaterEventCap)
                 break;
             ++waterEvents;
+        } else if (glassEvent) {
+            if (glassEvents >= pt::kGlassEventCap)
+                break;
+            ++glassEvents;
         } else {
             if (bounces >= frame.maxBounces)
                 break;
@@ -148,9 +216,69 @@ vec3 traceUnchecked(voxel::TreeView tree,
         vec3 ns{};
         vec3 ngf{};
         vec3 o{};
-        vec3 od{};  // origin of this bounce's (or the water event's) ray
+        vec3 od{};  // origin of this bounce's (or the water / glass event's) ray
         vec3 wd{};  // its unit direction
-        if (!onWater) {
+        float pBounce = 0.0f; // pdf of the bounce direction (MIS of its emission hit)
+        if (glassEvent) {
+            // Glass event (M13b, pt_common.hpp "Glass"): Fresnel choice with b0.
+            if (!exiting) {
+                const vec3 n(ng);
+                const float ior = bsdf.ior;
+                const float cosi = std::min(std::max(-dot(dIn, n), 0.0f), 1.0f);
+                const float F = pt::fresnelDielectric(cosi, 1.0f / ior);
+                if (b0 < F) {
+                    wd = pt::waterReflect(dIn, n, cosi);
+                    od = pt::offsetFromFace(x, ng, pL, 1);
+                } else {
+                    const vec3 d = pt::waterRefract(dIn, n, cosi, 1.0f / ior);
+                    beta = beta * S.albedo;
+                    gr = pt::glassMarch(materials.data(), tree, pt::waterOffset(x, ng, pL, true),
+                                        d, x);
+                    gd = d;
+                    glassIor = ior;
+                    exiting = true;
+                    continue;
+                }
+            } else {
+                if (gr.kind == pt::MarchKind::Blocked && gr.nOut != ivec3{}) {
+                    // The march met an opaque voxel c': it is hit from inside the glass at its
+                    // face -nOut (pt_common.hpp, "Exiting"); a specular hit, emission weight 1.
+                    const voxel::VoxelAttr a{uint16_t(gr.surface & 0xFFFFu),
+                                             uint16_t(gr.surface >> 16)};
+                    const pt::Surface S2 = pt::surfaceOf(materials.data(), view.records.data(), 0,
+                                                         pt::surfaceId(0, 0, a));
+                    if (pt::luminance(S2.emission) > 0.0f)
+                        L = L + beta * S2.emission;
+                    x = gr.voxel + gr.nOut;
+                    e = 0;
+                    ng = -gr.nOut;
+                    instance = 0;
+                    S = S2;
+                    pL = gr.point;
+                    onWater = pt::isWaterSurface(frame, 0, 0, S2.material);
+                    dIn = gd;
+                    exiting = false;
+                    fromGlass = !onWater;
+                    glassVoxel = gr.voxel;
+                    continue;
+                }
+                if (gr.kind != pt::MarchKind::Exit)
+                    break;
+                const vec3 n(gr.nOut);
+                const float cosi = std::min(std::max(dot(gd, n), 0.0f), 1.0f);
+                const float F = pt::fresnelDielectric(cosi, glassIor);
+                if (b0 < F) {
+                    gd = gd - n * (2.0f * cosi);
+                    gr = pt::glassMarch(materials.data(), tree,
+                                        pt::waterOffset(gr.voxel, gr.nOut, gr.point, true), gd,
+                                        gr.voxel);
+                    continue;
+                }
+                wd = pt::waterRefract(gd, -n, cosi, glassIor);
+                od = pt::waterOffset(gr.voxel, gr.nOut, gr.point, false);
+                exiting = false;
+            }
+        } else if (!onWater) {
             if (instance == 0) {
                 ns = pt::shadingNormal(S.storedNormal, ng);
                 ngf = vec3(ng);
@@ -162,14 +290,51 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 o = voxel::transformPoint(toWorld, pt::offsetFromFace(x, ng, pL, 1));
             }
 
+            // M13b: a specular surface shades with n (ns, or ng when ns faces away from the
+            // viewer); with neither facing the viewer it takes no NEE and the path stops.
+            const bool spec = bsdf.kind == pt::BsdfKind::Specular;
+            vec3 v{};
+            if (spec) {
+                v = -dIn;
+                if (dot(ns, v) <= 0.0f)
+                    ns = ngf;
+                if (dot(ns, v) <= 0.0f)
+                    break;
+            }
+
             // Sun NEE (no MIS). M10: the term is multiplied by the water transmittance of the
-            // segment to the sun (1 when no water is under the origin).
+            // segment to the sun (1 when no water is under the origin). M13b: and by the glass
+            // shadow transmittance T.
             if (anyPositive(frame.sunRadiance)) {
                 const vec3 l = pt::sampleCone(frame.sunDirection, frame.sunCosAngle, s0, s1);
                 if (dot(l, ngf) > 0.0f && dot(l, ns) > 0.0f) {
-                    if (!sceneOccluded(tree, view, objects, {o, l}, kTFar)) {
-                        vec3 Ls = beta * albedo / pt::kPi * frame.sunRadiance *
-                                  (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+                    bool visible = true;
+                    vec3 T(1.0f);
+                    bool crossed = false;
+                    if (sceneOccluded(tree, view, objects, {o, l}, kTFar)) {
+                        // Occluded; unless the first hit is a world glass voxel the walk
+                        // can pass through.
+                        const voxel::SceneHit h =
+                            sceneTrace(tree, view, objects, nullptr, {o, l}, kTFar);
+                        bool blocked = false;
+                        const voxel::SceneHit last = glassShadowWalk(
+                            tree, frame, materials, view, objects, nullptr, {o, l}, kTFar, h, T,
+                            blocked);
+                        visible = !blocked && !last.hit.hit;
+                        crossed = true;
+                    }
+                    if (visible) {
+                        vec3 Ls{};
+                        if (spec) {
+                            const vec3 f = pt::specularEval(bsdf, ns, v, l);
+                            Ls = beta * f * frame.sunRadiance *
+                                 (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+                        } else {
+                            Ls = beta * albedo / pt::kPi * frame.sunRadiance *
+                                 (dot(l, ns) / pt::conePdf(frame.sunCosAngle));
+                        }
+                        if (crossed)
+                            Ls = Ls * T;
                         if (hasWater)
                             Ls = Ls * pt::waterTransmit(water, o, l, kTFar);
                         L = L + Ls;
@@ -181,14 +346,14 @@ vec3 traceUnchecked(voxel::TreeView tree,
             if (lightCount > 0) {
                 const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
                 const GpuLight& light = lights.lights[j];
-                const ivec3 v = pt::lightVoxel(light);
+                const ivec3 v3 = pt::lightVoxel(light);
                 const vec3 Le = materials[pt::lightMaterial(light)].emission;
                 vec3 q{};
                 ivec3 nlI{};
                 float pdfArea = 0.0f;
                 // An object surface never lies in the world's light cell, so the test is skipped.
-                const bool insideLight = instance == 0 && insideCell(x, s, v);
-                if (!insideLight && pt::sampleVoxelLight(v, o, l2, l3, l4, q, nlI, pdfArea)) {
+                const bool insideLight = instance == 0 && insideCell(x, s, v3);
+                if (!insideLight && pt::sampleVoxelLight(v3, o, l2, l3, l4, q, nlI, pdfArea)) {
                     const vec3 d = q - o;
                     const float dist2 = dot(d, d);
                     const vec3 l = d / std::sqrt(dist2);
@@ -202,19 +367,31 @@ vec3 traceUnchecked(voxel::TreeView tree,
                         // Visible when the world's first hit's cell contains v (pt_common.hpp,
                         // "Emissive NEE"): v itself at level 0; under the detail floor a collapsed
                         // cell containing v too. Identical to the GPU rule (pt_path.glsl).
-                        const voxel::SceneHit toLight =
+                        voxel::SceneHit toLight =
                             sceneTrace(tree, view, objects, water, {o, d}, kLightRayTMax);
+                        // A glass hit occludes like water: a bounce through the glass reaches the
+                        // light with emission weight 1 (no walk here: it would count it twice).
                         const bool floorOn = view.minCell > 1;
                         if (toLight.instance == 0 && toLight.hit.hit &&
                             (toLight.hit.lodLevel == 0 || floorOn) &&
-                            insideCell(toLight.hit.voxel, int32_t(1) << toLight.hit.lodLevel, v)) {
+                            insideCell(toLight.hit.voxel, int32_t(1) << toLight.hit.lodLevel, v3)) {
                             // Level 0: power-heuristic MIS against the bounce. A collapsed cell
                             // under the floor is reached by NEE alone: weight 1 (the bounce gives
                             // it weight 0 below).
-                            const float wMis = toLight.hit.lodLevel == 0
-                                                   ? pt::misPower(pdfLight, cosS / pt::kPi)
-                                                   : 1.0f;
-                            vec3 Ls = beta * albedo / pt::kPi * Le * (cosS / pdfLight) * wMis;
+                            vec3 Ls{};
+                            if (spec) {
+                                const vec3 f = pt::specularEval(bsdf, ns, v, l);
+                                const float wMis =
+                                    toLight.hit.lodLevel == 0
+                                        ? pt::misPower(pdfLight, pt::specularPdf(bsdf, ns, v, l))
+                                        : 1.0f;
+                                Ls = beta * f * Le * (cosS / pdfLight) * wMis;
+                            } else {
+                                const float wMis = toLight.hit.lodLevel == 0
+                                                       ? pt::misPower(pdfLight, cosS / pt::kPi)
+                                                       : 1.0f;
+                                Ls = beta * albedo / pt::kPi * Le * (cosS / pdfLight) * wMis;
+                            }
                             if (hasWater)
                                 Ls = Ls * pt::waterTransmit(water, o, l, std::sqrt(dist2));
                             L = L + Ls;
@@ -223,13 +400,38 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 }
             }
 
-            // Cosine bounce.
-            const vec3 wi = pt::sampleCosineHemisphere(ns, b0, b1);
-            if (dot(wi, ngf) <= 0.0f)
-                break;
-            beta = beta * albedo;
+            if (!spec) {
+                // Cosine bounce.
+                const vec3 wi = pt::sampleCosineHemisphere(ns, b0, b1);
+                if (dot(wi, ngf) <= 0.0f)
+                    break;
+                beta = beta * albedo;
+                pBounce = dot(wi, ns) / pt::kPi;
+                wd = wi;
+            } else {
+                // Specular bounce: lobe choice with b0 (pt_common.hpp "Bounce at a specular
+                // surface").
+                const float pSpec = pt::specularLobeProb(bsdf, ns, v);
+                vec3 wi{};
+                if (b0 < pSpec) {
+                    const float u = std::min(b0 / pSpec, pt::kOneMinusUlp);
+                    wi = pt::sampleGgxVndf(ns, v, bsdf.alpha, u, b1);
+                } else {
+                    const float u = std::min((b0 - pSpec) / (1.0f - pSpec), pt::kOneMinusUlp);
+                    wi = pt::sampleCosineHemisphere(ns, u, b1);
+                }
+                if (dot(wi, ngf) <= 0.0f || dot(wi, ns) <= 0.0f)
+                    break;
+                const float p = pt::specularPdf(bsdf, ns, v, wi);
+                if (!(p > 0.0f))
+                    break;
+                const vec3 f = pt::specularEval(bsdf, ns, v, wi);
+                beta = beta * (f * dot(wi, ns) / p);
+                pBounce = p;
+                wd = wi;
+            }
+            chain = false;
             od = o;
-            wd = wi;
         } else {
             // Water event (M10, pt_common.hpp): Fresnel choice with b0; beta unchanged.
             const vec3 n(ng);
@@ -244,13 +446,23 @@ vec3 traceUnchecked(voxel::TreeView tree,
             }
         }
 
+        if (fromGlass) {
+            // The bounce leaves a surface reached from inside glass: its origin is in the glass
+            // voxel (pt_common.hpp, "Exiting"), so the ray marches on inside the body.
+            fromGlass = false;
+            gr = pt::glassMarch(materials.data(), tree, od, wd, glassVoxel);
+            gd = wd;
+            exiting = true;
+            continue;
+        }
         const voxel::SceneHit scene = sceneTrace(tree, view, objects, water, {od, wd}, kTFar);
         const voxel::RayHit& hit = scene.hit;
         // Water absorption of the segment (M10): multiplies beta before the hit is used.
         if (hasWater)
             beta = beta * pt::waterTransmit(water, od, wd, hit.hit ? hit.t : kTFar);
         if (!hit.hit) {
-            L = L + beta * pt::skyRadiance(frame, wd);
+            // A pure delta chain from the camera sees the sun disk (M13b).
+            L = L + beta * (chain ? pt::primaryMissRadiance(frame, wd) : pt::skyRadiance(frame, wd));
             break;
         }
         if (hit.normal == ivec3{}) // started inside a solid voxel
@@ -260,9 +472,10 @@ vec3 traceUnchecked(voxel::TreeView tree,
         const vec3 Le2 = S2.emission;
         const vec3 ny = scene.instance == 0 ? vec3(hit.normal) : scene.worldNormal;
         const float lumLe = pt::luminance(Le2);
-        // M10: a water hit, or any hit after a water event, is specular (weight 1 emission).
+        // M10: a water hit, or any hit after a water (or glass) event, is specular (weight 1
+        // emission).
         const bool hitWater = pt::isWaterSurface(frame, scene.instance, hit.lodLevel, S2.material);
-        const bool specular = onWater || hitWater;
+        const bool specular = onWater || glassEvent || hitWater;
         if (scene.instance > 0) {
             // An object: objects are never in the light list, so the bounce gets weight 1.
             if (lumLe > 0.0f && -dot(wd, ny) > 0.0f)
@@ -275,7 +488,7 @@ vec3 traceUnchecked(voxel::TreeView tree,
             if (lumLe > 0.0f && lightCount > 0 && nF > 0 && cosL > 0.0f) {
                 const float pdfLight =
                     lumLe / lights.totalPower * (1.0f / float(nF)) * dist2 / cosL;
-                L = L + beta * Le2 * pt::misPower(dot(wd, ns) / pt::kPi, pdfLight);
+                L = L + beta * Le2 * pt::misPower(pBounce, pdfLight);
             }
         } else if (view.minCell > 1 && !specular && lightCount > 0) {
             // Under the detail floor a collapsed emissive cell is reached by NEE (pt_common.hpp,

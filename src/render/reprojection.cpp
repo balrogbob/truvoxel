@@ -112,25 +112,45 @@ bool insidePrevFrame(const FrameUniforms& frame, vec2 q) {
     return q.x >= -0.5f && q.x < width - 0.5f && q.y >= -0.5f && q.y < height - 0.5f;
 }
 
+uint32_t texelClass(const FrameUniforms& frame, const VisibilityTexel& texel,
+                    const GpuMaterial* materials, const voxel::LodRecord* records) {
+    const DecodedVisibility d = unpackVisibility(texel);
+    if (!d.hit)
+        return 0;
+    if (pt::isWaterSurface(frame, d.instance, d.lodLevel, d.material))
+        return 1;
+    if (materials == nullptr || (d.lodLevel > 0 && records == nullptr))
+        return 0;
+    const uint32_t id = d.lodLevel > 0 ? d.lodRecord
+                                       : (uint32_t(d.material) | (uint32_t(d.storedNormal) << 16));
+    const pt::Surface s = pt::surfaceOf(materials, records, d.lodLevel, id);
+    return pt::surfaceClass(frame, materials, s, d.instance, d.lodLevel);
+}
+
 bool tapAccepted(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
-                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, bool water) {
+                 int32_t y, ivec3 nf, vec3 p, float tol, bool coarse, uint32_t cls,
+                 const GpuMaterial* materials, const voxel::LodRecord* prevRecords) {
     const DecodedVisibility d = unpackVisibility(prevTexel);
     if (!d.hit)
         return false;
     // M8: a world pixel never reuses an object hit's history.
     if (d.instance != 0)
         return false;
-    // M10: the tap's water class (previous frame's water material) must equal the pixel's.
-    if (pt::isWaterSurface(prev, d.instance, d.lodLevel, d.material) != water)
+    // M10/M13b: the tap's surface class (previous frame's water material, materials and
+    // records) must equal the pixel's.
+    if (texelClass(prev, prevTexel, materials, prevRecords) != cls)
         return false;
     return sameFaceAndPlane(prev, prevTexel, d, x, y, nf, p, tol, coarse);
 }
 
 bool tapAcceptedObject(const FrameUniforms& prev, const VisibilityTexel& prevTexel, int32_t x,
                        int32_t y, uint32_t instance, ivec3 nf, vec3 pL, float tol, bool coarse,
-                       const GpuInstance& inst) {
+                       const GpuInstance& inst, uint32_t cls, const GpuMaterial* materials,
+                       const voxel::LodRecord* prevRecords) {
     const DecodedVisibility d = unpackVisibility(prevTexel);
     if (!d.hit || d.instance != instance)
+        return false;
+    if (materials != nullptr && texelClass(prev, prevTexel, materials, prevRecords) != cls)
         return false;
     // Face and plane tests in object space: the stored face is local (bits 19..21), the point
     // is qL. Face code 0 (camera inside the object) never matches.

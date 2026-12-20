@@ -186,9 +186,22 @@ MaterialTable::MaterialTable(uint32_t reserved)
     assert(reserved >= 1 && reserved <= kMaxMaterials);
 }
 
+namespace {
+// The entry stored for (m, info): m with transmission and ior taken from info (the GPU reads
+// them from the entry, M13b) and the padding zeroed.
+GpuMaterial withInfo(const GpuMaterial& m, const MaterialInfo& info) {
+    GpuMaterial e = m;
+    e.transmission = info.transmission;
+    e.ior = info.ior;
+    e.pad[0] = 0;
+    e.pad[1] = 0;
+    return e;
+}
+} // namespace
+
 void MaterialTable::set(uint16_t id, const GpuMaterial& m, const MaterialInfo& info) {
     assert(id < m_reserved);
-    m_entries[id] = m;
+    m_entries[id] = withInfo(m, info);
     m_info[id] = info;
 }
 
@@ -200,7 +213,8 @@ bool sameBits(const GpuMaterial& a, const MaterialInfo& ai, const GpuMaterial& b
 }
 } // namespace
 
-uint16_t MaterialTable::intern(const GpuMaterial& m, const MaterialInfo& info) {
+uint16_t MaterialTable::intern(const GpuMaterial& m0, const MaterialInfo& info) {
+    const GpuMaterial m = withInfo(m0, info);
     for (uint32_t id = m_reserved; id < m_size; ++id)
         if (sameBits(m_entries[id], m_info[id], m, info)) return static_cast<uint16_t>(id);
     if (m_size < kMaxMaterials) {

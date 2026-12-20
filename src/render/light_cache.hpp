@@ -69,6 +69,13 @@
 //   slot's readback buffer.
 // Every cache pass uses 64-thread workgroups (1D) except pathtrace (8x8).
 //
+// Specular surfaces (M10 water, M13b glass and GGX, pt_common.hpp "Specular materials"): only a
+// diffuse face (pt::surfaceClass 0) ever has an entry. A pixel whose first hit is water, glass or
+// specular never looks up, inserts or shows an entry (it is traced per pixel, like an object
+// pixel), and a bounce hit on such a surface never looks up or inserts one (the path continues).
+// Diffuse faces reached after any event keep the cache: the cached face irradiance is diffuse and
+// does not depend on the path that reached the face.
+//
 // Pixels (pathtrace.comp with kPtLightCache). For a pixel whose texel hit with face f != 0,
 // cell (x, e = texel lodLevel), surface S (pt::surfaceOf(level e, texel w)): (slot, created) = lookupOrInsert(cacheKey(x, f, e));
 // if it has an entry:

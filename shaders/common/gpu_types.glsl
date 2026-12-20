@@ -76,7 +76,10 @@ struct TvFrameUniforms {
     uint64_t hwPrims;      // TvHwPrimRef: uvec2 per box (HwBox::pack)
     uint hwCullMask;
     uint lodMinCell;   // M13c detail floor (lod.hpp LodView::minCell); 0 or 1 = none
-    uint64_t hwPad1;
+    uint hasGlass;     // M13b: non-zero when the material table has a glass material
+    uint hasSpecular;  // M13b: non-zero when any material is not diffuse-kind (metallic != 0, roughness
+                       // < TV_DIFFUSE_ROUGHNESS or transmission >= 0.5); zero skips every material load
+                       // of the BSDF kind tests
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvFrameRef {
     TvFrameUniforms f;
@@ -115,11 +118,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tv
     TvBvhNode n[];
 };
 
-struct TvMaterial {
+struct TvMaterial {  // = GpuMaterial (render/gpu_types.hpp), 48 bytes
     vec3 albedo;
     float roughness;
     vec3 emission;
-    float metallic;  // 0..1; stored for the specular milestone, unused by M13 shading
+    float metallic;
+    float transmission;  // >= 0.5: glass (M13b)
+    float ior;
+    uint pad0;
+    uint pad1;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TvMaterialRef {
     TvMaterial m[];

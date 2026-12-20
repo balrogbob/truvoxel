@@ -13,7 +13,13 @@ namespace tvtest {
 
 class MaterialTable : public std::vector<tv::GpuMaterial> {
 public:
-    MaterialTable() : std::vector<tv::GpuMaterial>(tv::kMaxMaterials) {}
+    MaterialTable() : std::vector<tv::GpuMaterial>(tv::kMaxMaterials) {
+        // Lambertian by default (M13b: roughness 1, metallic 0, transmission 0).
+        for (tv::GpuMaterial& m : *this) {
+            m.roughness = 1.0f;
+            m.ior = 1.5f;
+        }
+    }
 
     operator std::span<const tv::GpuMaterial, tv::kMaxMaterials>() const {
         return std::span<const tv::GpuMaterial, tv::kMaxMaterials>(data(), tv::kMaxMaterials);

@@ -172,14 +172,20 @@ void main() {
         }
         const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                       tvVisLodLevel(vis), vis.w);
-        if (tvWaterVis(f, vis)) {
+        // M13b: the BSDF of the hit (glass only on the world's voxels, tvBsdfOf).
+        const TvBsdf B = tvBsdfOf(TvMaterialRef(pc.materials), S.material, S.albedo,
+                                  tvVisInstance(vis), tvVisLodLevel(vis));
+        const bool water = tvWaterVis(f, vis);
+        if (water || B.kind == TV_BSDF_GLASS) {
             // Water (M10, pt_common.hpp "Shaded view"): Fresnel-weighted sky reflection plus the
             // water voxel's own albedo (S.albedo) lit by the sun and ambient, not the material
-            // below; no light cache. Face normal n, incoming direction normalized.
+            // below; no light cache. Face normal n, incoming direction normalized. Glass (M13b):
+            // the same with F = fresnelDielectric(cosi, 1 / ior) and the glass albedo.
             const vec3 d = normalize(dir);
             const vec3 n = vec3(tvVisNormal(vis));
             const float cosi = clamp(-dot(d, n), 0.0, 1.0);
-            const float F = tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR));
+            const float F = water ? tvWaterFresnel(cosi, tvWaterF0(TV_WATER_IOR))
+                                  : tvFresnelDielectric(cosi, 1.0 / B.ior);
             const vec3 r = tvWaterReflect(d, n, cosi);
             const float ndlW = max(dot(n, f.sunDirection), 0.0);
             const vec3 litW = kSunColor * ndlW + kSkyAmbient * (0.5 + 0.5 * n.y);
@@ -195,6 +201,17 @@ void main() {
                                   : tvObjectNormal(TvInstanceRef(f.instances).i[inst - 1u].objectToWorld, nLocal);
         const float ndl = max(dot(n, f.sunDirection), 0.0);
         const vec3 lit = kSunColor * ndl + kSkyAmbient * (0.5 + 0.5 * n.y);
+        if (B.kind == TV_BSDF_SPECULAR) {
+            // Specular (M13b, classes 2 and 3 opaque): diffuse shading of (1 - m) albedo (1 - Fv)
+            // plus Fv * sky(reflect(camera ray, n)), Fv = schlick(cos, F0).
+            const vec3 d = normalize(dir);
+            const float cosv = clamp(-dot(d, n), 0.0, 1.0);
+            const vec3 Fv = tvSchlick(cosv, tvSpecularF0(B));
+            const vec3 r = tvWaterReflect(d, n, cosv);
+            colour = ((1.0 - B.metallic) * S.albedo * (vec3(1.0) - Fv)) * lit +
+                     Fv * skyColor(r, f.sunDirection) + S.emission;
+            break;
+        }
         colour = S.albedo * lit + S.emission;
         break;
     }

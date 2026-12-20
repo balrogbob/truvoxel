@@ -29,7 +29,8 @@ layout(push_constant, scalar) uniform TaaPush {
     uint current;         // storage image index (RGBA16F colour of this frame, read)
     uint outImage;        // storage image index (RGBA16F, written)
     uint flags;           // TV_TAA_HAVE_PREV
-    uint reserved[4];
+    uint64_t materials;   // TvMaterial[kMaxMaterials] (surface classes, M13b)
+    uint reserved[2];
 } pc;
 
 // Weight of the current frame in the blend (kTaaBlend in render/denoise.hpp).
@@ -130,15 +131,17 @@ void main() {
             const vec4 hist = sampleHistory(pc.historyIn, size, q);
 
             // Colour box of the current 3x3 neighbourhood, in YCoCg. M10: only neighbours of the
-            // centre's class (water or not) take part, so water colour is not pulled to the sky.
-            const bool centreWater = tvWaterVis(f, vis);
+            // centre's class (M13b: diffuse, water, glossy or sharp) take part, so water colour is not pulled to the sky.
+            TvMaterialRef materials = TvMaterialRef(pc.materials);
+            TvLodRecordRef records = TvLodRecordRef(f.lodRecords);
+            const uint centreCls = tvVisClass(f, materials, records, vis);
             vec3 lo = vec3(1.0e30);
             vec3 hi = vec3(-1.0e30);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     const ivec2 p = clamp(ivec2(pixel) + ivec2(dx, dy), ivec2(0),
                                           ivec2(size) - 1);
-                    if (tvWaterVis(f, imageLoad(tvUImages2D[pc.visibility], p)) != centreWater)
+                    if (tvVisClass(f, materials, records, imageLoad(tvUImages2D[pc.visibility], p)) != centreCls)
                         continue;
                     const vec3 y = rgbToYCoCg(loadCurrent(p).rgb);
                     lo = min(lo, y);

@@ -633,6 +633,8 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.lodScale =
         params.lod.enabled ? voxel::lodScale(params.lod.bias, uniforms.tanHalfFovY, height) : 0.0f;
     uniforms.lodMinCell = floorOn ? static_cast<uint32_t>(params.lod.minCell) : 0u;
+    uniforms.hasGlass = scene.hasGlass() ? 1u : 0u; // M13b: the glass shadow walk (pt_path.glsl)
+    uniforms.hasSpecular = scene.hasSpecular() ? 1u : 0u; // M13b: skips the BSDF kind loads
     uniforms.lodNodes = lodBound ? scene.lod() : 0;
     uniforms.lodRecords = lodBound ? scene.lodRecords() : 0;
 
@@ -1470,7 +1472,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 pass.use(hdr, Access::ComputeWrite);
             },
             [&heap, &pipelines, taaPipeline, visibility, colour, taaR, taaW, hdr, frameAddr,
-             prevAddr, taaHavePrev, width, height](PassContext& ctx) {
+             prevAddr, materialsAddr, taaHavePrev, width, height](PassContext& ctx) {
                 VkCommandBuffer cmd = ctx.cmd();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(taaPipeline));
                 heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -1484,6 +1486,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 push.current = ctx.storageIndex(colour);
                 push.output = ctx.storageIndex(hdr);
                 push.flags = taaHavePrev ? kTaaHavePrev : 0u;
+                push.materials = materialsAddr;
                 heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
                 vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);

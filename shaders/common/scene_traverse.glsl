@@ -212,19 +212,23 @@ TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint
 // M10 (object.hpp, raycastScene with water): the water is cast after the world and the objects,
 // with tMax' = best.hit ? best.t : tMax; its hit replaces best iff t < best.t (ties keep the
 // world or an object). Water hits have instance 0 and the water material. Shadow queries skip it.
-TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+// The world and the objects without the water: the geometry hits only (the sun shadow walk of
+// M13b ignores water, pt_common.hpp "Glass shadow transmittance").
+TvSceneHit tvTraceSceneGeom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                             TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
 #if defined(TV_HW_RT)
     // hw variant with the TLAS in use (hwCullMask != 0): the ray query walk. Otherwise the compute walk.
-    TvSceneHit s = f.hwCullMask != 0u
-                       ? tvTraceSceneObjectsHw(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
-                                               stopAtFirst)
-                       : tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
-                                             stopAtFirst);
+    return f.hwCullMask != 0u
+               ? tvTraceSceneObjectsHw(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst)
+               : tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
 #else
-    TvSceneHit s = tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
-                                       stopAtFirst);
+    return tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
 #endif
+}
+
+TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+    TvSceneHit s = tvTraceSceneGeom(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
     if (!stopAtFirst && f.waterWidth != 0u) {
         const float wMax = s.hit.hit ? s.hit.t : tMax;
         const TvHit wh = tvTraceWater(f, origin, dir, wMax);

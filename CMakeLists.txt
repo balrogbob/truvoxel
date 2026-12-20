@@ -193,6 +193,7 @@ tv_configure_target(tv_gpu)
 add_executable(truvoxel
     src/main.cpp
     src/app/app.cpp
+    src/app/materials_scene.cpp
 )
 target_link_libraries(truvoxel PRIVATE tv_gpu)
 tv_configure_target(truvoxel)
@@ -239,6 +240,7 @@ if(BUILD_TESTING)
         tests/camera_test.cpp
         tests/pt_common_test.cpp
         tests/path_reference_test.cpp
+        tests/specular_test.cpp
         tests/light_list_test.cpp
         tests/reprojection_test.cpp
         tests/denoise_test.cpp
@@ -465,6 +467,34 @@ if(BUILD_TESTING)
     set_tests_properties(gpu_verify_hw_lod gpu_backend_check gpu_backend_check_lod_objects
                          gpu_pt_hw gpu_edit_check_hw
                          PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # M13b specular materials (--scene materials, app/materials_scene.hpp): the path tracer against the CPU
+    # reference on the eight-object row (sun at 150,45: reflections of the sun disk, glass shadows through the
+    # lit ground), on a second view through the glass and the pane at the ground lit under a lower sun, and the
+    # white furnace variant (--furnace: uniform sky 1, no ground or lamp, 8 bounces): smooth metal, glass and
+    # the pane must return the sky radiance (within 3 %), the compensated rough metals at least 0.88 / 0.80 and
+    # the CPU reference's, the dielectrics the CPU reference's (the tile test covers the whole image). hw variants skip (77) without hardware ray tracing. The smoke tests run the
+    # full pipeline (path view, denoiser, TAA, light cache on) for 64 frames and fail on a non-finite image.
+    add_test(NAME gpu_pt_materials COMMAND truvoxel ${_pt_common} --scene materials --scene-size 512
+             --pt-reference 128)
+    add_test(NAME gpu_pt_materials_glass COMMAND truvoxel ${_pt_common} --scene materials --scene-size 512
+             --pt-reference 128 --sun 150,30 --camera 32640,30055,32614,0,-10)
+    add_test(NAME gpu_pt_materials_furnace COMMAND truvoxel ${_pt_common} --scene materials --furnace
+             --scene-size 512 --pt-reference 256)
+    add_test(NAME gpu_pt_materials_hw COMMAND truvoxel --backend hw ${_pt_common} --scene materials
+             --scene-size 512 --pt-reference 128)
+    add_test(NAME gpu_pt_materials_glass_hw COMMAND truvoxel --backend hw ${_pt_common} --scene materials
+             --scene-size 512 --pt-reference 128 --sun 150,30 --camera 32640,30055,32614,0,-10)
+    add_test(NAME gpu_pt_materials_furnace_hw COMMAND truvoxel --backend hw ${_pt_common} --scene materials
+             --furnace --scene-size 512 --pt-reference 256)
+    add_test(NAME gpu_smoke_materials COMMAND truvoxel --render-size 240x135 --validation --scene materials
+             --scene-size 512 --stability-check)
+    add_test(NAME gpu_smoke_materials_hw COMMAND truvoxel --backend hw --render-size 240x135 --validation
+             --scene materials --scene-size 512 --stability-check)
+    set_tests_properties(gpu_pt_materials gpu_pt_materials_glass gpu_pt_materials_furnace gpu_smoke_materials
+                         PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_pt_materials_hw gpu_pt_materials_glass_hw gpu_pt_materials_furnace_hw
+                         gpu_smoke_materials_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 
     # M12 streaming (--stream, --stream-check; docs/PLAN.md §6 "As built (M12)"): the streamed terrain
     # settled from empty against the policy (tiers, World::validate), the traversal check of that frame,

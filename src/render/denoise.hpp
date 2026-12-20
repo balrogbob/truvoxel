@@ -12,6 +12,11 @@
 // the remodulation and the variance, is passed through by atrous.comp (never filtered), and
 // takes only same-class taps (water or not) in denoise_prep's fresh-history bilateral and in
 // taa.comp's colour box. Taps of the other class are never used (water edge stop).
+// Specular materials (M13b, pt_common.hpp "Surface class"): the water flag generalises to the
+// surface class (pt::surfaceClass; GLSL tvVisClass): 0 diffuse, 1 water, 2 glossy, 3 sharp. Classes
+// 1 and 3 demodulate / remodulate with albedo vec3(1) (their illumination is the whole radiance);
+// 0 and 2 use S.albedo. atrous passes classes 1 and 3 through and filters 0 and 2 with same-class
+// taps only; denoise_prep's bilateral and taa's colour box take same-class taps only.
 //
 // denoise_prep.comp: reads GpuHistory h (this frame's), writes RGBA32F (illum, var):
 //   sky: (0, 0, 0, -1)

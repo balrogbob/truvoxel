@@ -84,9 +84,12 @@ void main() {
     const TvSurface S = tvSurface(TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords),
                                   tvVisLodLevel(vis), vis.w);
     const TvHistory h = TvHistoryRef(pc.history).h[uint(pixel.y) * f.width + uint(pixel.x)];
-    // M10: a water pixel demodulates with albedo vec3(1) and only filters with water taps.
-    const bool water = tvWaterVis(f, vis);
-    const vec3 albedo = tvDenoiseAlbedo(f, vis, S.albedo);
+    // M10/M13b: surface class (0 diffuse, 1 water, 2 glossy, 3 sharp); classes 1 and 3
+    // demodulate with albedo vec3(1); only taps of the same class filter.
+    TvMaterialRef materials = TvMaterialRef(pc.materials);
+    TvLodRecordRef records = TvLodRecordRef(f.lodRecords);
+    const uint cls = tvVisClass(f, materials, records, vis);
+    const vec3 albedo = tvDenoiseAlbedo(cls, S.albedo);
     const vec3 illum = demodulated(h, albedo, S.emission);
     const float albedoLum = max(tvLuminance(albedo), 0.001);
 
@@ -117,12 +120,12 @@ void main() {
                 const uvec4 qv = imageLoad(tvUImages2D[pc.visibility], q);
                 // Never across object/world or between objects (instance must match).
                 if (!shadingHit(qv) || tvVisInstance(qv) != inst || tvVisNormal(qv) != face ||
-                    tvWaterVis(f, qv) != water)
+                    tvVisClass(f, materials, records, qv) != cls)
                     continue;
                 const TvSurface qS = tvSurface(TvMaterialRef(pc.materials),
                                                TvLodRecordRef(f.lodRecords), tvVisLodLevel(qv), qv.w);
                 const TvHistory qh = TvHistoryRef(pc.history).h[uint(q.y) * f.width + uint(q.x)];
-                const float l = tvLuminance(demodulated(qh, tvDenoiseAlbedo(f, qv, qS.albedo), qS.emission));
+                const float l = tvLuminance(demodulated(qh, tvDenoiseAlbedo(cls, qS.albedo), qS.emission));
                 float w = 1.0;
                 if (dx != 0 || dy != 0) {
                     const vec3 nQ = tvVisShadingNormal(qv, qS.storedNormal, f.instances);

@@ -186,11 +186,114 @@
 //     air-to-water faces only, water_surface.hpp), so it crosses the surface unrefracted and
 //     without total internal reflection. Radiance is not scaled by eta^2. Emission reached through
 //     water is weight 1 (see above).
+//
+// Specular materials (M13b, docs/PLAN.md §6.5). Shared by the GPU (pt_common.glsl, pt_path.glsl)
+// and this CPU reference; C++ names below, GLSL names prefixed tv (tvBsdfOf, tvGgxD, ...).
+//   Material kinds (bsdfOf below), from the surface S of a hit and materials[S.material]:
+//     glass    : transmission >= 0.5, instance 0 (the world) and lodLevel 0 (a voxel). Glass on
+//                objects and in collapsed LOD cells is shaded as an opaque surface of the same
+//                roughness with metallic 0 (the rules below with glass = false).
+//     diffuse  : not glass, metallic == 0 and roughness >= kDiffuseRoughness (0.7): Lambertian
+//                (a rough dielectric's F0 = 0.04 lobe is negligible; keeping it diffuse keeps the
+//                light cache and the denoiser for most content). EVERY rule of the
+//                M4-M13 estimator above applies unchanged, bit for bit (the diffuse branch is the
+//                existing code; the only new factor is the glass shadow transmittance T below,
+//                exactly 1 when no glass is crossed, and x * 1 is exact).
+//     specular : the rest: GGX metallic-roughness ("BSDF" below), opaque.
+//     LOD cells: S.albedo is the blended albedo and S.material the record's material; its
+//     metallic and roughness are used (a far metal stays a metal).
+//   Specular BSDF (n = ns, the shading normal; v = -dIn, the unit direction to the viewer;
+//   dIn as tracked for water: the camera ray for the first surface, the traced direction else):
+//     if dot(n, v) <= 0: n = ng (the face normal, world); if still dot(n, v) <= 0 the surface
+//       takes no NEE and the path stops at its bounce (break).
+//     alpha = max(roughness * roughness, kMinAlpha); m = metallic;
+//     F0 = vec3(0.04 * (1 - m)) + albedo * m; Fv = schlick(dot(n, v), F0)
+//     f(l) = fSpec(l) + fDiff, for l with dot(n, l) > 0 (else 0):
+//       h = normalize(l + v); dg = ggxD(dot(n, h), alpha) * smithG2(dot(n, l), dot(n, v), alpha);
+//       fSpec = ((schlick(dot(v, h), F0) * dg) / (4 * nl * nv)) with nl = dot(n, l), nv = dot(n, v)
+//             and the product 4 * nl * nv taken left to right
+//       fDiff = (1 - m) * albedo / pi * (1 - Fv)      (vec3, per channel)
+//       Energy compensation (multiple scattering, Turquin 2019): fSpec is multiplied by
+//       vec3(1) + F0 * ((1 - E) / E) with E = ggxEss(dot(n, v), roughness), the directional albedo of
+//       the single-scattering lobe with F = 1 (a table, ggxEss below). A white metal then
+//       reflects all the energy at every roughness (white furnace = 1); sampling and pdf are
+//       unchanged (the factor only scales the weight).
+//     lobe choice: wS = luminance(Fv), wD = luminance((1 - m) * albedo * (1 - Fv)),
+//       pSpec = wS + wD > 0 ? wS / (wS + wD) : 1
+//     pdf(l) = pSpec * ggxPdf(n, v, l, alpha) + (1 - pSpec) * max(dot(n, l), 0) / pi
+//   Sun NEE at a specular surface: L += beta * f(l) * sunRadiance * dot(l, ns) / conePdf * T
+//     (same l, same dot tests against ng and ns as the diffuse rule; ns = the n above).
+//   Emissive NEE at a specular surface: as the diffuse rule with albedo / pi replaced by f(l) and
+//     the MIS weight misPower(pdfLight, pdf(l)) (level 0; weight 1 under the floor). Glass
+//     blocks emissive NEE (no T: see "Glass shadow transmittance").
+//   Bounce at a specular surface (b0, b1): if b0 < pSpec: u = b0 / pSpec, wi = sampleGgxVndf(n, v,
+//     alpha, u, b1); else u = (b0 - pSpec) / (1 - pSpec), wi = sampleCosineHemisphere(n, u, b1);
+//     (u = min(u, kOneMinusUlp)). Stop if dot(wi, ng) <= 0 or dot(wi, n) <= 0; p = pdf(wi);
+//     stop if !(p > 0); beta *= f(wi) * dot(wi, n) / p; the bounce counts against maxBounces.
+//     A bounce hit's emission MIS uses p (misPower(p, pdfLight)) where the diffuse rule uses
+//     dot(wd, ns) / pi; everything else about the hit is as the diffuse rule.
+//   Glass (a delta dielectric; an event, not a bounce, like water: counts against kGlassEventCap
+//   = 8 per path, not maxBounces; draws the 9 numbers; uses b0; no NEE, no light cache):
+//     The path is in one of two glass states: entering (a hit on a glass voxel from outside) or
+//     exiting (inside the glass, at face nOut of the last glass voxel c, point p, direction d).
+//     Entering (x the glass voxel, ng its face, ior = materials[S.material].ior):
+//       n = vec3(ng); cosi = clamp(-dot(dIn, n), 0, 1); F = fresnelDielectric(cosi, 1 / ior)
+//       if b0 < F: reflect: wd = waterReflect(dIn, n, cosi), od = offsetFromFace(x, ng, pL, 1);
+//         traced like a water event (the hit is specular: emission weight 1).
+//       else: refract: d = waterRefract(dIn, n, cosi, 1 / ior); beta *= S.albedo (the tint);
+//         march: r = glassMarch(materials, tree, waterOffset(x, ng, pL, true), d, x); exiting.
+//     Exiting (r = the march result): r.kind Capped (kGlassMarchSteps voxels): the path stops
+//       (break). Blocked by a solid non-glass voxel c' (r.voxel + r.nOut; a truncated node too):
+//       the ray hits c' from inside the glass: the next surface is (instance 0, x = c', e = 0,
+//       ng = -r.nOut, S = c''s surface (r.surface; a truncated node, r.nOut = 0: the path stops),
+//       pL = r.point, dIn = d), a specular hit (emission weight 1, -dot(d, ng) > 0 always),
+//       continuing as any surface (it is not glass, so no glass state), except that the rays leaving
+//       it start inside the glass voxel r.voxel: its NEE shadow rays see that voxel as an
+//       occluder (no NEE there) and its bounce ray continues as a march from its origin in
+//       r.voxel along the bounce direction (state exiting, the same ior; it is the next glass
+//       event). Exit: next event:
+//       n = vec3(r.nOut); cosi = clamp(dot(d, n), 0, 1); F = fresnelDielectric(cosi, ior)
+//       if b0 < F (always on total internal reflection, F = 1): d' = d - 2 cosi n; march again
+//         from waterOffset(r.voxel, r.nOut, r.point, true) with d', stay exiting.
+//       else: wd = waterRefract(d, -n, cosi, ior); od = waterOffset(r.voxel, r.nOut, r.point,
+//         false) (outside); traced like a water event (specular hit, emission weight 1).
+//     The ior of the glass state is the entered voxel's material's (all glass crossed in one
+//     march counts as one body).
+//   Sun disk: a ray that escapes adds primaryMissRadiance (sky + sun disk) instead of
+//     skyRadiance iff every event since the primary hit was a water or glass event (a pure
+//     delta chain from the camera, which has no NEE): the sun is then seen in water and glass.
+//     Otherwise skyRadiance as before (the sun is NEE's).
+//   Glass shadow transmittance T (sun NEE only, every surface kind): the sun's shadow ray
+//     walks through world glass voxels straight (no refraction): up to kGlassShadowCap = 4 times:
+//     h = the first hit of the shadow trace (objects and world, water ignored); if h is a world
+//     voxel (lodLevel 0) of a glass
+//     material (transmission >= 0.5, and not the water material: a voxel of frame.waterMaterial is
+//     water, never glass, in the shadow walk on both sides): T *= its albedo; r = glassMarch(materials, tree, waterOffset(h.voxel, h.normal,
+//     hp, true), dir, h.voxel); r not Exit: occluded; else continue the trace from
+//     offsetFromFace(r.voxel, r.nOut, r.point, 1) with the remaining tMax (in units of the
+//     ray's direction). A non-glass hit (or a fifth glass hit) occludes. T = 1 when no glass is
+//     crossed. No double counting: a bounce that refracts through glass and escapes takes
+//     skyRadiance (no sun disk; the chain is not pure). Emissive NEE does NOT walk glass: its
+//     visibility trace stops at a glass hit (the light is occluded, as for water), because a
+//     bounce refracting through the glass reaches the lamp with emission weight 1.
+//   Light cache: a glass or specular surface never looks up, inserts or shows an entry (like
+//     water); the path continues there. Diffuse faces reached after any event keep the cache.
+//   Surface class (denoiser and reprojection; surfaceClass below): 0 diffuse, 1 water, 2 glossy
+//     (specular with roughness >= kGlossyRoughness = 0.35), 3 sharp (glass, or specular with
+//     roughness < 0.35). Demodulation albedo: S.albedo for 0 and 2, vec3(1) for 1 and 3. atrous
+//     filters classes 0 and 2 with same-class taps only, passes 1 and 3 through; denoise_prep's
+//     and taa's tap rules use class equality where M10 used the water flag. Reprojection keeps a
+//     tap iff its class equals the pixel's; history caps: class 1 and 3 kWaterHistoryCap (4),
+//     class 2 kGlossyHistoryCap (8), unless the camera did not move.
+//   Shaded view (shade.comp): class 2 and 3 opaque: diffuse shading of (1 - m) albedo (1 - Fv)
+//     plus Fv * sky(reflect(camera ray, n)); glass: as water with F = fresnelDielectric(cosi,
+//     1 / ior) and the glass albedo.
 #include <cstdint>
 
 #include "core/math.hpp"
 #include "render/gpu_types.hpp"
 #include "voxel/lod.hpp"
+#include "voxel/tree_view.hpp"
 #include "voxel/water_surface.hpp"
 
 namespace tv::pt {
@@ -337,5 +440,105 @@ vec3 waterRefract(vec3 d, vec3 n, float cosi, float eta);
 vec3 waterOffset(ivec3 voxel, ivec3 faceNormal, vec3 hitPoint, bool refracted);
 // waterTransmittance(water, origin, dir, t); (1, 1, 1) when water is null or empty.
 vec3 waterTransmit(const voxel::WaterSurface* water, vec3 origin, vec3 dir, float t);
+
+// Specular materials (M13b, the rules at the top of this file). GLSL: same names prefixed tv.
+inline constexpr float kMinAlpha = 0.0025f;          // roughness 0.05
+inline constexpr float kDiffuseRoughness = 0.7f;     // = TV_DIFFUSE_ROUGHNESS
+inline constexpr float kGlossyRoughness = 0.35f;     // surface class 2 vs 3
+inline constexpr uint32_t kGlassEventCap = 8;        // = TV_GLASS_EVENT_CAP
+inline constexpr uint32_t kGlassShadowCap = 4;       // = TV_GLASS_SHADOW_CAP
+inline constexpr uint32_t kGlassMarchSteps = 512;    // = TV_GLASS_MARCH_STEPS
+inline constexpr float kOneMinusUlp = 0x1.fffffep-1f;
+inline constexpr float kDielectricF0 = 0.04f;
+
+enum class BsdfKind : uint32_t { Diffuse = 0, Specular = 1, Glass = 2 };
+struct Bsdf {
+    BsdfKind kind = BsdfKind::Diffuse;
+    vec3 albedo{};       // S.albedo
+    float alpha = 1.0f;  // max(roughness^2, kMinAlpha)
+    float roughness = 1.0f; // the material's (the energy compensation table's coordinate)
+    float metallic = 0.0f;
+    float ior = 1.5f;
+};
+// The kind and parameters of a surface (rules above): glass iff transmission >= 0.5 and
+// instance == 0 and lodLevel == 0; diffuse iff not glass, metallic == 0 and roughness >=
+// kDiffuseRoughness.
+Bsdf bsdfOf(const GpuMaterial& material, vec3 albedo, uint32_t instance, uint32_t lodLevel);
+// 0 diffuse, 1 water (isWaterSurface), 2 glossy, 3 sharp (rules above); 0 for every non-water
+// surface when frame.hasSpecular == 0 (the material table has no non-diffuse-kind material, so
+// the lookup is skipped; GLSL tvVisClass).
+uint32_t surfaceClass(const FrameUniforms& frame, const GpuMaterial* materials, const Surface& s,
+                      uint32_t instance, uint32_t lodLevel);
+
+// Schlick per channel: c = clamp(cosTheta, 0, 1), k = 1 - c, k5 = (k * k) * (k * k) * k,
+// F0 + (1 - F0) * k5.
+vec3 schlick(float cosTheta, vec3 f0);
+// GGX / Trowbridge-Reitz: a2 = alpha * alpha; c = clamp(nh, 0, 1); d = (1 - c * c) + (c * c) * a2
+// (no cancellation near the peak, c -> 1); a2 / (pi * d * d).
+float ggxD(float nh, float alpha);
+// Smith Lambda for GGX: c = clamp(nx, 1e-7, 1); t2 = (1 - c * c) / (c * c);
+// (-1 + sqrt(1 + alpha * alpha * t2)) * 0.5.
+float smithLambda(float nx, float alpha);
+// 1 / (1 + smithLambda(nl) + smithLambda(nv)) (height-correlated).
+float smithG2(float nl, float nv, float alpha);
+// 1 / (1 + smithLambda(nv)).
+float smithG1(float nv, float alpha);
+// Visible-normal sample (Heitz 2018) in the frame orthonormalBasis(n) = (t, bt, n): ve = (v.t,
+// v.bt, v.n); vh = normalize(alpha ve.x, alpha ve.y, ve.z); len2 = vh.x^2 + vh.y^2;
+// T1 = len2 > 0 ? (-vh.y, vh.x, 0) / sqrt(len2) : (1, 0, 0); T2 = cross(vh, T1); r = sqrt(u0);
+// phi = 2 pi u1; t1 = r cos phi; t2 = r sin phi; s = 0.5 (1 + vh.z);
+// t2 = (1 - s) sqrt(1 - t1 * t1) + s t2; nh = t1 T1 + t2 T2 + sqrt(max(0, 1 - t1^2 - t2^2)) vh;
+// me = normalize(alpha nh.x, alpha nh.y, max(0, nh.z)); m = t me.x + bt me.y + n me.z;
+// returns normalize(2 dot(v, m) m - v).
+vec3 sampleGgxVndf(vec3 n, vec3 v, float alpha, float u0, float u1);
+// Density of sampleGgxVndf for l: h = normalize(l + v); ggxD(dot(n, h)) * smithG1(dot(n, v)) /
+// (4 dot(n, v)); 0 if dot(n, l) <= 0 or dot(n, v) <= 0.
+float ggxPdf(vec3 n, vec3 v, vec3 l, float alpha);
+// The specular BSDF f(l) (rules above; 0 if dot(n, l) <= 0 or dot(n, v) <= 0) and its lobe pdf.
+vec3 specularEval(const Bsdf& b, vec3 n, vec3 v, vec3 l);
+float specularPdf(const Bsdf& b, vec3 n, vec3 v, vec3 l);
+// pSpec of the rules above.
+float specularLobeProb(const Bsdf& b, vec3 n, vec3 v);
+// Directional albedo of the GGX single-scattering lobe with F = 1 (M13b energy compensation):
+// E(mu, r) = integral over the hemisphere of ggxD(n.h, a) smithG2(n.l, mu, a) / (4 mu) dl,
+// a = max(r * r, kMinAlpha), tabulated at kGgxEssSize^2 points mu = max(i / (N - 1), 1e-3),
+// r = j / (N - 1) (N = kGgxEssSize; row-major: index j * N + i), stored as float literals in
+// shaders/common/ggx_ess.inc, included by both pt_common.cpp and pt_common.glsl (one table, so
+// CPU and GPU use identical values). Lookup: x = clamp(mu, 0, 1) * (N - 1), y = clamp(r, 0, 1)
+// * (N - 1); i0 = min(int(x), N - 2), j0 = min(int(y), N - 2), fx = x - i0, fy = y - j0;
+// e0 = mix(E[j0][i0], E[j0][i0 + 1], fx) with mix(a, b, t) = a + (b - a) * t; e1 likewise at
+// j0 + 1; return mix(e0, e1, fy). computeGgxEss (double quadrature) regenerates the table and
+// a test checks the stored values against it.
+inline constexpr uint32_t kGgxEssSize = 32;
+float ggxEss(float nv, float roughness);
+double computeGgxEss(double mu, double roughness);
+
+// Exact unpolarized Fresnel for eta = n_incident / n_transmitted, cosi in [0, 1]:
+// s2 = eta^2 (1 - cosi^2); s2 >= 1: 1 (total internal reflection); ct = sqrt(1 - s2);
+// rs = (eta cosi - ct) / (eta cosi + ct); rp = (cosi - eta ct) / (cosi + eta ct);
+// 0.5 (rs^2 + rp^2).
+float fresnelDielectric(float cosi, float eta);
+
+// Glass march (rules above): Amanatides-Woo through the voxels of `tree` from `origin` (inside
+// voxel `start`) along `dir` (any length; t in units of dir). Each step crosses the face of the
+// smallest next-boundary t (ties: x, then y, then z) into the neighbour c'. c' outside the
+// tree or empty: Exit (voxel = the last glass voxel, nOut = the crossed face's outward normal
+// of it, point = origin + dir * t at the crossing, t). c' a voxel of a glass material
+// (transmission >= 0.5; materials[attr.material]): continue. Otherwise (a non-glass voxel, or
+// c' inside a truncated node): Blocked, with voxel = the last glass voxel, nOut = the crossed
+// face's outward normal of it, point and t as for Exit, and surface = the surface id of c'
+// (attr.material | attr.normal << 16); a truncated node: nOut = (0, 0, 0) (nothing is known of
+// c'). More than kGlassMarchSteps steps: Capped.
+enum class MarchKind : uint32_t { Exit = 0, Blocked = 1, Capped = 2 };
+struct GlassMarch {
+    MarchKind kind = MarchKind::Capped;
+    ivec3 voxel{};
+    ivec3 nOut{};
+    vec3 point{};
+    float t = 0.0f;
+    uint32_t surface = 0;
+};
+GlassMarch glassMarch(const GpuMaterial* materials, voxel::TreeView tree, vec3 origin, vec3 dir,
+                      ivec3 start);
 
 } // namespace tv::pt

@@ -93,8 +93,9 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
     const uint i = pixel.y * w + pixel.x;
     const bool sameCamera = (pc.flags & TV_PT_SAME_CAMERA) != 0u;
     const TvFrameUniforms fp = TvFrameRef(pc.prevFrame).f;
-    // M10: the water class of this pixel (taps must match it) and of the history cap.
-    const bool water = tvWaterVis(f, vis);
+    // M10/M13b: the surface class of this pixel (taps must match it; it sets the history cap).
+    TvMaterialRef materials = TvMaterialRef(pc.materials);
+    const uint cls = tvVisClass(f, materials, TvLodRecordRef(f.lodRecords), vis);
 
     if (!tvVisHit(vis)) {
         if (!sameCamera || tvVisHit(TvVisBufRef(pc.prevVisibility).v[i])) {
@@ -171,9 +172,9 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
         const uvec4 prevTexel = TvVisBufRef(pc.prevVisibility).v[ti];
         bool accepted;
         if (inst == 0u) {
-            accepted = tvTapAccepted(fp, prevTexel, tap, nf, p, tol, coarse, water);
+            accepted = tvTapAccepted(fp, materials, prevTexel, tap, nf, p, tol, coarse, cls);
         } else {
-            accepted = tvTapAcceptedObject(fp, prevTexel, tap, inst, nf, pL, tol, coarse, I);
+            accepted = tvTapAcceptedObject(fp, materials, prevTexel, tap, inst, nf, pL, tol, coarse, cls, I);
         }
         if (!accepted) {
             continue;
@@ -194,8 +195,14 @@ TvHistory gatherHistory(uvec2 pixel, TvFrameUniforms f, uvec4 vis) {
     h.n = min(nSum * inv, pc.historyCap);
     // M10: a water pixel is view dependent (its reflection and refraction change with the camera),
     // so its history is capped unless the camera did not move (SAME_CAMERA).
-    if (water && !sameCamera) {
-        h.n = min(h.n, TV_WATER_HISTORY_CAP);
+    // M13b: the same for a sharp surface (class 3, glass or a smooth mirror); a glossy one (2)
+    // keeps up to TV_GLOSSY_HISTORY_CAP.
+    if (!sameCamera) {
+        if (cls == 1u || cls == 3u) {
+            h.n = min(h.n, TV_WATER_HISTORY_CAP);
+        } else if (cls == 2u) {
+            h.n = min(h.n, TV_GLOSSY_HISTORY_CAP);
+        }
     }
     return h;
 }
@@ -222,9 +229,10 @@ void main() {
     TvCacheEntry entry;
     // M8: an object pixel is never shown from, gathered into or inserted into the cache; it is
     // traced like a cache-off pixel.
-    // M10: a water first surface never uses the cache (it is traced like an object pixel).
+    // M10/M13b: a water, glass or specular first surface never uses the cache (it is traced like
+    // an object pixel); only class 0 (diffuse) does.
     if ((pc.flags & TV_PT_LIGHT_CACHE) != 0u && tvVisHit(vis) && tvVisInstance(vis) == 0u &&
-        !tvWaterVis(f, vis)) {
+        tvVisClass(f, TvMaterialRef(pc.materials), TvLodRecordRef(f.lodRecords), vis) == 0u) {
         const uint face = tvVisFaceCode(vis);
         if (face != 0u) {
             TvCacheCountersRef counters = TvCacheCountersRef(cp.p.counters);

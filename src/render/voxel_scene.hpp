@@ -85,6 +85,10 @@ public:
     VkDeviceAddress materials() const { return m_materials.address; }
     VkDeviceAddress lights() const { return m_lights.address; }
     uint32_t lightCount() const { return m_lightCount; }
+    // M13b: the material table of the last upload has a glass material (transmission >= 0.5).
+    bool hasGlass() const { return m_hasGlass; }
+    // M13b: any material is not diffuse-kind (FrameUniforms::hasSpecular).
+    bool hasSpecular() const { return m_hasSpecular; }
     float lightTotalPower() const { return m_lightTotalPower; }
     uint64_t generation() const { return m_generation; } // 0 before the first upload
     uint32_t rootLevel() const { return m_rootLevel; }
@@ -102,6 +106,8 @@ private:
     Buffer m_lodRecords;
     Buffer m_materials;
     Buffer m_lights;
+    bool m_hasGlass = false;
+    bool m_hasSpecular = false;
     uint32_t m_lightCount = 0;
     float m_lightTotalPower = 0.0f;
     uint64_t m_generation = 0;

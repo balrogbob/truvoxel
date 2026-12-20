@@ -105,7 +105,11 @@ struct FrameUniforms {
                            // a world instance's custom index is the offset of its BLAS's boxes
     uint32_t hwCullMask;
     uint32_t lodMinCell;   // M13c detail floor (lod.hpp LodView::minCell); 0 or 1 = none
-    uint64_t hwPad1;
+    uint32_t hasGlass;     // M13b: non-zero when the material table has a glass material
+                           // (transmission >= 0.5); zero skips the glass shadow walk entirely
+    uint32_t hasSpecular;  // M13b: non-zero when any material is not diffuse-kind (metallic != 0,
+                           // roughness < kDiffuseRoughness or transmission >= 0.5); zero skips
+                           // every material load of the BSDF kind tests (all surfaces diffuse)
 };
 static_assert(sizeof(FrameUniforms) == 320);
 static_assert(offsetof(FrameUniforms, hwTlas) == 288);
@@ -162,14 +166,20 @@ struct GpuHwPrim {
 };
 static_assert(sizeof(GpuHwPrim) == 8);
 
-// Material table entry, indexed by VoxelAttr::material (0..4095; entry 0 unused). 32 bytes.
+// Material table entry, indexed by VoxelAttr::material (0..4095; entry 0 unused). 48 bytes.
+// Shading (M13b, pt_common.hpp "Specular materials"): metallic 0, roughness >= 0.7 and
+// transmission < 0.5 is Lambertian (exactly the M4-M13 estimator); otherwise GGX
+// metallic-roughness, or glass when transmission >= 0.5.
 struct GpuMaterial {
-    vec3 albedo;       // linear
-    float roughness;   // stored; unused (M4-M13 materials are Lambertian)
-    vec3 emission;     // linear radiance emitted by every face; > 0 puts the voxel in the light list
-    float metallic;    // 0..1; stored for the specular milestone, unused by M13 shading
+    vec3 albedo;          // linear; a metal's F0, a glass's transmission tint
+    float roughness;      // 0..1 (perceptual; alpha = max(roughness^2, kMinAlpha))
+    vec3 emission;        // linear radiance emitted by every face; > 0 puts the voxel in the light list
+    float metallic;       // 0..1
+    float transmission;   // 0..1; >= 0.5: glass (M13b)
+    float ior;            // glass index of refraction (1..4; 1.5 default)
+    uint32_t pad[2];
 };
-static_assert(sizeof(GpuMaterial) == 32);
+static_assert(sizeof(GpuMaterial) == 48);
 inline constexpr uint32_t kMaxMaterials = 4096;
 
 // Statistics the primary pass accumulates on the GPU (device buffer, zeroed each frame,
@@ -305,7 +315,8 @@ struct TaaPush {
     uint32_t current;      // storage image index (RGBA16F colour of this frame, read)
     uint32_t output;       // storage image index (RGBA16F hdr, written)
     uint32_t flags;        // kTaaHavePrev
-    uint32_t reserved[4];
+    uint64_t materials;    // GpuMaterial[kMaxMaterials] (surface classes, M13b)
+    uint32_t reserved[2];
 };
 static_assert(sizeof(TaaPush) == 64);
 inline constexpr uint32_t kTaaHavePrev = 1u; // historyIn and prevFrame are valid
