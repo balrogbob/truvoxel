@@ -221,6 +221,20 @@ tv_add_shaders(TARGET truvoxel
         shaders/shade.comp
         shaders/pathtrace.comp
         shaders/cache_refresh.comp
+    # M13b: also compiled without the specular / glass code ("<stem>_nospec.comp.spv", gpu/pipelines.hpp
+    # ComputePipelineDesc::specVariants), used while the material table has no non-diffuse material.
+    NOSPEC_SOURCES
+        shaders/shade.comp
+        shaders/pathtrace.comp
+        shaders/denoise_prep.comp
+        shaders/atrous.comp
+        shaders/remodulate.comp
+        shaders/taa.comp
+        shaders/cache_refresh.comp
+    NOSPEC_HW_SOURCES
+        shaders/shade.comp
+        shaders/pathtrace.comp
+        shaders/cache_refresh.comp
 )
 
 # ---------------------------------------------------------------------------

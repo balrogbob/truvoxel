@@ -21,7 +21,21 @@ struct ComputePipelineDesc {
     // "<stem>.comp" is "<stem>_<v>.comp.spv", compiled from the same source "<stem>.comp" with
     // -DTV_HW_RT=1 (cmake/Shaders.cmake, HW_SOURCES; hot reload rebuilds it the same way).
     std::string variant;
+    // Specialization constants 0 (TV_HAS_SPECULAR) and 1 (TV_HAS_GLASS) of shaders/common/
+    // gpu_types.glsl, from these bits (kSpecSpecular, kSpecGlass). With a bit clear the compiler drops
+    // the code behind it (a scene with only diffuse materials pays nothing for M13b). A shader that
+    // declares no such constant ignores them.
+    uint32_t specFlags = 0;
+    // The shader has "nospec" module variants ("<stem>_nospec.comp.spv", and with variant "hw"
+    // "<stem>_hw_nospec.comp.spv": the same source compiled with -DTV_NO_SPEC=1, which leaves the
+    // specular and glass code out of the SPIR-V altogether; cmake NOSPEC_SOURCES). They are used
+    // while kSpecSpecular is clear in specFlags. Compiling dead code out of the SPIR-V is needed:
+    // with only the specialization constants the drivers (lavapipe: NIR inlining before dead code
+    // removal) still pay for it at pipeline creation.
+    bool specVariants = false;
 };
+inline constexpr uint32_t kSpecSpecular = 1u; // the material table has a non-diffuse-kind material
+inline constexpr uint32_t kSpecGlass = 2u;    // the material table has a glass material
 
 struct GraphicsPipelineDesc {
     std::string vertexShader;   // e.g. "fullscreen.vert"
@@ -67,6 +81,12 @@ public:
     PipelineHandle createGraphics(const GraphicsPipelineDesc& desc);
 
     VkPipeline get(PipelineHandle handle) const;
+
+    // Rebuilds a compute pipeline with other specialization flags (ComputePipelineDesc::specFlags);
+    // no-op when they are unchanged. The old pipeline goes to the DeletionQueue at currentFrame.
+    // On a failed build the previous pipeline is kept (logged).
+    void setComputeSpecFlags(PipelineHandle handle, uint32_t specFlags, DeletionQueue& deletions,
+                             uint64_t currentFrame);
 
     // Rebuild a graphics pipeline for new attachment formats (e.g. after a swapchain format
     // change). The old pipeline goes to the DeletionQueue at currentFrame.

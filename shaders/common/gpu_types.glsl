@@ -20,6 +20,22 @@
 
 #define TV_MAX_MATERIALS 4096u
 
+// M13b specialization constants (PipelineManager, ComputePipelineDesc::specFlags): the scene's
+// material table has a non-diffuse-kind material / a glass material. They mirror
+// FrameUniforms::hasSpecular / hasGlass; with both false the compiler drops all specular and glass
+// code (pipeline creation and per-frame cost of a diffuse scene are those of M13). Default true:
+// a pipeline built without specialization is correct for every scene.
+// TV_NO_SPEC (-DTV_NO_SPEC=1, the "nospec" shader variants): both are false constants and the
+// specular and glass code is left out of the source (#ifndef TV_NO_SPEC), so the SPIR-V is the one of
+// a renderer without M13b.
+#ifdef TV_NO_SPEC
+const bool TV_HAS_SPECULAR = false;
+const bool TV_HAS_GLASS = false;
+#else
+layout(constant_id = 0) const bool TV_HAS_SPECULAR = true;
+layout(constant_id = 1) const bool TV_HAS_GLASS = true;
+#endif
+
 struct TvFrameUniforms {
     vec3 cameraPosition;
     float tanHalfFovY;

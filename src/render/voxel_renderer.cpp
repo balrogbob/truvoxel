@@ -1,5 +1,6 @@
 #include "render/voxel_renderer.hpp"
 
+#include <string_view>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -285,32 +286,39 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     m_primary = pipelines.createCompute(primaryDesc);
 
     ComputePipelineDesc shadeDesc;
+    shadeDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     shadeDesc.shader = "shade.comp";
     m_shade = pipelines.createCompute(shadeDesc);
 
     ComputePipelineDesc pathTraceDesc;
+    pathTraceDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     pathTraceDesc.shader = "pathtrace.comp";
     m_pathTrace = pipelines.createCompute(pathTraceDesc);
 
     ComputePipelineDesc denoisePrepDesc;
+    denoisePrepDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     denoisePrepDesc.shader = "denoise_prep.comp";
     m_denoisePrep = pipelines.createCompute(denoisePrepDesc);
 
     ComputePipelineDesc atrousDesc;
+    atrousDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     atrousDesc.shader = "atrous.comp";
     m_atrous = pipelines.createCompute(atrousDesc);
 
     ComputePipelineDesc remodulateDesc;
+    remodulateDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     remodulateDesc.shader = "remodulate.comp";
     m_remodulate = pipelines.createCompute(remodulateDesc);
 
     ComputePipelineDesc taaDesc;
+    taaDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
     taaDesc.shader = "taa.comp";
     m_taa = pipelines.createCompute(taaDesc);
 
     const auto cachePipeline = [&pipelines](const char* shader) {
         ComputePipelineDesc desc;
         desc.shader = shader;
+        desc.specVariants = std::string_view(shader) == "cache_refresh.comp"; // M13b, as above
         return pipelines.createCompute(desc);
     };
     m_cacheBegin = cachePipeline("cache_begin.comp");
@@ -324,6 +332,7 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
         const auto hwPipeline = [&pipelines](const char* shader) {
             ComputePipelineDesc desc;
             desc.shader = shader;
+            desc.specVariants = std::string_view(shader) != "primary.comp"; // M13b, as above
             desc.variant = "hw";
             return pipelines.createCompute(desc);
         };
@@ -1088,6 +1097,20 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
 
     BindlessHeap& heap = m_heap;
     PipelineManager& pipelines = m_pipelines;
+    // M13b: the specular and glass code of the shaders is behind specialization constants; a scene
+    // whose material table has neither runs pipelines with that code compiled out. The pipelines
+    // that are used this frame follow the scene's flags (rebuilt only when they change).
+    {
+        const uint32_t specFlags = (scene.hasSpecular() ? kSpecSpecular : 0u) |
+                                   (scene.hasGlass() ? kSpecGlass : 0u);
+        const PipelineHandle specialized[] = {
+            useHw ? m_shadeHw : m_shade,
+            useHw ? m_pathTraceHw : m_pathTrace,
+            useHw ? m_cacheRefreshHw : m_cacheRefresh,
+            m_denoisePrep, m_atrous, m_remodulate, m_taa};
+        for (const PipelineHandle h : specialized)
+            pipelines.setComputeSpecFlags(h, specFlags, m_deletions, m_frameNumber);
+    }
     const PipelineHandle primary = useHw ? m_primaryHw : m_primary;
     const PipelineHandle shade = useHw ? m_shadeHw : m_shade;
     const PipelineHandle pathTrace = useHw ? m_pathTraceHw : m_pathTrace;

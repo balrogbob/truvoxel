@@ -369,6 +369,11 @@ struct TvBsdf {
 // LOD cells a transmissive material is shaded opaque, metallic 0); diffuse iff not glass,
 // metallic == 0 and roughness >= TV_DIFFUSE_ROUGHNESS (0.7); specular otherwise.
 TvBsdf tvBsdfOf(TvMaterialRef materials, uint material, vec3 albedo, uint instance, uint lodLevel) {
+    if (!TV_HAS_SPECULAR) {
+        // No non-diffuse material in the table (FrameUniforms::hasSpecular): every surface is
+        // Lambertian, no material load needed.
+        return TvBsdf(TV_BSDF_DIFFUSE, albedo, 1.0, 0.0, 1.5, 1.0);
+    }
     const float roughness = materials.m[material].roughness;
     float metallic = materials.m[material].metallic;
     const bool transmissive = materials.m[material].transmission >= 0.5;
@@ -422,7 +427,7 @@ uint tvVisClass(TvFrameUniforms f, TvMaterialRef materials, TvLodRecordRef recor
     if (tvWaterVis(f, v)) {
         return 1u;
     }
-    if (f.hasSpecular == 0u) {
+    if (!TV_HAS_SPECULAR) {
         return 0u;   // no specular or glass material in the table: every other surface is diffuse
     }
     const uint inst = tvVisInstance(v);

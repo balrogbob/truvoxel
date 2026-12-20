@@ -31,7 +31,10 @@ set(TV_SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/shaders_spv)
 function(tv_add_shaders)
     # HW_SOURCES (optional): each listed .comp also compiles with -DTV_HW_RT=1 to
     # ${TV_SHADER_OUT_DIR}/<stem>_hw.comp.spv (the M11 "hw" variant, see gpu/pipelines.hpp).
-    cmake_parse_arguments(TV "" "TARGET" "SOURCES;HW_SOURCES" ${ARGN})
+    # NOSPEC_SOURCES / NOSPEC_HW_SOURCES: each listed .comp also compiles with -DTV_NO_SPEC=1 to
+    # <stem>_nospec.comp.spv / (with -DTV_HW_RT=1) <stem>_hw_nospec.comp.spv, the M13b variant
+    # without specular and glass code (ComputePipelineDesc::specVariants).
+    cmake_parse_arguments(TV "" "TARGET" "SOURCES;HW_SOURCES;NOSPEC_SOURCES;NOSPEC_HW_SOURCES" ${ARGN})
     if(NOT TV_TARGET)
         message(FATAL_ERROR "tv_add_shaders: TARGET is required")
     endif()
@@ -88,6 +91,40 @@ function(tv_add_shaders)
             VERBATIM
         )
         list(APPEND outputs ${out})
+    endforeach()
+
+    # M13b "nospec" variants: -DTV_NO_SPEC=1 (and -DTV_HW_RT=1 for the hw ones).
+    foreach(kind IN ITEMS NOSPEC NOSPEC_HW)
+        foreach(src IN LISTS TV_${kind}_SOURCES)
+            get_filename_component(name ${src} NAME)
+            string(REGEX REPLACE "\\.comp$" "" stem ${name})
+            if(stem STREQUAL name)
+                message(FATAL_ERROR "tv_add_shaders: ${kind}_SOURCES entry '${src}' is not a .comp shader")
+            endif()
+            set(defs -DTV_NO_SPEC=1)
+            set(suffix _nospec)
+            if(kind STREQUAL "NOSPEC_HW")
+                set(defs -DTV_HW_RT=1 -DTV_NO_SPEC=1)
+                set(suffix _hw_nospec)
+            endif()
+            set(src_abs ${PROJECT_SOURCE_DIR}/${src})
+            set(out ${TV_SHADER_OUT_DIR}/${stem}${suffix}.comp.spv)
+            set(depfile ${CMAKE_BINARY_DIR}/shader_deps/${stem}${suffix}.comp.d)
+            add_custom_command(
+                OUTPUT ${out}
+                COMMAND ${CMAKE_COMMAND} -E make_directory ${TV_SHADER_OUT_DIR} ${CMAKE_BINARY_DIR}/shader_deps
+                COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+                        -I${PROJECT_SOURCE_DIR}/shaders
+                        ${defs}
+                        --depfile ${depfile}
+                        -o ${out} ${src_abs}
+                DEPENDS ${src_abs}
+                DEPFILE ${depfile}
+                COMMENT "Compiling shader ${src} (no specular variant${suffix})"
+                VERBATIM
+            )
+            list(APPEND outputs ${out})
+        endforeach()
     endforeach()
 
     # Per-consumer target: makes sure the runtime shader directory exists, then copies each

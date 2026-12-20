@@ -120,16 +120,27 @@ VkShaderModule makeModule(VkDevice device, const std::string& name,
     return loadShaderModule(device, name);
 }
 
+// True when the pipeline is built from the "nospec" module (ComputePipelineDesc::specVariants and
+// no specular material in the scene).
+bool usesNoSpecModule(const ComputePipelineDesc& desc)
+{
+    return desc.specVariants && (desc.specFlags & kSpecSpecular) == 0u;
+}
+
 // Name (without ".spv") of the module file of a compute pipeline: "<stem>.comp" for the plain
-// shader, "<stem>_<variant>.comp" for a variant (ComputePipelineDesc::variant).
+// shader, "<stem>_<variant>.comp" for a variant (ComputePipelineDesc::variant), with "_nospec"
+// appended to the variant when usesNoSpecModule ("<stem>_hw_nospec.comp", "<stem>_nospec.comp").
 std::string computeModuleName(const ComputePipelineDesc& desc)
 {
-    if (desc.variant.empty())
+    std::string variant = desc.variant;
+    if (usesNoSpecModule(desc))
+        variant += variant.empty() ? "nospec" : "_nospec";
+    if (variant.empty())
         return desc.shader;
     const size_t dot = desc.shader.rfind('.');
     if (dot == std::string::npos)
-        return desc.shader + "_" + desc.variant;
-    return desc.shader.substr(0, dot) + "_" + desc.variant + desc.shader.substr(dot);
+        return desc.shader + "_" + variant;
+    return desc.shader.substr(0, dot) + "_" + variant + desc.shader.substr(dot);
 }
 
 // Returns VK_NULL_HANDLE (after logging) on failure. `staged` is null outside hot reload.
@@ -152,6 +163,16 @@ VkPipeline buildCompute(const Context& context, const BindlessHeap& heap,
     info.stage.module = module;
     info.stage.pName = "main";
     info.layout = heap.pipelineLayout();
+    const VkBool32 specValues[2] = {(desc.specFlags & kSpecSpecular) != 0u ? VK_TRUE : VK_FALSE,
+                                    (desc.specFlags & kSpecGlass) != 0u ? VK_TRUE : VK_FALSE};
+    const VkSpecializationMapEntry specEntries[2] = {{0, 0, sizeof(VkBool32)},
+                                                     {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    VkSpecializationInfo specInfo{};
+    specInfo.mapEntryCount = 2;
+    specInfo.pMapEntries = specEntries;
+    specInfo.dataSize = sizeof specValues;
+    specInfo.pData = specValues;
+    info.stage.pSpecializationInfo = &specInfo;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     const VkResult result =
@@ -404,6 +425,7 @@ struct ShaderJob {
     std::filesystem::path spv;    // <shaderDirectory()>/<name>.spv (installed target)
     std::filesystem::path tmp;    // <spv>.tmp (compiler output)
     bool hwRt = false;            // compile with -DTV_HW_RT=1 (the "hw" variant)
+    bool noSpec = false;          // compile with -DTV_NO_SPEC=1 (the "nospec" variant)
 };
 
 // Adds the variant job of a compute pipeline (once per file name) so that hot reload rebuilds
@@ -411,7 +433,7 @@ struct ShaderJob {
 void addVariantJob(std::vector<ShaderJob>& jobs, const std::filesystem::path& sourceDir,
                    const ComputePipelineDesc& desc)
 {
-    if (desc.variant.empty())
+    if (desc.variant.empty() && !usesNoSpecModule(desc))
         return;
     const std::string name = computeModuleName(desc);
     for (const ShaderJob& job : jobs) {
@@ -424,6 +446,7 @@ void addVariantJob(std::vector<ShaderJob>& jobs, const std::filesystem::path& so
     job.spv = shaderDirectory() / (name + ".spv");
     job.tmp = std::filesystem::path(job.spv.string() + ".tmp");
     job.hwRt = desc.variant == "hw";
+    job.noSpec = usesNoSpecModule(desc);
     jobs.push_back(std::move(job));
 }
 
@@ -461,7 +484,8 @@ std::vector<ShaderJob> collectShaderJobs(const std::filesystem::path& sourceDir)
 bool compileShader(const std::string& glslang, const std::string& sourceDir, const ShaderJob& job,
                    std::string& output)
 {
-    const std::string defines = job.hwRt ? " -DTV_HW_RT=1" : "";
+    const std::string defines =
+        std::string(job.hwRt ? " -DTV_HW_RT=1" : "") + (job.noSpec ? " -DTV_NO_SPEC=1" : "");
     const std::string command = quoteArg(glslang) + " -V --target-env vulkan1.3 -I" +
                                 quoteArg(sourceDir) + defines + " -o " + quoteArg(job.tmp.string()) + " " +
                                 quoteArg(job.source.string()) + " 2>&1";
@@ -588,6 +612,26 @@ VkPipeline PipelineManager::get(PipelineHandle handle) const
 {
     TV_ASSERT(handle < m_entries.size(), "handle=%u count=%zu", handle, m_entries.size());
     return m_entries[handle]->pipeline;
+}
+
+void PipelineManager::setComputeSpecFlags(PipelineHandle handle, uint32_t specFlags,
+                                          DeletionQueue& deletions, uint64_t currentFrame)
+{
+    TV_ASSERT(handle < m_entries.size(), "handle=%u count=%zu", handle, m_entries.size());
+    Entry& entry = *m_entries[handle];
+    TV_ASSERT(entry.compute, "setComputeSpecFlags on graphics pipeline '%s'", entry.debugName.c_str());
+    if (entry.computeDesc.specFlags == specFlags)
+        return;
+    ComputePipelineDesc next = entry.computeDesc;
+    next.specFlags = specFlags;
+    const VkPipeline fresh = buildCompute(m_context, m_heap, next, entry.debugName.c_str(), nullptr);
+    if (fresh == VK_NULL_HANDLE) {
+        TV_LOG_ERROR("setComputeSpecFlags: keeping previous pipeline '%s'", entry.debugName.c_str());
+        return;
+    }
+    entry.computeDesc = std::move(next);
+    retirePipeline(m_context.device(), entry.pipeline, deletions, currentFrame);
+    entry.pipeline = fresh;
 }
 
 void PipelineManager::setColorFormats(PipelineHandle handle, const std::vector<VkFormat>& formats,
