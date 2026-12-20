@@ -135,6 +135,7 @@ bool sameResetKey(const FrameUniforms& a, const FrameUniforms& b) {
            a.sunCosAngle == b.sunCosAngle && a.skyZenith == b.skyZenith &&
            a.skyHorizon == b.skyHorizon && a.skyGround == b.skyGround &&
            a.maxBounces == b.maxBounces && a.seed == b.seed &&
+           a.restirCandidates == b.restirCandidates &&
            (a.lodNodes != 0) == (b.lodNodes != 0) &&
            (a.lodNodes == 0 || a.lodScale == b.lodScale) && a.lodMinCell == b.lodMinCell &&
            (a.hwCullMask != 0) == (b.hwCullMask != 0);
@@ -287,6 +288,35 @@ const char* beamModeName(BeamMode mode) {
     }
     return "?";
 }
+namespace {
+RestirMode g_restirMode = RestirMode::Off;
+uint32_t g_restirCandidates = 16;
+constexpr const char* kRestirResNames[3] = {"voxel_restir_0", "voxel_restir_1", "voxel_restir_2"};
+} // namespace
+
+void setRestirMode(RestirMode mode) { g_restirMode = mode; }
+RestirMode restirMode() { return g_restirMode; }
+const char* restirModeName(RestirMode mode) {
+    switch (mode) {
+        case RestirMode::Off: return "off";
+        case RestirMode::Ris: return "ris";
+        case RestirMode::Temporal: return "temporal";
+        case RestirMode::Full: return "full";
+    }
+    return "?";
+}
+bool parseRestirMode(const char* name, RestirMode& out) {
+    for (const RestirMode m : {RestirMode::Off, RestirMode::Ris, RestirMode::Temporal, RestirMode::Full}) {
+        if (std::string_view(name) == restirModeName(m)) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
+void setRestirCandidates(uint32_t candidates) { g_restirCandidates = std::clamp(candidates, 1u, 64u); }
+uint32_t restirCandidates() { return g_restirCandidates; }
+
 bool parseBeamMode(const char* name, BeamMode& out) {
     for (const BeamMode m : {BeamMode::Off, BeamMode::On, BeamMode::Check}) {
         if (std::string_view(name) == beamModeName(m)) {
@@ -496,6 +526,8 @@ VoxelRenderer::~VoxelRenderer() {
     destroyBuffer(m_context, m_allocator, m_cacheCounters);
     destroyBuffer(m_context, m_allocator, m_cacheVisible);
     destroyBuffer(m_context, m_allocator, m_cacheResults);
+    for (Buffer& b : m_restirRes) destroyBuffer(m_context, m_allocator, b);
+    destroyBuffer(m_context, m_allocator, m_restirDirect);
     for (uint32_t i = 0; i < 2; ++i) {
         destroyBuffer(m_context, m_allocator, m_cacheCarry[i]);
         destroyBuffer(m_context, m_allocator, m_history[i]);
@@ -708,6 +740,10 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     uniforms.seed = pt.seed;
     uniforms.lightCount = scene.lightCount();
     uniforms.lightTotalPower = scene.lightTotalPower();
+    // M14c: the candidates are only used by the path traced views, with lights and a ray budget.
+    uniforms.restirCandidates = (g_restirMode != RestirMode::Off && pathView && scene.lightCount() > 0 &&
+                                 pt.maxBounces > 0)
+                                    ? g_restirCandidates : 0u;
     // Level of detail (M7, voxel/lod.hpp): the same LodView for every traversal of the frame.
     // Truncated nodes (M12, lod.hpp "Truncation") need the LOD nodes and records bound even with
     // the distance LOD off; then lodScale stays 0 (no distance leaves).
@@ -931,6 +967,68 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
         m_accumKey = uniforms;
         m_accumGeneration = scene.generation();
         m_lastSettings = pt;
+    }
+
+    // ReSTIR DI (M14c): the reservoir buffers at the render size, which of them are this frame's
+    // work buffers, and whether the previous frame's final reservoirs may be reused (not after a
+    // reset, an edit, a change of the light list, mode or candidate count, or a frame that
+    // traced no sample).
+    const bool restirOn = pathView && trace && uniforms.restirCandidates != 0;
+    const RestirMode restirMd = restirOn ? g_restirMode : RestirMode::Off;
+    uint32_t restirA = 0;    // initial reservoirs (and the spatial output)
+    uint32_t restirB = 0;    // the temporal output
+    uint32_t restirPrev = 0; // the previous final reservoirs
+    bool restirHavePrev = false;
+    // Memory (16 B per reservoir, 16 B of direct light per pixel): `ris` keeps only this frame's initial
+    // reservoirs (one buffer, 32 B per pixel); temporal and full also need the previous final ones and a
+    // second work buffer (three, 64 B per pixel: 530 MB at 3840x2160). All are freed when the mode is off.
+    const uint32_t restirBuffers = restirMd == RestirMode::Ris ? 1u : 3u;
+    if (restirOn) {
+        if (!m_restirRes[0] || m_restirPixels != pixels || m_restirBuffers != restirBuffers) {
+            for (Buffer& b : m_restirRes) retirePersistent(b, m_context, m_allocator, m_deletions, m_frameNumber);
+            retirePersistent(m_restirDirect, m_context, m_allocator, m_deletions, m_frameNumber);
+            for (uint32_t i = 0; i < restirBuffers; ++i) {
+                m_restirRes[i] = createPersistent(m_context, m_allocator, pixels * sizeof(GpuReservoir),
+                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kRestirResNames[i]);
+            }
+            m_restirDirect = createPersistent(m_context, m_allocator, pixels * 4 * sizeof(float),
+                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "voxel_restir_direct");
+            m_restirPixels = pixels;
+            m_restirBuffers = restirBuffers;
+            m_restirFinal = 0;
+            m_restirPrevValid = false;
+        }
+        restirPrev = m_restirFinal;
+        restirA = restirBuffers == 1u ? 0u : (restirPrev + 1) % 3;
+        restirB = restirBuffers == 1u ? 0u : (restirPrev + 2) % 3;
+        restirHavePrev = (restirMd == RestirMode::Temporal || restirMd == RestirMode::Full) &&
+                         m_restirPrevValid && !reset && havePrev && !edited &&
+                         scene.lightsGeneration() == m_restirLightsGen &&
+                         m_restirLastMode == restirMd &&
+                         m_restirLastCandidates == uniforms.restirCandidates;
+        m_restirFinal = restirMd == RestirMode::Temporal ? restirB : restirA;
+        m_restirLastMode = restirMd;
+        m_restirLastCandidates = uniforms.restirCandidates;
+        m_restirLightsGen = scene.lightsGeneration();
+        m_restirPrevValid = true;
+        if (m_restir == kInvalidPipeline) {
+            ComputePipelineDesc desc;
+            desc.shader = "restir.comp";
+            desc.specVariants = true;
+            m_restir = m_pipelines.createCompute(desc);
+            if (m_hwScene) {
+                desc.variant = "hw";
+                m_restirHw = m_pipelines.createCompute(desc);
+            }
+        }
+    } else {
+        m_restirPrevValid = false;
+        if (g_restirMode == RestirMode::Off && m_restirRes[0]) {
+            for (Buffer& b : m_restirRes) retirePersistent(b, m_context, m_allocator, m_deletions, m_frameNumber);
+            retirePersistent(m_restirDirect, m_context, m_allocator, m_deletions, m_frameNumber);
+            m_restirPixels = 0;
+            m_restirBuffers = 0;
+        }
     }
 
     // Light cache state (M6): buffers at the current sizes, resets, and the eviction decision.
@@ -1192,7 +1290,8 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             useHw ? m_shadeHw : m_shade,
             useHw ? m_pathTraceHw : m_pathTrace,
             useHw ? m_cacheRefreshHw : m_cacheRefresh,
-            m_denoisePrep, m_atrous, m_remodulate, m_taa};
+            m_denoisePrep, m_atrous, m_remodulate, m_taa,
+            restirOn ? (useHw ? m_restirHw : m_restir) : m_taa};
         for (const PipelineHandle h : specialized)
             pipelines.setComputeSpecFlags(h, specFlags, m_deletions, m_frameNumber);
     }
@@ -1482,6 +1581,76 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             });
     }
 
+    // M14c ReSTIR passes (restir.comp stages, RestirPush): reservoirs and the direct light per pixel.
+    BufferHandle rsvH[3]{};
+    BufferHandle rsvDirect{};
+    if (restirOn) {
+        for (uint32_t k = 0; k < restirBuffers; ++k) {
+            rsvH[k] = graph.importBuffer(kRestirResNames[k], m_restirRes[k].handle, m_restirRes[k].size,
+                                         m_restirRes[k].address, Access::ComputeWrite, Access::ComputeWrite);
+        }
+        rsvDirect = graph.importBuffer("voxel_restir_direct", m_restirDirect.handle, m_restirDirect.size,
+                                       m_restirDirect.address, Access::ComputeWrite, Access::ComputeWrite);
+        struct Stage { uint32_t stage; uint32_t src; uint32_t dst; };
+        std::vector<Stage> stages;
+        stages.push_back({0u, 0u, restirA});
+        if (restirMd == RestirMode::Temporal) {
+            stages.push_back({1u, restirA, restirB});
+            stages.push_back({3u, restirB, 0u});
+        } else if (restirMd == RestirMode::Full) {
+            stages.push_back({1u, restirA, restirB});
+            stages.push_back({2u, restirB, restirA});
+            stages.push_back({3u, restirA, 0u});
+        } else {
+            stages.push_back({3u, restirA, 0u});
+        }
+        const PipelineHandle restirPipe = useHw ? m_restirHw : m_restir;
+        const uint32_t restirFlags = (restirHavePrev ? kRestirHavePrev : 0u) |
+                                     (sameCamera ? kRestirSameCamera : 0u);
+        const uint32_t restirM = uniforms.restirCandidates;
+        for (const Stage st : stages) {
+            graph.addPass(
+                "restir",
+                [&](PassBuilder& pass) {
+                    pass.use(visibility, Access::ComputeRead);
+                    if (st.stage == 1u) {
+                        pass.use(visHistR, Access::ComputeRead);
+                        pass.use(rsvH[restirPrev], Access::ComputeRead);
+                    }
+                    if (st.stage != 0u) pass.use(rsvH[st.src], Access::ComputeRead);
+                    if (st.stage != 3u) pass.use(rsvH[st.dst], Access::ComputeWrite);
+                    else pass.use(rsvDirect, Access::ComputeWrite);
+                },
+                [&heap, &pipelines, restirPipe, visibility, visHistR, rsvH, rsvDirect, st, frameAddr,
+                 prevAddr, nodesAddr, attrsAddr, materialsAddr, lightsAddr, rootLevel, restirFlags,
+                 sampleIndex, restirM, restirPrev, width, height](PassContext& ctx) {
+                    VkCommandBuffer cmd = ctx.cmd();
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(restirPipe));
+                    heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+                    RestirPush push{};
+                    push.frame = frameAddr;
+                    push.prevFrame = prevAddr;
+                    push.nodes = nodesAddr;
+                    push.attrs = attrsAddr;
+                    push.materials = materialsAddr;
+                    push.lights = lightsAddr;
+                    push.prevVisibility = ctx.address(visHistR);
+                    push.src = st.stage != 0u ? ctx.address(rsvH[st.src]) : 0;
+                    push.dst = st.stage != 3u ? ctx.address(rsvH[st.dst]) : 0;
+                    push.prev = st.stage == 1u ? ctx.address(rsvH[restirPrev]) : 0;
+                    push.direct = st.stage == 3u ? ctx.address(rsvDirect) : 0;
+                    push.visibility = ctx.storageIndex(visibility);
+                    push.rootLevel = rootLevel;
+                    push.flags = restirFlags;
+                    push.sampleIndex = sampleIndex;
+                    push.stage = st.stage;
+                    push.candidates = restirM;
+                    heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+                    vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+                });
+        }
+    }
+
     if (pathView) {
         const ImageHandle ptOut = directHdr ? hdr : ptRaw;
         graph.addPass(
@@ -1492,6 +1661,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 pass.use(histR, Access::ComputeRead);
                 pass.use(histW, Access::ComputeWrite);
                 pass.use(ptOut, Access::ComputeWrite);
+                if (restirOn) pass.use(rsvDirect, Access::ComputeRead);
                 if (cacheActive) {
                     pass.use(cEntries, Access::ComputeWrite);
                     pass.use(cLive, Access::ComputeWrite);
@@ -1501,7 +1671,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             },
             [&heap, &pipelines, pathTrace, visibility, visHistR, histR, histW, ptOut, frameAddr,
              prevAddr, nodesAddr, attrsAddr, materialsAddr, lightsAddr, rootLevel, flags,
-             sampleIndex, historyCap, width, height, cacheActive,
+             sampleIndex, historyCap, width, height, cacheActive, restirOn, rsvDirect,
              cacheParamsAddr](PassContext& ctx) {
                 VkCommandBuffer cmd = ctx.cmd();
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(pathTrace));
@@ -1524,6 +1694,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
                 push.sampleIndex = sampleIndex;
                 push.historyCap = historyCap;
                 push.cache = cacheActive ? cacheParamsAddr : 0;
+                push.restir = restirOn ? ctx.address(rsvDirect) : 0;
                 heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
                 vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);

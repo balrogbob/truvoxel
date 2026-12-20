@@ -159,6 +159,9 @@ struct CommitOptions {
     double settleSeconds = 0.0;      // settle window; 0 = rebuild at the next commit
     uint32_t settleMaxExtraEdits = 2;
     bool wait = false;               // drain: rebuild and integrate every dirty chunk now
+    uint32_t waitBatch = 0;          // M14d: with wait, submit at most this many jobs at a time and
+                                     // integrate them before the next batch (bounds the memory of a big
+                                     // settle: queued jobs and finished results); 0 = all at once
 };
 
 // A range of elements [first, first + count) of one flat array.
@@ -273,8 +276,21 @@ public:
                                       // any tier (border layers not counted; since construction)
         uint64_t contentVoxels = 0;   // solid voxels of the full content of every committed
                                       // chunk, whatever its tier (the world's size)
+        // M14d: GPU scene bytes of the committed chunks (nodes with their LOD, attributes, LOD
+        // records, each block at its arena size class, i.e. rounded up to a power of two; what the
+        // stream budget counts), in total and per tier (index = ChunkTier), and
+        // the arenas' reserved extent (high water: the used bytes plus the free blocks between).
+        uint64_t gpuBytes = 0;
+        uint64_t tierBytes[5] = {};
+        uint64_t reservedBytes = 0;
+        uint64_t capacityBytes = 0; // the flat arrays' allocated capacity (power-of-two spare included)
+        StreamBudgetReport budget; // the last report given to setBudgetReport
     };
     StreamStats streamStats() const; // O(1) (counters kept by commit)
+    // M14d: the GPU scene bytes of the committed chunk at chunkMin (0 if none, or empty); see StreamStats.
+    uint64_t chunkGpuBytes(ivec3 chunkMin) const;
+    // M14d: the stream policy's budget result, kept for streamStats() (the overlay and the benchmark).
+    void setBudgetReport(const StreamBudgetReport& report);
 
     bool dirty() const; // any chunk dirty, LOD-dirty, requested or in flight
     CommitResult commit(const CommitOptions& options = {});

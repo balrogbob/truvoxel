@@ -273,6 +273,18 @@ BeamMode beamMode();
 const char* beamModeName(BeamMode mode);
 bool parseBeamMode(const char* name, BeamMode& out); // "on", "off", "check"
 
+// M14c ReSTIR DI mode for emissive voxels (process-wide, set from --restir before the first frame;
+// docs/PLAN.md §4.4, src/render/pt_common.hpp "ReSTIR DI (M14c)"). Off (the default): the estimator
+// of M4-M13, bit-identical, no ReSTIR pass or pipeline exists. Ris: M initial candidates per pixel
+// (unbiased; the CPU reference has this mode). Temporal: plus reuse of the previous frame's reservoir.
+// Full: plus spatial reuse. The candidate count M (1..64, default 16) is --restir-m.
+void setRestirMode(RestirMode mode);
+RestirMode restirMode();
+const char* restirModeName(RestirMode mode);
+bool parseRestirMode(const char* name, RestirMode& out); // "off", "ris", "temporal", "full"
+void setRestirCandidates(uint32_t candidates);
+uint32_t restirCandidates();
+
 class VoxelRenderer {
 public:
     VoxelRenderer(const Context& context, DeviceAllocator& allocator, BindlessHeap& heap,
@@ -385,6 +397,18 @@ private:
     PipelineHandle m_shadeHw = kInvalidPipeline;
     PipelineHandle m_pathTraceHw = kInvalidPipeline;
     PipelineHandle m_cacheRefreshHw = kInvalidPipeline;
+    // M14c ReSTIR (created on first use, so a renderer with --restir off never builds them).
+    PipelineHandle m_restir = kInvalidPipeline;
+    PipelineHandle m_restirHw = kInvalidPipeline;
+    Buffer m_restirRes[3];         // GpuReservoir per pixel: the previous final, and two work buffers (ris: one)
+    Buffer m_restirDirect;         // vec4 per pixel: the resolve stage's output
+    uint64_t m_restirPixels = 0;
+    uint32_t m_restirBuffers = 0;  // reservoir buffers allocated: 1 for ris, 3 for temporal and full
+    uint32_t m_restirFinal = 0;    // index of the last frame's final reservoirs
+    bool m_restirPrevValid = false; // they are reusable (see addPasses)
+    uint64_t m_restirLightsGen = 0;
+    RestirMode m_restirLastMode = RestirMode::Off;
+    uint32_t m_restirLastCandidates = 0;
     std::unique_ptr<HwScene> m_hwScene; // null when the Context has no ray tracing
     bool m_warnedHwUnavailable = false;
     bool m_warnedHwDecompose = false; // the scene's tree cannot be decomposed (rootLevel < 2)

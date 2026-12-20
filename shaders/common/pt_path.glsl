@@ -43,6 +43,11 @@ struct TvPathScene {
     TvCacheParamsRef cache;
     uint rootLevel;
     TvLod lod;        // LOD state of this frame (tvLodFromFrame)
+#ifdef TV_PT_RESTIR
+    // M14c (pathtrace.comp only): rgb = the first surface's direct emissive light from restir.comp,
+    // w > 0.5: ReSTIR handles this pixel's first surface (pt_common.hpp, "ReSTIR DI (M14c)").
+    vec4 restir;
+#endif
 };
 
 // A sample with any non-finite or negative component is replaced by 0 (pt_common.hpp).
@@ -172,6 +177,10 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
     uint bounces = 0u;
     uint waterEvents = 0u;
     uint glassEvents = 0u;
+#ifdef TV_PT_RESTIR
+    bool restirNow = sc.restir.w > 0.5;   // the next diffuse / specular surface is the handled first one
+    bool rFirst = false;                  // the iteration's surface is that surface
+#endif
     while (true) {
 #ifndef TV_NO_SPEC
         if (TV_HAS_GLASS && pendingMarch) {
@@ -318,6 +327,10 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
         }
 #endif
         else {
+#ifdef TV_PT_RESTIR
+            rFirst = restirNow;
+            restirNow = false;
+#endif
             // Shading and geometric normals and the ray origin o (pt_common.hpp, M8): world
             // surfaces exactly as before; object surfaces in object space, then to world.
             if (!onObject) {
@@ -384,6 +397,11 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
             // Emissive-voxel next-event estimation (MIS, power heuristic). Its visibility trace is
             // a scene trace, so water (M10) or glass (M13b) between the surface and the light
             // blocks it.
+#ifdef TV_PT_RESTIR
+            if (rFirst) {
+                L += sc.restir.xyz;   // beta = 1 at the first surface
+            } else
+#endif
             if (f.lightCount > 0u) {
                 const uint j = tvAliasSelect(sc.lights, f.lightCount, u[2], u[3]);
                 const TvLight light = sc.lights.l[j];
@@ -521,7 +539,13 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
             if (tvLuminance(Le2) > 0.0 && -dot(wd, bh.worldNormal) > 0.0) {
                 L += beta * Le2;
             }
-        } else if (hit.level == 0u && !specular) {
+        }
+#ifdef TV_PT_RESTIR
+        else if (rFirst && hit.level == 0u && !specular) {
+            // M14c: the first bounce's light-voxel emission is ReSTIR's alone (weight 0).
+        }
+#endif
+        else if (hit.level == 0u && !specular) {
             // A voxel: light reached by the bounce ray, with MIS against the light-selection pdf.
             const float nF = float(tvFacingFaceCount(hit.voxel, o));
             const float cosLb = -dot(wd, vec3(hit.normal));
@@ -587,6 +611,9 @@ vec3 tvPathFromSurfaceAt(TvPathScene sc, uint cacheMode, uint inst0, vec3 L0, iv
         p = bh.localOrigin + bh.localDir * hit.t;
         water = hitWater;
         dIn = wd;
+#ifdef TV_PT_RESTIR
+        rFirst = false;
+#endif
     }
 
     return L;

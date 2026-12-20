@@ -59,7 +59,9 @@
 //            "unique_voxels": {"mean","median","max"}, "hit_pixels": {...}, "hit_fraction_median",
 //            "avg_steps": {"mean","median","max"}, "max_steps": max,
 //            "scene_mib": last, "alloc_reserved_mib": max, "alloc_used_mib": max,
-//            "stream": { "pending_max", "retained_mib_max", "generated" }   (streamed scenes)
+//            "stream": { "pending_max", "retained_mib_max", "generated", "gpu_budget_mib" (0 = none),
+//                        "budget_source" ("option" | "device-local" | "system-heap" | "none"), "device_heap_mib",
+//                        "budget_basis_mib" (how the default budget was chosen), "gpu_used_mib_max", "budget_limited_frames", "coarsened_max", "dropped_max" }   (streamed scenes)
 //         },
 //         "targets": [ { "name", "value", "limit", "op", "status": "PASS" | "FAIL" | "n/a", "note" } ],
 //         "edit": { "voxels_target": 10000, "trials": [ { "blocking", "radius", "voxels", "frame_applied",
@@ -125,6 +127,11 @@ struct FrameSample {
     uint32_t streamPending = 0;
     uint64_t streamRetainedBytes = 0;
     uint64_t streamGenerated = 0;
+    uint64_t streamGpuBytes = 0;    // M14d: World::StreamStats::gpuBytes (the committed chunks' GPU scene bytes)
+    uint64_t streamBudgetBytes = 0; // the stream budget (0 = none)
+    bool streamLimited = false;     // the budget was being enforced
+    uint32_t streamCoarsened = 0;   // chunks coarser than the distance policy wanted, for the budget
+    uint32_t streamDropped = 0;     // chunks dropped for the budget
 };
 
 // The state of one scenario's run. Created by runSuite, handed to the app's frame loop through `runOne`.
@@ -147,6 +154,18 @@ public:
     // the path's first camera. `sceneSize` in voxels; `ground` may be empty (then ground paths use `camera`).
     void begin(Camera& camera, uint32_t sceneSize, GroundFn ground);
     void setSceneInfo(const std::string& description, bool streamed, double gpuSceneMiB);
+    // M14d: how the stream budget was chosen: `source` is "option" (--stream-memory), "device-local" (35 % of the
+    // largest DEVICE_LOCAL heap), "system-heap" (25 % of the largest heap, integrated/CPU devices) or "none";
+    // `heapMiB` the heap the default was a fraction of (0 for option/none); `basisMiB` the device-local memory
+    // deducted from that share.
+    void setStreamBudgetInfo(const std::string& source, double heapMiB, double basisMiB) {
+        m_budgetSource = source;
+        m_budgetHeapMiB = heapMiB;
+        m_budgetBasisMiB = basisMiB;
+    }
+    const std::string& budgetSource() const { return m_budgetSource; }
+    double budgetHeapMiB() const { return m_budgetHeapMiB; }
+    double budgetBasisMiB() const { return m_budgetBasisMiB; }
 
     // --- Frame loop hooks (all in the app's frame order) -----------------------------------------------------
     // Frames to render (warm-up + measured + drain); 0 = until finished() (the edit scenario).
@@ -183,6 +202,9 @@ public:
 private:
     std::unique_ptr<Impl> m_impl;
     DeviceInfo m_device;
+    std::string m_budgetSource = "none";
+    double m_budgetHeapMiB = 0.0;
+    double m_budgetBasisMiB = 0.0;
     uint64_t m_frameLimit = 0;
     uint64_t m_nonFinite = 0;
     uint32_t m_validationErrors = 0;

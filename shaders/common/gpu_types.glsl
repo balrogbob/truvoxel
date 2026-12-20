@@ -86,7 +86,7 @@ struct TvFrameUniforms {
     int waterMinY;
     int waterMaxY;
     uint waterMaterial;    // 0 = none
-    uint waterPad;
+    uint restirCandidates; // M14c: ReSTIR DI candidates per pixel (0 = off)
     // Hardware ray tracing (M11; render/gpu_types.hpp has the rules). hwCullMask == 0: compute.
     uint64_t hwTlas;       // accelerationStructureEXT(hwTlas)
     uint64_t hwPrims;      // TvHwPrimRef: uvec2 per box (HwBox::pack)
@@ -235,6 +235,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TvTaaRef {
 const float kEditHistoryCap = 16.0;
 #define TV_PT_OBJECTS_MOVED 128u // M8: cap gathered history n to kObjectHistoryCap
 const float kObjectHistoryCap = 32.0;
+// M14c ReSTIR reservoir (GpuReservoir).
+struct TvReservoir {
+    uint light;
+    uint smp;
+    float W;
+    float M;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvReservoirRef {
+    TvReservoir r[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvRestirDirectRef {
+    vec4 v[];
+};
 #define TV_TAA_HAVE_PREV 1u
 
 // Light cache (M6; see gpu_types.hpp and render/light_cache.hpp).

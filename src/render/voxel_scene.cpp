@@ -214,6 +214,7 @@ void GpuVoxelScene::upload(const voxel::VoxelTree& tree,
     m_hasGlass = anyGlass(materials);
     m_hasSpecular = anySpecular(materials);
     ++m_generation;
+    ++m_lightsGeneration;
     m_rootLevel = tree.rootLevel();
     const voxel::TreeStats stats = tree.stats();
     m_voxelCount = stats.voxelCount;
@@ -266,6 +267,7 @@ void GpuVoxelScene::upload(const voxel::World& world,
     m_hasGlass = anyGlass(materials);
     m_hasSpecular = anySpecular(materials);
     ++m_generation;
+    ++m_lightsGeneration;
     m_rootLevel = world.rootLevel();
     m_voxelCount = world.voxelCount();
     m_nodeCount = nodes.size();
@@ -387,6 +389,7 @@ bool GpuVoxelScene::recordUpdate(const voxel::World& world, const voxel::CommitR
         // The previous light list may still be read by frames in flight.
         retireBuffers(m_context, m_allocator, deletions, lastUseFrame, {m_lights});
         m_lights = newLights;
+        ++m_lightsGeneration;
         m_lightCount = static_cast<uint32_t>(lights->lights.size());
         m_lightTotalPower = lights->totalPower;
     }

@@ -94,7 +94,8 @@ struct FrameUniforms {
     int32_t waterMaxY;     // (absolute; the slab is empty when waterMinY >= waterMaxY)
     uint32_t waterMaterial;// material id whose surfaces are water (WaterSurface::material, also
                            // used for any voxel of that material); 0 = none
-    uint32_t waterPad;
+    uint32_t restirCandidates; // M14c: ReSTIR DI initial candidates per pixel (0 = off; any mode but
+                               // off sets it, the CPU reference then uses its `ris` estimator)
     // Hardware ray tracing (M11, voxel/hw_boxes.hpp, render/hw_scene.hpp). hwCullMask == 0:
     // the compute backend (the BVH walk of the objects, tvTraceRay over the world). Otherwise
     // tvTraceScene / tvOccludedScene run a ray query on hwTlas with this cull mask (the
@@ -299,8 +300,11 @@ struct PathTracePush {
     uint32_t sampleIndex;  // traced frames since the last history reset (RNG stream index)
     float historyCap;      // >= 1
     uint64_t cache;        // GpuCacheParams* when kPtLightCache (render/light_cache.hpp)
+    uint64_t restir;       // M14c: vec4[width * height] of restir.comp's resolve stage (rgb: the
+                           // first surface's direct emissive light, w: 1 = ReSTIR handled the
+                           // pixel); 0 (not dereferenced) unless the restir mode is on
 };
-static_assert(sizeof(PathTracePush) == 104);
+static_assert(sizeof(PathTracePush) == 112);
 inline constexpr uint32_t kPtTraceSample = 1u;  // trace one sample per pixel and add it
 inline constexpr uint32_t kPtResetHistory = 2u; // ignore all previous history (n starts at 0)
 inline constexpr uint32_t kPtSameCamera = 4u;   // camera unchanged except jitter: no reprojection
@@ -318,6 +322,51 @@ inline constexpr float kEditHistoryCap = 16.0f;
 // cap every pixel's gathered history n to kObjectHistoryCap (after the kPtEdited cap).
 inline constexpr uint32_t kPtObjectsMoved = 128u;
 inline constexpr float kObjectHistoryCap = 32.0f;
+
+// --- ReSTIR DI for emissive voxels (M14c; rules in render/pt_common.hpp, "ReSTIR DI (M14c)") ---
+enum class RestirMode : uint8_t { Off, Ris, Temporal, Full };
+// One reservoir (per pixel, 16 bytes): the selected light sample y = (light, sample) and its
+// unbiased contribution weight W (0 = no usable sample) and confidence M (candidates it stands
+// for). `sample` = face | uq << 3 | vq << 17: face = 2 * axis + (normal > 0), uq and vq the two
+// in-face coordinates in 1/16384 steps taken at the cell centre (pt::kRestirUvSteps).
+struct GpuReservoir {
+    uint32_t light;   // index into the light list
+    uint32_t sample;
+    float W;
+    float M;
+};
+static_assert(sizeof(GpuReservoir) == 16);
+// Push constants of shaders/restir.comp (112 bytes). One shader, four stages (RestirPush::stage):
+//   0 initial  : M candidates, RIS (no shadow ray) -> reservoirs `dst`
+//   1 temporal : `src` + reprojected `prev` -> `dst`
+//   2 spatial  : neighbours' `src` -> `dst`
+//   3 resolve  : reservoir `src`: final shadow test, contribution -> `direct` (vec4: rgb, 1 when
+//                the pixel is handled by ReSTIR, else 0; written for every pixel)
+struct RestirPush {
+    uint64_t frame;
+    uint64_t prevFrame;
+    uint64_t nodes;
+    uint64_t attrs;
+    uint64_t materials;
+    uint64_t lights;
+    uint64_t prevVisibility;
+    uint64_t src;
+    uint64_t dst;
+    uint64_t prev;         // previous frame's final reservoirs (stage 1, kRestirHavePrev)
+    uint64_t direct;       // vec4[width * height]
+    uint32_t visibility;   // storage image index (read)
+    uint32_t rootLevel;
+    uint32_t flags;        // kRestir*
+    uint32_t sampleIndex;
+    uint32_t stage;
+    uint32_t candidates;   // M
+};
+static_assert(sizeof(RestirPush) == 112);
+inline constexpr uint32_t kRestirHavePrev = 1u;    // stage 1: `prev` holds the previous frame's final reservoirs
+inline constexpr uint32_t kRestirSameCamera = 2u;  // camera unchanged: temporal tap = same pixel
+inline constexpr uint32_t kRestirTemporalCap = 20; // prev M is capped at this x candidates
+inline constexpr uint32_t kRestirSpatialSamples = 4;
+inline constexpr uint32_t kRestirSpatialRadius = 16; // pixels, at most: clamp(height / 16, 2, 16)
 
 // Push constants of the denoiser passes (shaders/denoise_prep.comp, atrous.comp,
 // remodulate.comp; see render/denoise.hpp for what each computes). 48 bytes.

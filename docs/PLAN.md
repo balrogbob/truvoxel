@@ -256,8 +256,43 @@ Each node mask is a perfect "is anything here" mip. Used for:
 
 ### 4.4 Emissive voxels as a light structure
 Emissive voxels are collected per sector into a light list with a power-weighted alias
-table, enabling next-event estimation from millions of small emitters. Later: ReSTIR DI
-for many-light sampling using the same list.
+table, enabling next-event estimation from millions of small emitters.
+
+**ReSTIR DI (M14c).** `--restir off|ris|temporal|full` (`--restir-m N`, default 16 candidates;
+default `off`, bit-identical to the plain estimator and compiles nothing new into the hot
+pipelines). It replaces the emissive NEE at the *primary* surface of diffuse and rough
+(roughness >= 0.35) specular world hits; water, glass, objects, sharp specular, the sun and all
+later bounces keep the per-vertex NEE. M candidates come from the alias table (light by luminance
+power, face axis uniform 1/3 on the side facing the shading point, point uniform on the face),
+target p^ = luminance of the unshadowed f Le cos G, weighted reservoir sampling, and one
+visibility ray at the end (contribution = f Le cos G V W, W = wSum / (M p^)). Because the source
+density does not depend on the pixel, reservoirs can be reused exactly: `temporal` reprojects with
+the reproject.glsl rules (history M capped at 20x the current M; reset on edits, light-list
+changes, mode changes and history resets); `full` adds 4 spatial neighbours (disk radius
+clamp(h/16, 2, 16) px, same class / normal / distance within 10 %). Reuse uses the unbiased
+combination (Bitterli et al. Alg. 6, normaliser Z over the reservoirs whose pixel could have
+produced the sample, visibility excluded from p^). MIS with the first bounce: when ReSTIR handles
+a pixel, the emission found by the first bounce on a level-0 light voxel gets weight 0 (ReSTIR
+covers it); collapsed LOD cells, floor cells and objects keep today's rule. The light cache's
+refresh paths never use ReSTIR. Design notes: "ReSTIR DI (M14c)" in `src/render/pt_common.hpp`.
+Memory: a reservoir is 16 B. `ris` allocates one reservoir buffer plus the 16 B/px direct buffer
+(32 B/px: 265 MB at 3840x2160); `temporal` and `full` need the previous final reservoirs and two work
+buffers (3 x 16 B + 16 B = 64 B/px: 530 MB at 3840x2160, a large share of the 4 GB GTX 1650 minimum
+target, so pick `ris` or a lower render size there). The buffers are allocated on first use and freed
+when the mode is switched back to `off`. Packing the reservoir (e.g. M as 16 bit) was not done: the
+in-place temporal/spatial passes need the three buffers anyway.
+Measured on lavapipe (`--scene lamps`, 1024 emitters, 1 bounce, relative luminance RMSE of one
+frame's single sample against a 64 spp CPU reference). One sample's RMSE is heavy tailed, so it varies
+with the noise realization (the render size is the only knob; there is no seed option): the absolute
+off RMSE is 0.65-0.75 at 72x41..100x56 but 0.09-0.13 at 97x55, 104x58, 110x62, 120x68 (the cause of
+this two-level behaviour was not investigated: the ratios between the modes survive it). Ratios to off over
+nine sizes (72x41, 80x45, 90x51, 96x54, 97x55, 100x56, 104x58, 110x62, 120x68): ris 0.54-1.14 (median 0.66),
+temporal 0.37-0.49 (median 0.42), full 0.39-0.61 (median 0.45). At 96x54: off 0.66, ris 0.44, temporal
+0.29, full 0.34. `gpu_restir_variance` checks the median ratio over four sizes (96x54, 90x51, 97x55,
+104x58): ris <= 0.85, temporal and full <= 0.70 (measured medians 0.63, 0.45, 0.56), and that off
+is above 0.03 at every size; it takes about 90 s on lavapipe.
+Open item: pixels shown from the light cache (M6) still run the ReSTIR stages; the work is wasted
+there; the stages could skip them. Left as is.
 
 ---
 
@@ -319,6 +354,47 @@ the camera); edits elsewhere are dropped and counted. Not covered: emissive voxe
 coarse chunks leave the light list (they still glow when hit), voxel queries (physics,
 water ground) see coarse chunks as empty, and the top region is rebuilt whole whenever
 the set of resident chunks changes.
+
+GPU memory budget (M14d, `StreamBudget`, `StreamPolicy::update`, src/voxel/stream.hpp). The distance
+policy alone can want more than a card holds. `--stream-memory MiB` (0 = none) caps the bytes the committed
+chunks take in the GPU scene (`World::StreamStats::gpuBytes`: the nodes with their LOD data, attributes and
+LOD records of every committed chunk, each block counted at the size class the arena gave it, i.e. rounded
+up to a power of two, not its used elements; `reservedBytes` shows the arenas' extent and `capacityBytes`
+the flat arrays' allocated capacity). Not counted: the arrays' own spare capacity (`spareCapacity`: the
+high water plus headroom, rounded to a power of two, at most about 2.5 x the high water) and, while an
+array grows, the old buffer next to the new one; the default budget leaves that room (it is a fraction
+of the heap). Default budget (logged; `benchmark` JSON `stream.budget_source`): a discrete GPU 35 % of
+the largest DEVICE_LOCAL heap less the device-local memory the allocator has reserved at startup (the
+renderer's targets and pools; host-visible and staging blocks are not subtracted), at least 64 MiB;
+an integrated, CPU or virtual device (its DEVICE_LOCAL heap may be a small carve-out of the system
+memory) 25 % of the largest heap of any kind, the same deduction, at least 64 MiB. (`--stream-budget N`
+keeps its meaning: tier results per commit.) The policy projects the bytes of the tiers it wants (a
+resident chunk at its tier costs its committed bytes, any other tier the mean of that tier's committed
+chunks, with terrain defaults until four chunks of the tier exist) and, over the budget, coarsens the
+farthest chunks first: every chunk wanted finer than L2 goes to L2 farthest first until the projection is
+back under 0.9 x budget, then the same to L3, then L4, and last the farthest chunks are dropped.
+Chunks nearer than `floorNear` (the editing reach: 2 chunks) are never touched, so edits in Full chunks
+survive; when they alone fill the budget nothing else is dropped and the overlay shows OVER.
+Hysteresis: the limit starts when the projection passes the budget and ends only after 8 policy updates
+and when a conservative projection of the unconstrained wants (real committed bytes where known; for a
+chunk that changes tier its tier's mean, or its committed bytes scaled by the ratio of the tiers' means if
+that is more, so chunks heavier than the mean are not under-estimated) is back under 0.9 x budget; while
+it holds the chunks are re-chosen to the lower target on every run (a pure function of the camera and
+the sizes). A demotion that would not lower a chunk's projected bytes is skipped. The estimates settle over a few rounds as the
+tier means are measured (`--stream-wait` allows 4 x as many settle rounds with a budget); a settled
+world is checked against the budget (an error is logged if it is over). The overlay shows
+`stream memory: used of budget (reserved) limited/OVER coarsened dropped`, and the benchmark JSON's
+`stream` summary has `gpu_budget_mib`, `budget_source` (`option`, `device-local` or `system-heap`),
+`device_heap_mib` (the heap the default was a fraction of), `budget_basis_mib` (what was deducted),
+`gpu_used_mib_max`, `budget_limited_frames`, `coarsened_max`, `dropped_max`, so runs on different GPUs
+are comparable. `--stream-check` has no budget unless `--stream-memory` is given (a budget makes the
+streamed world differ from the resident one by design). Measured on the heightfield terrain (a 256^3 chunk at the default settings, counted at the size classes):
+Full ~2.5 MiB near the ground (41.8 MiB for 17 Full chunks in `gpu_stream_memory`), L2 ~43 KiB, L3 and L4 a few
+KiB (the defaults before four chunks of a tier are resident), so the budget binds on the Full zone (a small `--stream-bias` or a
+camera low over the ground), not on the far field. Tests: the policy on synthetic sizes (`StreamBudget*`
+unit tests) and `gpu_stream_memory(_hw)` (a 10 m terrain with 390 MiB wanted held under 64 MiB, `--verify`,
+validation clean). Not done: pool compaction (a chunk's block stays in its size class; the GPU buffers
+grow to the next power of two), device-local hardware-RT buffers and TLAS refit (the rest of M14d).
 
 ### 6.1 View-dependent LOD (M7)
 
@@ -528,6 +604,38 @@ levels above. It is on by default (full density is still generated wherever a ch
 i.e. near the camera); `--stream-exact` turns it off, and the stream and verify checks run
 exact. A tolerance check compares the coarse-generated image with the exact one.
 
+Terrain (M14d, `generateTerrainCoarse` in world/generators.cpp, `TerrainSource::generateCoarse`). The
+heightfield terrain computes its coarse tiers from the column heights, without a voxel: a column stores
+one y range [low, top], and the exact LOD collapse (recursive half-up majority over 2x2x2) of a block of
+columns at each halving is again a short list of y runs: at halving l, the parent block (2 x 2 child
+blocks) is solid at y cell j iff the overlaps of the four children's runs with [2j, 2j + 2) sum to at
+least 4, which only changes at the cells holding a run's first or last cell, so it is evaluated there and
+once between. 2f halvings give the coarse voxels' occupancy, equal to the exact path's collapse
+voxel for voxel (unit test: random heightfields, shells 0..6, watertight or not, unaligned regions, f =
+1..3, against a brute-force majority of the exact chunk). One chunk column (256 x 256 columns, every y) is
+computed at once and cached (256 MiB LRU of ~1 KiB / 4 KiB / 64 KiB per column at f = 3 / 2 / 1), so the
+y-chunks of a column, the tiers' border layers and the neighbours share one build; a chunk then slices
+the runs. Appearance: the records blend a cell's voxels by their empty faces, and a 3-voxel shell
+exposes top and bottom, so a coarse voxel of a single material (grass) was 5.3 mean levels off the exact
+image. The column product counts the exposed faces of every column by depth class (surface voxel, depth
+1-2, deeper; top, bottom and sides from the neighbours' ranges) per final block, and gives the block's
+coarse voxels the three materials in those proportions by a 2 x 2 ordered dither (each LOD group blends
+back to the mix); the normal is the mean of the block's column normals. `--coarse-check` on the terrain
+(`gpu_terrain_coarse_check`, `_hw`, `_far`): mean diff 1.44 (limit 3.0), 0.6 % of the pixels over 32
+(limit 3 %) at 2.56 m; 0.07-0.12 on the L3 views. Cost: every column of the world is evaluated once per tier
+(a column's heights are 6 octaves of noise, ~55 % of the time), so the settle is O(columns), not O(chunks):
+`--scene terrain --stream --scene-size 32768 --stream-wait` (82 m, default camera, 4 cores, lavapipe
+host) settles in 108 s (437 s before, 3 cores; 169 s with the per-chunk builds before the column cache;
+45555 chunks asked of the source, 5605 L4 chunks kept, 4.98 x 10^9 content voxels, 2.9 MiB of GPU scene);
+`--scene-size 65536` (the 160 m world of §1, now allowed for the terrain) settles in 476 s (184470 chunks
+asked, 16779 L4 chunks, 2.1 x 10^10 content voxels, 11.2 MiB of GPU scene of which the chunks 0.4 MiB,
+about 1.1 GB of RSS). The cost is ~12.6 ms of CPU per chunk column (half of it the 65536 heights), so a
+view that needs the whole world at L4 pays for every column of it; making the heights cheaper (they are
+evaluated exactly: the clamp in the noise has no smooth second-derivative bound for interpolating them)
+is the open item. Memory: the first version's cache entries kept the capacity of the 65536-column level
+vectors (3.5 GB peak at 16384, an OOM at 65536); entries are exact-size now (0.34 GB at 16384), and
+`CommitOptions::waitBatch` bounds the jobs queued by a wait commit (the app's settle submits 16384 at a time).
+
 ---
 
 ## 7. Milestones
@@ -557,8 +665,8 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction (split into M14a-d below; tuning decisions come from benchmark runs on the reference GPUs, which the cloud CI cannot do) | Meets all §1 targets on reference GPUs |
 | M14a | Benchmark suite (§8): `--benchmark NAME|all` runs fixed scenes along fixed camera paths with the full frame (path tracing at 1 spp, 2 bounces, denoiser, light cache) at a given render size, after the streaming settle; records per-frame CPU and GPU time per pass, unique voxels, steps per ray and memory; edit latency of a 10 k-voxel edit; writes a JSON result and a summary against the §1 targets; `tools/bench_compare.py` compares two results; a tiny CI run proves it works | Runs on lavapipe in CI; on the reference GPUs it produces the numbers M14b-d are judged by. Done: `--benchmark all` (terrain_large, models_400, unique_4m, materials, water, objects, edit), JSON `truvoxel-bench-1`, `tools/bench_compare.py`, CTests `gpu_benchmark_smoke` / `gpu_benchmark_compare*`; see §8 "Benchmark suite (M14a)" for the scenarios, the edit-latency definition and the 1440p / 4 M-voxel note |
 | M14b | Primary and traversal speed: beam pre-pass (one coarse ray per 8 x 8 tile gives a conservative start distance), traversal tuning options (workgroup shape, subgroup use, stack/descent variants) selectable for benchmarking | Primary hits unchanged (`--verify`, `--backend-check`); fewer steps per ray on the benchmark scenes; faster on the reference GPUs |
-| M14c | ReSTIR DI for emissive voxels (§4.4): reservoir resampling of the light list with temporal and spatial reuse, opt-in until benchmarked; the reference checks run with it off and an unbiased configuration converges to the reference | Lower variance per frame on many-light scenes at equal cost |
-| M14d | Memory and streaming budget: a GPU memory budget in the stream policy (coarsen the farthest chunks; the 4 GB GTX 1650 floor), node/attr pool compaction, device-local hardware-RT buffers and TLAS refit | The benchmark world fits the budget on a 4 GB card; fewer MiB per stored voxel; no image change |
+| M14c | ReSTIR DI for emissive voxels (§4.4): reservoir resampling of the light list with temporal and spatial reuse, opt-in until benchmarked; the reference checks run with it off and an unbiased configuration converges to the reference | Lower variance per frame on many-light scenes at equal cost Done: `--restir off|ris|temporal|full`, reservoirs in `shaders/restir.comp` (4 stages), CPU reference implements `ris` (separate RNG stream); `--scene lamps` (1024 emitters). Tests: `path_restir_ris_matches_off`, `gpu_restir_ris_*` (reference z-test, both backends), `gpu_restir_variance` (median over four render sizes of the single-sample RMSE ratio to off: ris <= 0.85, temporal/full <= 0.70), `gpu_restir_smoke_full*`. Opt-in pending benchmarks on the reference GPUs. |
+| M14d | Memory and streaming budget: a GPU memory budget in the stream policy (coarsen the farthest chunks; the 4 GB GTX 1650 floor), node/attr pool compaction, device-local hardware-RT buffers and TLAS refit | The benchmark world fits the budget on a 4 GB card; fewer MiB per stored voxel; no image change. First half done: terrain coarse generation (§6.5) and the stream memory budget (§6 "GPU memory budget"); pool compaction, device-local hardware-RT buffers and TLAS refit remain |
 
 Deferred tuning (after M9, folded into M14 unless needed earlier):
 - Moving objects (M8 part 2): per-slot world bounds on the GPU (cull like the CPU; exact
@@ -577,12 +685,12 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   are always coarse LOD leaves (they are walked and miss); choosing `auto` as the default once
   the benchmark shows the hw backend faster on real GPUs (done for NVIDIA RTX; Arc pending a
   benchmark on the A770M).
-- Streaming (M12): a GPU memory budget in the stream policy (coarsen the farthest chunks when
-  over it; the GTX 1650 4 GB is the minimum card); coarse-first refinement (an L4 pass over
-  the view before finer tiers, so the horizon fills in seconds); coarse tiers of heightfield
-  terrain computed from column heights without generating voxels (cell occupancy and visible
-  faces follow from the heights, keeping exactness); incremental top-region updates instead of
-  a whole rebuild when the resident set changes; sectors and a disk cache.
+- Streaming (M12): coarse-first refinement (an L4 pass over
+  the view before finer tiers, so the horizon fills in seconds); incremental top-region
+  updates instead of a whole rebuild when the resident set changes; sectors and a disk cache.
+  Done in M14d: the GPU memory budget in the stream policy (§6) and coarse tiers of heightfield
+  terrain computed from column heights without generating voxels (§6.5). Open from M14d: pool
+  compaction; a cheaper height evaluation for coarse tiers (the column heights are the cost).
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
   reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)
@@ -611,9 +719,9 @@ denoiser, TAA and light cache on, LOD on, vsync off, validation off (unless `--v
 scene is settled at the path's first camera before frame 0 (`--stream-wait`), then `--bench-warmup` frames (default 16)
 stand still, then `--bench-frames` (default 300) are measured, then a few frames drain (the GPU timestamps and stats of a
 frame resolve two frames later). The scenarios, in the order `all` runs them: `terrain_large` (streamed terrain of 32768
-voxels = 81.9 m, the largest `--scene-size` the app supports; the 160 m world of §1 needs the 65536 voxel tree of the
-whole domain, which `--scene-size` does not offer yet; a low flight over 41 m of it, so the streaming that follows the camera
-is measured too), `models_400` (the five Procibattle models at 400 voxels/m, streamed, the M13d/M13e timing scene),
+voxels = 81.9 m with `--bench-terrain-size 32768`; the default is 16384 = 41 m; since M14d `--scene-size` and
+`--bench-terrain-size` take up to 65536 = the 160 m world of §1, terrain only; a low flight over 41 m of it, so the streaming
+that follows the camera is measured too), `models_400` (the five Procibattle models at 400 voxels/m, streamed, the M13d/M13e timing scene),
 `unique_4m` (terrain at 2.5 mm seen from 1-2 m above the ground; default render size 3840x2160: with LOD on every hit
 cell is about a pixel wide, so the unique count is bounded by the hit pixels, and 4 M needs a render of more than 4 M pixels,
 1440p has 3.69 M; the target is evaluated for renders of >= 4 M pixels and reads "n/a" below), `materials` (the specular

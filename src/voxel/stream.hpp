@@ -27,9 +27,26 @@
 // asks; it is moved to a coarser tier (or Absent) only when the policy asks for it with d
 // shrunk by kStreamHysteresis (d / kStreamHysteresis still qualifies), so a camera hovering
 // at a threshold does not make a chunk flip every frame.
+//
+// GPU memory budget (M14d, StreamBudget). The distance policy alone can ask for more than a card
+// holds (the 160 m world on a 4 GB GTX 1650). With StreamBudget::bytes set, update() projects the
+// bytes of the chunks it wants resident (the committed bytes of a chunk at its committed tier; the
+// tier's mean, or the committed bytes scaled by the ratio of the tiers' means, for a chunk that
+// changes tier) and, when the projection exceeds the budget, coarsens the farthest chunks first:
+// every chunk wanted finer than L2 goes to L2 farthest first until the projection is back under
+// kStreamBudgetLow * budget, then the same for L3, then L4, and last the farthest chunks are
+// dropped (Absent). Chunks nearer than StreamSettings::floorNear are never touched (the editing
+// reach stays Full). Hysteresis: the limit starts when the projection exceeds the budget and
+// ends only after kStreamBudgetDwell updates and when a conservative projection of the unconstrained
+// wants (real committed bytes where known; for a chunk changing tier its tier's mean, or its committed
+// bytes scaled by the ratio of the tiers' means if that is more) is back under kStreamBudgetLow * budget;
+// while it holds, the chunks are re-chosen to that lower target every run (a pure function of the camera,
+// the sizes and the settings), so a hovering camera does not make chunks flip.
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "core/math.hpp"
@@ -41,6 +58,8 @@ enum class ChunkTier : uint8_t { Absent = 0, Full = 1, L2 = 2, L3 = 3, L4 = 4 };
 
 inline constexpr float kStreamSafety = 1.0f / 64.0f; // float rounding margin of the policy
 inline constexpr float kStreamHysteresis = 1.25f;
+inline constexpr double kStreamBudgetLow = 0.9; // the budget's hysteresis band (fraction of the budget)
+inline constexpr uint32_t kStreamBudgetDwell = 8; // policy updates a started limit lasts at least
 
 // Where streamed content comes from. Deterministic and thread-safe: World calls generate()
 // on its worker threads, concurrently.
@@ -100,6 +119,68 @@ struct StreamSettings {
     float floorNear = 0.0f;      // voxels: the tier floor applies only at d >= floorNear
 };
 
+// What the last update() did under a budget, as the overlay and the benchmark report it
+// (World::setBudgetReport / StreamStats::budget).
+struct StreamBudgetReport {
+    uint64_t bytes = 0;     // the budget; 0 = none
+    bool limited = false;   // being enforced
+    bool exceeded = false;  // over the budget with nothing left to coarsen
+    uint64_t wanted = 0;    // projected bytes of what the distance policy wanted
+    uint64_t projected = 0; // ... after the budget
+    uint32_t coarsened = 0; // chunks given a coarser tier than wanted
+    uint32_t dropped = 0;   // chunks dropped for the budget
+};
+
+// The GPU memory budget of StreamPolicy::update (see the top of this file). The caller fills the
+// inputs from the World and keeps the object between runs (`limited` is the hysteresis state).
+struct StreamBudget {
+    uint64_t bytes = 0; // budget for the chunks' GPU scene bytes; 0 = none
+    // Committed state of a chunk (the World's chunkTier / chunkGpuBytes).
+    std::function<ChunkTier(ivec3)> committedTier;
+    std::function<uint64_t(ivec3)> committedBytes;
+    // Committed totals per tier (index = ChunkTier): bytes and chunk counts, for the per-tier means
+    // that estimate a chunk at another tier (a tier with fewer than 4 chunks uses defaultTierBytes).
+    uint64_t tierBytes[5] = {};
+    uint32_t tierChunks[5] = {};
+    // Mean bytes of a chunk of each tier before there is a sample (Full, L2, L3, L4): what the heightfield
+    // terrain measures (M14d, a 256^3 chunk counted at its arena size classes: Full ~2.5 MiB near the
+    // ground, L2 ~45 KiB, L3 and L4 a few KiB).
+    uint64_t defaultTierBytes[5] = {0, uint64_t(2048) << 10, uint64_t(40) << 10, uint64_t(2) << 10, 1024};
+    // State and results of the last update().
+    bool limited = false;       // in/out: the budget is being enforced
+    uint32_t limitedRuns = 0;   // in/out: updates since the limit started (it ends after kStreamBudgetDwell)
+    uint64_t wanted = 0;        // out: projected bytes of the tiers the distance policy wanted
+    uint64_t projected = 0;     // out: projected bytes after the budget
+    uint32_t coarsened = 0;     // out: chunks given a coarser tier than wanted
+    uint32_t dropped = 0;       // out: chunks dropped (Absent) for the budget
+    bool exceeded = false;      // out: still over the budget (every unprotected chunk is at L4 or dropped)
+    bool exceededLogged = false; // caller's: exceeded was last reported (to log only the changes)
+    // The bytes each chunk had at each tier it was committed at (update() records them every run, keyed by the
+    // chunk's min corner): a chunk demoted for its size is then estimated at its real size at the finer tier,
+    // not by the tier's mean, which is how a heavy chunk used to flip between two tiers every run.
+    std::unordered_map<uint64_t, std::array<uint64_t, 5>> known;
+    static uint64_t chunkKey(ivec3 c) {
+        return (uint64_t(uint32_t(c.x >> 8) & 0x1FFFFFu) << 42) | (uint64_t(uint32_t(c.y >> 8) & 0x1FFFFFu) << 21) |
+               uint64_t(uint32_t(c.z >> 8) & 0x1FFFFFu);
+    }
+    // Mean bytes of a chunk of tier t (1..4).
+    double meanBytes(ChunkTier t) const;
+    StreamBudgetReport report() const { return {bytes, limited, exceeded, wanted, projected, coarsened, dropped}; }
+};
+
+// One chunk of StreamPolicy::applyBudget.
+struct StreamBudgetItem {
+    ivec3 chunkMin{};
+    float distance = 0.0f;
+    ChunkTier committed = ChunkTier::Absent; // committed tier
+    uint64_t committedBytes = 0;
+    // Bytes this chunk had when it was last committed at each tier (index = ChunkTier; 0 = never seen):
+    // the real size of a tier the chunk is not at now (StreamBudget::known, filled by update()).
+    uint64_t known[5] = {};
+    ChunkTier target = ChunkTier::Absent;    // in: wanted; out: after the budget
+    bool protectedNear = false;              // never coarsened (nearer than floorNear)
+};
+
 struct StreamRequest {
     ivec3 chunkMin{};
     ChunkTier tier = ChunkTier::Absent;
@@ -120,9 +201,14 @@ public:
     // viewDistance (+ hysteresis) are requested Absent as usual.
     // Cost: one contentRange per chunk column of the bounds (the source caches it), then one
     // desiredTier per visited chunk; callers run it when the camera has moved or tiers changed.
+    // `budget` (optional, M14d): enforced as described at the top; its inputs must be filled.
     static std::vector<StreamRequest> update(const ChunkSource& source, vec3 camera, float scale,
                                              const StreamSettings& s,
-                                             const std::function<ChunkTier(ivec3)>& current);
+                                             const std::function<ChunkTier(ivec3)>& current,
+                                             StreamBudget* budget = nullptr);
+    // The budget step of update() on its own (for tests): changes the `target`s of `items` so that the
+    // projection fits budget.bytes, updating budget.limited and the result fields.
+    static void applyBudget(std::vector<StreamBudgetItem>& items, StreamBudget& budget);
 };
 
 } // namespace tv::voxel

@@ -89,10 +89,115 @@ ChunkTier StreamPolicy::desiredTier(ivec3 chunkMin, vec3 camera, float scale, co
     return policyTier(effectiveDistance(chunkMin, camera, s.prefetch), scale, s);
 }
 
+double StreamBudget::meanBytes(ChunkTier t) const {
+    const size_t i = static_cast<size_t>(t);
+    if (i == 0 || i > 4)
+        return 0.0;
+    if (tierChunks[i] >= 4 && tierBytes[i] != 0)
+        return static_cast<double>(tierBytes[i]) / static_cast<double>(tierChunks[i]);
+    return static_cast<double>(defaultTierBytes[i]);
+}
+
+void StreamPolicy::applyBudget(std::vector<StreamBudgetItem>& items, StreamBudget& b) {
+    b.coarsened = 0;
+    b.dropped = 0;
+    b.exceeded = false;
+    // Projected bytes of an item at tier t: what it is when it stays; else the tier's mean, or, when its
+    // committed bytes are known, those bytes scaled by the ratio of the tiers' means if that is more (a chunk
+    // that is big at one tier is big at another; the mean alone under-estimates the heavy ones, so a chunk
+    // demoted for being heavy looked light at the finer tier, was promoted back, measured heavy again, ...).
+    const auto cost = [&](const StreamBudgetItem& it, ChunkTier t) -> double {
+        if (t == ChunkTier::Absent)
+            return 0.0;
+        if (it.committed == t)
+            return static_cast<double>(it.committedBytes);
+        if (it.known[static_cast<size_t>(t)] != 0) // the chunk's own size when it was last at tier t
+            return static_cast<double>(it.known[static_cast<size_t>(t)]);
+        double est = b.meanBytes(t);
+        if (it.committed != ChunkTier::Absent && it.committedBytes != 0) {
+            const double from = b.meanBytes(it.committed);
+            if (from > 0.0)
+                est = std::max(est, static_cast<double>(it.committedBytes) * est / from);
+        }
+        return est;
+    };
+    double total = 0.0;
+    for (const StreamBudgetItem& it : items)
+        total += cost(it, it.target);
+    b.wanted = static_cast<uint64_t>(total);
+    b.projected = b.wanted;
+    if (b.bytes == 0)
+        return;
+    const double high = static_cast<double>(b.bytes);
+    const double low = high * kStreamBudgetLow;
+    if (!b.limited) {
+        if (total <= high)
+            return;
+        b.limited = true;
+        b.limitedRuns = 0;
+    } else {
+        // Release only after a minimum dwell (policy updates) and when the conservative projection of what
+        // the distance policy wants is under the low mark.
+        ++b.limitedRuns;
+        if (b.limitedRuns >= kStreamBudgetDwell && total <= low) {
+            b.limited = false;
+            b.limitedRuns = 0;
+            return;
+        }
+    }
+    // Farthest first (ties: the earlier index, stable_sort keeps the iteration order).
+    std::vector<size_t> order(items.size());
+    for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t c) { return items[a].distance > items[c].distance; });
+    const auto demote = [&](ChunkTier stage) {
+        for (size_t i : order) {
+            if (total <= low)
+                return;
+            StreamBudgetItem& it = items[i];
+            if (it.protectedNear || it.target == ChunkTier::Absent || coarseness(it.target) >= coarseness(stage))
+                continue;
+            if (cost(it, stage) >= cost(it, it.target)) // would not reduce the total
+                continue;
+            total += cost(it, stage) - cost(it, it.target);
+            it.target = stage;
+            ++b.coarsened;
+        }
+    };
+    demote(ChunkTier::L2);
+    demote(ChunkTier::L3);
+    demote(ChunkTier::L4);
+    // Dropping chunks only helps while the protected ones leave room: when they alone fill the budget
+    // nothing else is dropped for it (the budget is then reported exceeded).
+    double protectedTotal = 0.0;
+    for (const StreamBudgetItem& it : items)
+        if (it.protectedNear)
+            protectedTotal += cost(it, it.target);
+    for (size_t i : order) {
+        if (protectedTotal >= low)
+            break;
+        if (total <= low)
+            break;
+        StreamBudgetItem& it = items[i];
+        if (it.protectedNear || it.target == ChunkTier::Absent)
+            continue;
+        total -= cost(it, it.target);
+        it.target = ChunkTier::Absent;
+        ++b.dropped;
+    }
+    b.exceeded = total > high;
+    b.projected = static_cast<uint64_t>(std::max(total, 0.0));
+}
+
 std::vector<StreamRequest> StreamPolicy::update(const ChunkSource& source, vec3 camera, float scale,
                                                 const StreamSettings& s,
-                                                const std::function<ChunkTier(ivec3)>& current) {
+                                                const std::function<ChunkTier(ivec3)>& current,
+                                                StreamBudget* budget) {
     std::vector<StreamRequest> requests;
+    std::vector<StreamBudgetItem> items;
+    std::vector<ChunkTier> currents; // parallel to items: the requested tier now
+    const bool budgeted = budget != nullptr && budget->bytes != 0;
     const ivec3 lo = source.boundsMin();
     const ivec3 hi = source.boundsMax();
     if (lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z)
@@ -140,10 +245,33 @@ std::vector<StreamRequest> StreamPolicy::update(const ChunkSource& source, vec3 
                             target = shrunk;
                     }
                 }
-                if (target != cur)
+                if (budgeted && target != ChunkTier::Absent) {
+                    StreamBudgetItem it;
+                    it.chunkMin = chunk;
+                    it.distance = d;
+                    it.committed = budget->committedTier(chunk);
+                    it.committedBytes = budget->committedBytes(chunk);
+                    const uint64_t key = StreamBudget::chunkKey(chunk);
+                    if (it.committed != ChunkTier::Absent && it.committedBytes != 0)
+                        budget->known[key][static_cast<size_t>(it.committed)] = it.committedBytes;
+                    const auto known = budget->known.find(key);
+                    if (known != budget->known.end())
+                        std::copy(known->second.begin(), known->second.end(), it.known);
+                    it.target = target;
+                    it.protectedNear = d < s.floorNear;
+                    items.push_back(it);
+                    currents.push_back(cur);
+                } else if (target != cur) {
                     requests.push_back(StreamRequest{chunk, target, d});
+                }
             }
         }
+    }
+    if (budgeted) {
+        applyBudget(items, *budget);
+        for (size_t i = 0; i < items.size(); ++i)
+            if (items[i].target != currents[i])
+                requests.push_back(StreamRequest{items[i].chunkMin, items[i].target, items[i].distance});
     }
 
     std::sort(requests.begin(), requests.end(), [](const StreamRequest& a, const StreamRequest& b) {

@@ -194,6 +194,9 @@ struct FrameRecord {
     uint32_t streamPending = 0;
     double streamRetainedMiB = 0.0;
     uint64_t streamGenerated = 0;
+    double streamGpuMiB = 0.0, streamBudgetMiB = 0.0;
+    bool streamLimited = false;
+    uint32_t streamCoarsened = 0, streamDropped = 0;
     bool hardware = false;
     bool recorded = false;
 };
@@ -233,6 +236,8 @@ struct Summary {
     uint32_t streamPendingMax = 0;
     double streamRetainedMiBMax = 0.0;
     uint64_t streamGenerated = 0;
+    double streamGpuMiBMax = 0.0, streamBudgetMiB = 0.0;
+    uint32_t streamLimitedFrames = 0, streamCoarsenedMax = 0, streamDroppedMax = 0;
     std::vector<Target> targets;
     double editFramesMax = 0.0, editMsMedian = 0.0;
 };
@@ -567,6 +572,11 @@ void Run::endFrame(const FrameSample& s) {
     r.streamPending = s.streamPending;
     r.streamRetainedMiB = static_cast<double>(s.streamRetainedBytes) / kMiB;
     r.streamGenerated = s.streamGenerated;
+    r.streamGpuMiB = static_cast<double>(s.streamGpuBytes) / kMiB;
+    r.streamBudgetMiB = static_cast<double>(s.streamBudgetBytes) / kMiB;
+    r.streamLimited = s.streamLimited;
+    r.streamCoarsened = s.streamCoarsened;
+    r.streamDropped = s.streamDropped;
     if (s.camera != nullptr) {
         r.cam[0] = s.camera->position.x;
         r.cam[1] = s.camera->position.y;
@@ -646,6 +656,11 @@ bool Run::finish(std::string& problem) {
         s.streamPendingMax = std::max(s.streamPendingMax, r.streamPending);
         s.streamRetainedMiBMax = std::max(s.streamRetainedMiBMax, r.streamRetainedMiB);
         s.streamGenerated = std::max(s.streamGenerated, r.streamGenerated);
+        s.streamGpuMiBMax = std::max(s.streamGpuMiBMax, r.streamGpuMiB);
+        s.streamBudgetMiB = r.streamBudgetMiB;
+        s.streamLimitedFrames += r.streamLimited ? 1u : 0u;
+        s.streamCoarsenedMax = std::max(s.streamCoarsenedMax, r.streamCoarsened);
+        s.streamDroppedMax = std::max(s.streamDroppedMax, r.streamDropped);
     }
     s.gpu = statOf(gpu);
     s.unique = statOf(unique);
@@ -900,6 +915,14 @@ static void writeScenario(JsonOut& j, Run& run, const AppOptions& opt, bool ok, 
         j.key("pending_max"); j.value(s.streamPendingMax);
         j.key("retained_mib_max"); j.value(s.streamRetainedMiBMax);
         j.key("generated"); j.value(s.streamGenerated);
+        j.key("gpu_budget_mib"); j.value(s.streamBudgetMiB);
+        j.key("budget_source"); j.value(run.budgetSource());
+        j.key("device_heap_mib"); j.value(run.budgetHeapMiB());
+        j.key("budget_basis_mib"); j.value(run.budgetBasisMiB());
+        j.key("gpu_used_mib_max"); j.value(s.streamGpuMiBMax);
+        j.key("budget_limited_frames"); j.value(s.streamLimitedFrames);
+        j.key("coarsened_max"); j.value(s.streamCoarsenedMax);
+        j.key("dropped_max"); j.value(s.streamDroppedMax);
         j.endObject();
     }
     j.endObject(); // summary

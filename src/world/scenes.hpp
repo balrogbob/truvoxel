@@ -24,8 +24,9 @@ enum class SceneKind : uint32_t {
     Furnace, // closed box, every wall albedo 0.5 and emission 1 (analytic path-tracer check)
     Lights,  // open court under sun and sky with emitters of very different power (M4 check)
     Occluder, // floor under a floating slab whose position is the variant (M6 shadow check)
+    Lamps,    // open court with size^2/16 scattered single-voxel emitters (M14c many-light check)
 };
-bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres", "box", "furnace", "lights", "occluder"
+bool parseSceneKind(const char* name, SceneKind& out); // "terrain", "blobs", "spheres", "box", "furnace", "lights", "occluder", "lamps"
 const char* sceneKindName(SceneKind kind);
 
 struct SceneInfo {
@@ -43,7 +44,7 @@ struct SceneInfo {
 
 // M12: the terrain scene of `size` as a streamed chunk source: its content is exactly what
 // buildScene(tree, Terrain, size) writes into a rootLevel-8 tree, with TerrainDesc::watertight
-// set to `watertight` (buildScene's terrain uses false). `size` 64..32768, multiple of 64
+// set to `watertight` (buildScene's terrain uses false). `size` 64..65536, multiple of 64
 // (beyond 16384 the tree is not built whole; only streamed). info receives the description
 // and default camera buildScene would give (buildSeconds 0).
 std::shared_ptr<voxel::ChunkSource> terrainSource(uint32_t size, bool watertight, SceneInfo* info = nullptr);
@@ -82,6 +83,13 @@ SceneInfo buildTerrain(voxel::VoxelTree& tree, uint32_t size, bool watertight);
 // shadows do not overlap for a sun within 30 degrees of the zenith in x). Default camera:
 // (centre x, floor top + 0.75 * size, 32768 - 0.45 * size), yaw 0, pitch -55 degrees (the
 // floor fills the view and both shadow positions are in it). Calls tree.compact().
+// Lamps: the Lights floor (x/z [32768 - size/2, 32768 + size/2), y [30000, 30002), kWhite, no stored
+// normals) with four kStone blocks (size/8 square, size/4 tall, at floor fractions (0.3, 0.3),
+// (0.7, 0.3), (0.3, 0.7), (0.7, 0.7)) and size^2/16 single-voxel emitters (1024 at size 128), each at
+// x, z uniform over the floor and y uniform in [floor top + 3, floor top + 3 + size/4), from a fixed
+// LCG (state = 12345; state = state * 1664525 + 1013904223 per number, number = state >> 8): kLamp for
+// every 8th, kLampBlue for the 4th of every 8, kLampDim for the others. Default camera as Lights.
+// Calls tree.compact().
 // `variant` is ignored by the other scenes.
 SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint32_t variant = 0);
 

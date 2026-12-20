@@ -86,6 +86,40 @@ private:
 // it; the output is the same with or without it.
 void generateTerrainWindow(voxel::VoxelTree& tree, const TerrainDesc& desc, ivec3 windowMin,
                            ivec3 windowMax, const TerrainHeights* heights = nullptr);
+// M14d: coarse generation of the terrain (docs/PLAN.md §6.5 "Coarse generation"). A coarse voxel
+// (4^levels voxels across) is solid iff the LOD collapse of its cube (lod.hpp: recursive half-up
+// majority over 2x2x2, 2 * levels times) is solid for the voxels generateTerrainWindow stores,
+// computed from the column heights alone: a column stores one y range, and the majority of a
+// block of columns at each halving is a short list of y runs (no voxel is enumerated). The
+// material is the terrain material of the face-weighted mix of the block's exposed voxel faces
+// (top, bottom and sides, as the LOD records blend them), spread over the block's coarse
+// voxels by a 2 x 2 ordered dither; the normal is the mean of the block's column normals.
+// One chunk column (256 x 256 columns, every y) is computed at once, so the y-chunks of a column
+// share it (TerrainSource caches it).
+struct YRun {
+    int32_t a;
+    int32_t b;
+};
+struct TerrainCoarseColumn {
+    uint32_t levels = 0;
+    int32_t blocks = 0;          // 256 >> (2 * levels) per axis; 0: empty
+    int32_t cellY0 = 0;          // the world coarse y (y / 4^levels) of run coordinate 0
+    std::vector<uint32_t> start; // blocks * blocks + 1 offsets into `runs`, block index z * blocks + x
+    std::vector<YRun> runs;      // solid y runs [a, b) in coarse cells relative to cellY0, per block
+    std::vector<uint16_t> material; // per block
+    std::vector<uint16_t> normal;   // per block (0: none)
+};
+// The chunk column with min corner (columnX, columnZ) (multiples of 256), desc.origin ignored.
+TerrainCoarseColumn buildTerrainCoarseColumn(const TerrainDesc& desc, int32_t columnX, int32_t columnZ,
+                                             uint32_t levels);
+// Writes the coarse voxels of the chunk with min corner chunkMin inside [localMin, localMax)
+// (coarse units, the ChunkSource::generateCoarse contract; chunk-local coordinates in `coarse`, a
+// VoxelTree of rootLevel kChunkLevel - levels) from the column product.
+void writeTerrainCoarse(voxel::VoxelTree& coarse, const TerrainCoarseColumn& column, ivec3 chunkMin,
+                        ivec3 localMin, ivec3 localMax);
+// Both steps for one chunk.
+void generateTerrainCoarse(voxel::VoxelTree& coarse, const TerrainDesc& desc, ivec3 chunkMin,
+                           uint32_t levels, ivec3 localMin, ivec3 localMax);
 // M12: true only if generateTerrainWindow(tree, desc, windowMin, windowMax, &field) would store no
 // voxel (a cheap bound on the heights of the window's columns; false when it cannot tell, e.g.
 // when the field does not cover the window). Lets the source skip the work of an empty chunk.

@@ -16,6 +16,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
+#define TV_PT_RESTIR 1   // M14c: the first surface may take restir.comp's direct emissive light
+
 #include "common/bindless.glsl"
 #include "common/gpu_types.glsl"
 #include "common/camera.glsl"
@@ -27,7 +29,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// Must match tv::PathTracePush in src/render/gpu_types.hpp (104 bytes, scalar layout).
+// Must match tv::PathTracePush in src/render/gpu_types.hpp (112 bytes, scalar layout).
 // The field is named outImage because `output` is a reserved word in GLSL.
 layout(push_constant, scalar) uniform PathTracePush {
     uint64_t frame;          // TvFrameUniforms* (this frame)
@@ -46,6 +48,7 @@ layout(push_constant, scalar) uniform PathTracePush {
     uint sampleIndex;        // RNG stream index
     float historyCap;        // >= 1
     uint64_t cache;          // TvCacheParams* when TV_PT_LIGHT_CACHE (render/light_cache.hpp)
+    uint64_t restir;         // M14c: vec4[] of restir.comp (0 = ReSTIR off)
 } pc;
 
 // Radiance of one path sample for the pixel whose first hit is `vis` (hit flag set or a miss),
@@ -306,7 +309,8 @@ void main() {
         TvPathScene sc = TvPathScene(f, TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
                                            TvMaterialRef(pc.materials),
                                            TvLodRecordRef(f.lodRecords), TvLightRef(pc.lights),
-                                           cp, pc.rootLevel, tvLodFromFrame(f));
+                                           cp, pc.rootLevel, tvLodFromFrame(f), vec4(0.0));
+        sc.restir = pc.restir != 0ul ? TvRestirDirectRef(pc.restir).v[i] : vec4(0.0);
         const vec3 Ls = tvSanitize(estimate(pixel, sc, dir0, vis, cacheMode));
         const float lum = tvLuminance(Ls);
         h.n = min(h.n + 1.0, pc.historyCap);

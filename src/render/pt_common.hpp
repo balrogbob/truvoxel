@@ -288,6 +288,93 @@
 //   Shaded view (shade.comp): class 2 and 3 opaque: diffuse shading of (1 - m) albedo (1 - Fv)
 //     plus Fv * sky(reflect(camera ray, n)); glass: as water with F = fresnelDielectric(cosi,
 //     1 / ior) and the glass albedo.
+//
+// ReSTIR DI (M14c, docs/PLAN.md §4.4). Optional (`--restir off|ris|temporal|full`, default off; with
+// off nothing below applies and the estimator above is bit-identical). It replaces the emissive
+// NEE of the FIRST surface of a path (the primary hit) by resampled importance sampling (RIS) over
+// the light list, with optional temporal and spatial reuse of reservoirs (GPU only). Everything
+// else is unchanged: the sun NEE, the bounce, and the per-vertex emissive NEE with MIS at every
+// later surface. The 9-number draws of the main stream are untouched (the first surface's l0..l4
+// are drawn and unused), so `off` and the main stream of the other modes do not move.
+//   Eligible first surface (restirEligible; ReSTIR then handles it, else the old rules apply to it
+//   unchanged): frame.restirCandidates M > 0, lightCount > 0, maxBounces >= 1, a world surface
+//   (instance 0; objects keep the old NEE), not water, not glass, and either diffuse or specular
+//   with roughness >= kGlossyRoughness (a sharper lobe is far better sampled by its bounce, so
+//   its MIS stays); a specular surface for which neither normal faces the viewer is not eligible
+//   (its path stops before any NEE, as before). LOD cells (e > 0) are eligible like voxels.
+//   Candidates (stream restirRng = rngForSample(px, py, sampleIndex, pcgHash(seed ^ kRestirSeedXor));
+//   the reuse stages use pcgHash(seed ^ kRestirSeedXor ^ stage)): for m in 0..M-1 draw
+//   6 numbers in this order, always all 6: l0 l1 (light select, alias) l2 (face) l3 l4 (point) s
+//   (selection). Light j = aliasSelect(l0, l1), v, Le as in the NEE. The point on the light is chosen
+//   so that the source density per unit area is the same at every pixel wherever the target is
+//   positive (the reuse below needs that): the face's axis a = min(uint(l2 * 3), 2) uniformly, its
+//   side the one facing o on that axis (n_a = -1 if o_a < v_a, +1 if o_a > v_a + 1; none, a dead
+//   candidate, when o lies within the voxel's slab on a); in-face coordinates u' = (floor(u * 16384)
+//   + 0.5) / 16384 for l3 and l4 (the sample is stored in 16 bytes, see GpuReservoir), the lower
+//   numbered in-face axis first, q_a = v_a + (n_a > 0), q_b = v_b + u'. So pdfArea = 1 / 3 for every
+//   facing face (not 1 / facing-face-count as sampleVoxelLight gives).
+//   The candidate is dead (w = 0, but it counts in M) if v lies inside the surface's own cell (x, s),
+//   or not (cosL > 0 and dot(l, ng) > 0 and cosS > 0) with the NEE's d, dist2, l,
+//   cosL = -dot(l, nl), cosS = dot(l, ns). Otherwise
+//     f = albedo / pi (diffuse) or specularEval(bsdf, ns, v, l); c = f * Le * (cosS * cosL / dist2)
+//     (the unshadowed contribution per unit light area), p^ = luminance(c) (the target),
+//     pSrc = luminance(Le) / lightTotalPower * pdfArea (the source density per unit area),
+//     w = p^ / pSrc; wSum += w; the candidate replaces the selection iff w > 0 and s * wSum < w.
+//   Reservoir: (selected light, sample, M, W) with W = wSum / (M * p^(selected)) (0 if nothing was
+//   selected). `ris` contribution of the pixel:
+//     V = 1 iff the shadow trace of the selected sample is visible by the emissive NEE's rule (the
+//     world hit of (o, q - o) with tMax 1 + 1e-3 is instance 0 and its cell (y, 1 << ey) contains v,
+//     ey = 0 or the detail floor is on; water and glass between block it); then
+//       L += c * W * V * waterTransmittance(o, l, |d|)        (beta = 1 at the first surface)
+//   which is an unbiased estimator of the first surface's direct emissive light: E[c W V] = integral
+//   of f Le cosS G V over the facing faces of the lights (RIS with target p^ > 0 wherever the
+//   contribution is > 0). It has weight 1 for every cell level: no MIS, the first bounce below
+//   gives the same light weight 0.
+//   MIS with the bounce (the consistent rule): when a pixel is handled by ReSTIR, the FIRST bounce
+//   (the bounce of the first surface) hit on a light voxel at level 0 (the branch "A voxel", instance
+//   0, not specular) adds NO emission (weight 0): ReSTIR alone counts the direct emissive light of
+//   the first surface. The collapsed-cell branches (e > 0 under the detail floor: weight 0 as before;
+//   e > 0 without the floor: weight 1 as before), an object's emission (weight 1), a hit after a
+//   water or glass event (weight 1) and the emission of every later bounce (MIS as before) keep
+//   their rules. This is exact whenever the candidate set reaches what the bounce reaches: every
+//   exposed emissive voxel is in the list, a bounce that hits a light voxel face has cosL > 0,
+//   dot(wi, ng) > 0 and cosS > 0, and the voxel's facing faces are exactly what the candidates cover;
+//   the only difference is the visibility rule at grazing edges, as in the NEE.
+//   Reuse (GPU only, `temporal`, `full`; the CPU reference has `ris`). Every reservoir holds the
+//   unshadowed target (no shadow ray before the end), so a reused sample is shadow-tested for the
+//   pixel it is used at, once (stage "resolve"), and visibility never biases the reuse. Each stage
+//   re-evaluates p^ at the current pixel for a reused sample (the same f, cosines and G as above, 0
+//   if the sample is not usable there). The merge is the unbiased ReSTIR DI rule (Bitterli et al.
+//   2020, Algorithm 6 without visibility): the pixel's reservoir and the others r_i (confidence M_i,
+//   capped as below) are merged by weighted reservoir sampling with weights p^_A(y_i) * W_i * M_i,
+//   with A the current pixel; for the selected sample y the normaliser is Z(y) = the sum of the M_i
+//   (the pixel's own included) over the reservoirs whose own pixel gives y a positive target
+//   (p^_i(y) > 0, evaluated at that pixel's surface, rebuilt from its visibility texel), and
+//   new W = (sum of the weights) / (Z * p^_A(y)), new M = min(sum of all M_i, 20 * M_current). The
+//   source density of a candidate is the same at every pixel wherever the target is positive
+//   (pdfArea = 1 / 3, above), which this rule needs for exactness. The remaining differences from
+//   `ris`: the reuse correlates the pixels' (and frames') samples, so the accumulated image has a
+//   higher variance than independent samples would and the tile z-test of --pt-reference (which assumes
+//   independence) can fail on it: with `full`, and also with `temporal` (measured: at 512 spp or fewer on
+//   `lights --detail 2`); the means agree (measured, docs/PLAN.md §4.4).
+//   Temporal: the previous frame's final reservoir of the tap that reprojection finds for this pixel
+//   (the same rules as reproject.glsl: the hit point projected with the previous camera, the nearest
+//   pixel (the same pixel when the camera did not move), tvTapAccepted: hit, world, equal surface
+//   class, the face and plane tests) is taken with M capped at 20 * M_current (kRestirTemporalCap).
+//   It is unused (stage skipped) after a reset: the history reset (scene, sun, sky, bounces, seed,
+//   size), a scene edit, a change of the light list (GpuVoxelScene::lightsGeneration, since a
+//   reservoir names a light by index), a mode or candidate-count change, or a frame without a sample.
+//   Spatial: kRestirSpatialSamples (4) neighbours at random offsets within a disk of
+//   radius clamp(height / 16, 2, 16) px (kRestirSpatialRadius at most; the light density a pixel sees
+//   changes with the distance in the world, so a small image gets a small disk) that pass the
+//   surface test (a hit on the world, equal surface class, equal face normal, hit distances within
+//   10 %) join the pixel's reservoir (in `full`, the neighbours' temporal outputs) by the same rule.
+//   Light cache: the cache refresh paths (cache_refresh.comp) never use ReSTIR (they start at faces,
+//   not pixels, with tvPathFromSurface); a pixel shown from the cache returns before its
+//   path is traced and is not shaded by ReSTIR (its reservoir is computed and unused). A pixel that
+//   traces its own path with cache lookups ends bounces at converged entries as before; the first
+//   bounce's emission weight 0 does not affect cache entries (they hold reflected light, the
+//   emission of a hit is added before the lookup).
 #include <cstdint>
 
 #include "core/math.hpp"
@@ -306,6 +393,10 @@ inline constexpr float kEdgeInset = 1.0f / 128.0f;
 inline constexpr uint32_t kRandomsPerBounce = 9;
 // M10: water events per path are capped at this (not counted as bounces). = TV_WATER_EVENT_CAP.
 inline constexpr uint32_t kWaterEventCap = 2;
+// M14c ReSTIR DI (rules at the top of this file; GLSL: shaders/common/restir.glsl).
+inline constexpr uint32_t kRestirUvSteps = 16384;       // the in-face coordinates of a sample
+inline constexpr uint32_t kRestirSeedXor = 0xA5F00D00u; // seed ^ this: the ReSTIR random stream
+inline constexpr uint32_t kRestirRandoms = 6;           // numbers drawn per candidate
 
 // PCG-RXS-M-XS 32-bit hash:
 //   state = v * 747796405u + 2891336453u

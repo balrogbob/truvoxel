@@ -129,6 +129,109 @@ voxel::SceneHit glassShadowWalk(voxel::TreeView tree, const FrameUniforms& frame
     return hit;
 }
 
+
+// ---- ReSTIR DI (M14c, pt_common.hpp "ReSTIR DI (M14c)"): the `ris` estimator of the first surface ----
+
+// The first surface of a path as the emissive NEE sees it.
+struct RestirSurface {
+    vec3 o{};      // ray origin
+    vec3 ns{};     // shading normal (for a specular surface: the n of the BSDF)
+    vec3 ng{};     // face normal (world)
+    vec3 v{};      // direction to the viewer (specular only)
+    vec3 albedo{};
+    bool spec = false;
+    pt::Bsdf bsdf;
+    ivec3 x{};     // the cell's min corner
+    int32_t s = 1; // its size
+};
+
+// u quantized to the middle of one of kRestirUvSteps steps (the reservoir stores a sample in 16 bytes).
+float restirQuantize(float u) {
+    const uint32_t k = std::min(uint32_t(u * float(pt::kRestirUvSteps)), pt::kRestirUvSteps - 1u);
+    return (float(k) + 0.5f) / float(pt::kRestirUvSteps);
+}
+
+// Direct emissive light of the first surface by RIS over `frame.restirCandidates` candidates and one
+// shadow ray (the unbiased `ris` mode). Returns the radiance added to L (beta = 1).
+vec3 restirDirect(voxel::TreeView tree, std::span<const GpuMaterial, kMaxMaterials> materials,
+                  const LightList& lights, const FrameUniforms& frame, uint32_t px, uint32_t py,
+                  uint32_t sampleIndex, const voxel::LodView& view,
+                  std::span<const voxel::ObjectSlot> objects, const voxel::WaterSurface* water,
+                  const RestirSurface& rs) {
+    const uint32_t lightCount = uint32_t(lights.lights.size());
+    pt::Rng rng = pt::rngForSample(px, py, sampleIndex, pt::pcgHash(frame.seed ^ pt::kRestirSeedXor));
+    float wSum = 0.0f;
+    float selP = 0.0f;
+    vec3 selC{};
+    vec3 selD{};
+    float selDist2 = 0.0f;
+    ivec3 selV{};
+    for (uint32_t m = 0; m < frame.restirCandidates; ++m) {
+        const float l0 = pt::rngNext(rng);
+        const float l1 = pt::rngNext(rng);
+        const float l2 = pt::rngNext(rng);
+        const float l3 = pt::rngNext(rng);
+        const float l4 = pt::rngNext(rng);
+        const float us = pt::rngNext(rng);
+        const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
+        const GpuLight& light = lights.lights[j];
+        const ivec3 v3 = pt::lightVoxel(light);
+        const vec3 Le = materials[pt::lightMaterial(light)].emission;
+        if (insideCell(rs.x, rs.s, v3))
+            continue;
+        // The face: an axis uniformly (1/3), the side of the voxel that faces o on that axis (none
+        // when o lies within the voxel's slab on it: dead). The source density per unit area is
+        // thus 1/3 wherever the target is positive, independent of the pixel (pt_common.hpp).
+        const int axis = int(std::min(uint32_t(l2 * 3.0f), 2u));
+        ivec3 nlI{};
+        if (rs.o[axis] < float(v3[axis]))
+            nlI[axis] = -1;
+        else if (rs.o[axis] > float(v3[axis] + 1))
+            nlI[axis] = 1;
+        else
+            continue;
+        const float uvs[2] = {restirQuantize(l3), restirQuantize(l4)};
+        vec3 q{};
+        for (int a = 0, next = 0; a < 3; ++a)
+            q[a] = nlI[a] != 0 ? float(v3[a] + (nlI[a] > 0 ? 1 : 0)) : float(v3[a]) + uvs[next++];
+        const float pdfArea = 1.0f / 3.0f;
+        const vec3 d = q - rs.o;
+        const float dist2 = dot(d, d);
+        const vec3 l = d / std::sqrt(dist2);
+        const float cosL = -dot(l, vec3(nlI));
+        const float cosS = dot(l, rs.ns);
+        if (!(cosL > 0.0f && dot(l, rs.ng) > 0.0f && cosS > 0.0f))
+            continue;
+        const vec3 f = rs.spec ? pt::specularEval(rs.bsdf, rs.ns, rs.v, l) : rs.albedo / pt::kPi;
+        const vec3 c = f * Le * (cosS * cosL / dist2);
+        const float phat = pt::luminance(c);
+        const float pSrc = pt::luminance(Le) / lights.totalPower * pdfArea;
+        const float w = phat / pSrc;
+        if (!(w > 0.0f))
+            continue;
+        wSum += w;
+        if (us * wSum < w) {
+            selP = phat;
+            selC = c;
+            selD = d;
+            selDist2 = dist2;
+            selV = v3;
+        }
+    }
+    if (!(selP > 0.0f))
+        return vec3{};
+    const float W = wSum / (float(frame.restirCandidates) * selP);
+    const voxel::SceneHit toLight = sceneTrace(tree, view, objects, water, {rs.o, selD}, kLightRayTMax);
+    const bool floorOn = view.minCell > 1;
+    if (!(toLight.instance == 0 && toLight.hit.hit && (toLight.hit.lodLevel == 0 || floorOn) &&
+          insideCell(toLight.hit.voxel, int32_t(1) << toLight.hit.lodLevel, selV)))
+        return vec3{};
+    vec3 L = selC * W;
+    if (water != nullptr && !water->empty())
+        L = L * pt::waterTransmit(water, rs.o, selD / std::sqrt(selDist2), std::sqrt(selDist2));
+    return L;
+}
+
 // One sample following pt_common.hpp step by step. Not sanitized (see tracePathSample).
 vec3 traceUnchecked(voxel::TreeView tree,
                     std::span<const GpuMaterial, kMaxMaterials> materials,
@@ -166,6 +269,10 @@ vec3 traceUnchecked(voxel::TreeView tree,
     uint32_t bounces = 0;
     uint32_t waterEvents = 0;
     uint32_t glassEvents = 0;
+    // M14c: the first surface was handled by ReSTIR (its emissive NEE is the resampled one and the
+    // first bounce's light-voxel emission has weight 0, pt_common.hpp "ReSTIR DI (M14c)").
+    bool restirFirst = false;
+    bool firstSurface = true;
     // M13b glass state: `exiting` is set after an entering refraction (the march result and
     // direction are in gr / gd, the glass's ior in glassIor). `chain`: every event since the
     // primary hit was a water or glass event (the sun disk is then seen, pt_common.hpp).
@@ -208,6 +315,8 @@ vec3 traceUnchecked(voxel::TreeView tree,
         const float l4 = pt::rngNext(rng);
         const float b0 = pt::rngNext(rng);
         const float b1 = pt::rngNext(rng);
+        const bool isFirst = firstSurface; // M14c: only the first iteration is the primary hit's
+        firstSurface = false;
 
         // Surface frame: world surfaces exactly as M7; an object surface's normals and origin
         // are transformed from its local space (pt_common.hpp).
@@ -342,8 +451,25 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 }
             }
 
+            // M14c: an eligible first surface takes the resampled emissive NEE instead of the next block.
+            if (isFirst && frame.restirCandidates > 0 && lightCount > 0 && instance == 0 &&
+                (!spec || bsdf.roughness >= pt::kGlossyRoughness)) {
+                RestirSurface rs;
+                rs.o = o;
+                rs.ns = ns;
+                rs.ng = ngf;
+                rs.v = v;
+                rs.albedo = albedo;
+                rs.spec = spec;
+                rs.bsdf = bsdf;
+                rs.x = x;
+                rs.s = s;
+                restirFirst = true;
+                L = L + restirDirect(tree, materials, lights, frame, px, py, sampleIndex, view,
+                                     objects, water, rs);
+            }
             // Emissive NEE with power-heuristic MIS against the bounce strategy.
-            if (lightCount > 0) {
+            if (lightCount > 0 && !restirFirst) {
                 const uint32_t j = pt::aliasSelect(lights.lights.data(), lightCount, l0, l1);
                 const GpuLight& light = lights.lights[j];
                 const ivec3 v3 = pt::lightVoxel(light);
@@ -480,6 +606,8 @@ vec3 traceUnchecked(voxel::TreeView tree,
             // An object: objects are never in the light list, so the bounce gets weight 1.
             if (lumLe > 0.0f && -dot(wd, ny) > 0.0f)
                 L = L + beta * Le2;
+        } else if (hit.lodLevel == 0 && !specular && restirFirst) {
+            // M14c: the first bounce's light-voxel emission is ReSTIR's alone (weight 0).
         } else if (hit.lodLevel == 0 && !specular) {
             // A voxel: add its emission with MIS against light sampling.
             const uint32_t nF = pt::facingFaceCount(hit.voxel, o);
@@ -499,6 +627,7 @@ vec3 traceUnchecked(voxel::TreeView tree,
                 L = L + beta * Le2;
         }
 
+        restirFirst = false;
         x = hit.voxel;
         e = hit.lodLevel;
         ng = hit.normal;

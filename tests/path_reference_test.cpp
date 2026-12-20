@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #include "core/math.hpp"
 #include "render/camera.hpp"
@@ -16,6 +17,7 @@
 #include "render/pt_common.hpp"
 #include "render/pt_compare.hpp"
 #include "test.hpp"
+#include "voxel/lod.hpp"
 #include "voxel/raycast.hpp"
 #include "voxel/tree.hpp"
 #include "material_table.hpp"
@@ -396,6 +398,107 @@ TV_TEST(path_determinism) {
         }
     }
     TV_CHECK(same);
+}
+
+// (d2) ReSTIR DI `ris` (M14c): restirCandidates = 0 is the old estimator (bit-identical to a
+// frame that never set it); 16 candidates converge to the same image as plain NEE.
+TV_TEST(path_restir_ris_matches_off) {
+    LampScene scene;
+    buildLampScene(scene, 24, 16, 3);
+    scene.frame.restirCandidates = 0;
+    const PtImage off1 =
+        tv::renderReference(scene.tree, scene.materials, scene.lights, scene.frame, 4, 1);
+    const PtImage off2 =
+        tv::renderReference(scene.tree, scene.materials, scene.lights, scene.frame, 4, 2);
+    TV_CHECK(off1.mean == off2.mean);
+
+    scene.frame.restirCandidates = 16;
+    const PtImage ris =
+        tv::renderReference(scene.tree, scene.materials, scene.lights, scene.frame, 4, 1);
+    TV_CHECK(ris.mean != off1.mean); // the new estimator really runs
+
+    scene.frame.restirCandidates = 0;
+    const PtImage offLong =
+        tv::renderReference(scene.tree, scene.materials, scene.lights, scene.frame, 192, 0);
+    scene.frame.restirCandidates = 16;
+    const PtImage risLong =
+        tv::renderReference(scene.tree, scene.materials, scene.lights, scene.frame, 192, 0);
+    const PtCompareResult result = tv::comparePtImages(offLong, risLong);
+    std::printf("    ris vs off: imageRelDiff %.4f %.4f %.4f\n", result.imageRelDiff[0],
+                result.imageRelDiff[1], result.imageRelDiff[2]);
+    for (int c = 0; c < 3; ++c)
+        TV_CHECK(result.imageRelDiff[c] < 0.01);
+    for (const vec3& v : risLong.mean)
+        TV_CHECK(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z));
+}
+
+// The harder equivalence scene: coloured emitters, adjacent lamps (one on the floor, one in a wall
+// plane, a lamp touching a pillar, a 2x2 ceiling lamp), a rough-metal patch (roughness 0.5), a glossy
+// dielectric (roughness 0.4) and collapsed (LOD) cells. ris must stay unbiased there, not only on
+// one diffuse lamp.
+constexpr uint32_t kHardSpp = 512;
+constexpr double kHardLimit = 0.01;
+
+TV_TEST(path_restir_ris_matches_off_hard_scene) {
+    constexpr int32_t kSize = 64;
+    Materials materials{};
+    materials[1] = material(vec3(0.6f, 0.5f, 0.4f), vec3(0.0f));
+    materials[2] = material(vec3(0.5f), vec3(3.0f, 0.8f, 0.2f));
+    materials[3] = material(vec3(0.5f), vec3(0.2f, 1.0f, 4.0f));
+    materials[4] = material(vec3(0.9f, 0.8f, 0.6f), vec3(0.0f));
+    materials[4].roughness = 0.5f;
+    materials[4].metallic = 1.0f;
+    materials[5] = material(vec3(0.8f, 0.1f, 0.1f), vec3(0.0f));
+    materials[5].roughness = 0.4f;
+    materials[6] = material(vec3(0.7f), vec3(0.0f));
+    VoxelTree tree{4};
+    buildHollowBox(tree, kSize, 6, 6);
+    tree.fillBox({0, 0, 0}, {kSize, 1, kSize}, attr(1));
+    tree.fillBox({10, 1, 10}, {30, 2, 30}, attr(4));   // rough metal patch
+    tree.fillBox({30, 1, 10}, {50, 2, 30}, attr(5));   // glossy dielectric
+    tree.fillBox({20, 1, 31}, {21, 2, 32}, attr(2));   // lamp on the floor
+    tree.fillBox({21, 1, 31}, {22, 2, 32}, attr(3));   // its neighbour
+    tree.fillBox({40, 3, 40}, {41, 4, 41}, attr(3));   // floating lamp
+    tree.fillBox({1, 10, 20}, {2, 11, 21}, attr(2));   // lamp in a wall plane
+    tree.fillBox({32, kSize - 2, 32}, {34, kSize - 1, 34}, attr(2)); // 2x2 ceiling lamp
+    tree.fillBox({44, 1, 44}, {46, 6, 46}, attr(6));   // pillar
+    tree.fillBox({46, 2, 44}, {47, 3, 45}, attr(3));   // lamp attached to the pillar
+    const LightList lights = tv::buildLightList(tree, materials);
+
+    const Camera camera = makeCamera({32.0f, 12.0f, 4.0f}, 0.0f, -0.45f);
+    FrameUniforms frame = makeFrame(camera, 32, 24, 2);
+    attachLights(frame, lights);
+    frame.seed = 5;
+
+    std::vector<tv::voxel::LodMaterial> lodMaterials(materials.size());
+    for (size_t i = 0; i < materials.size(); ++i) {
+        lodMaterials[i].albedo = materials[i].albedo;
+        lodMaterials[i].emission = materials[i].emission;
+    }
+    const tv::voxel::LodData lod = tv::voxel::buildLod(tree, lodMaterials);
+    frame.lodScale = tv::voxel::lodScale(0.5f, frame.tanHalfFovY, 24);
+    frame.lodMinCell = 0;
+
+    frame.restirCandidates = 0;
+    const PtImage off =
+        tv::renderReference(tree, materials, lights, frame, kHardSpp, 0, &lod);
+    frame.restirCandidates = 16;
+    const PtImage ris =
+        tv::renderReference(tree, materials, lights, frame, kHardSpp, 0, &lod);
+    const PtCompareResult result = tv::comparePtImages(off, ris);
+    double sumOff = 0.0, sumRis = 0.0;
+    for (size_t i = 0; i < off.mean.size(); ++i) {
+        sumOff += tv::pt::luminance(off.mean[i]);
+        sumRis += tv::pt::luminance(ris.mean[i]);
+    }
+    std::printf("    hard scene (%zu lights): imageRelDiff %.4f %.4f %.4f, mean luminance %+.3f%%, "
+                "failed tiles %u of %u, mean lum %.4f\n", lights.lights.size(), result.imageRelDiff[0],
+                result.imageRelDiff[1], result.imageRelDiff[2], 100.0 * (sumRis - sumOff) / sumOff,
+                result.failedTiles, result.tiles, sumOff / double(off.mean.size()));
+    TV_CHECK(lights.lights.size() > 5);
+    for (int c = 0; c < 3; ++c)
+        TV_CHECK(result.imageRelDiff[c] < kHardLimit);
+    TV_CHECK(std::fabs(sumRis - sumOff) < kHardLimit * sumOff);
 }
 
 // (f) comparePtImages self-tests.

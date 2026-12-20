@@ -189,7 +189,10 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
             m_dedicated.push_back(memory);
         }
 
+        const bool deviceLocal = (props.memoryHeaps[memType.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
         m_stats.reservedBytes += size;
+        if (deviceLocal)
+            m_stats.deviceLocalReservedBytes += size;
         m_stats.usedBytes += size;
         m_stats.allocationCount += 1;
         m_stats.dedicatedCount += 1;
@@ -201,6 +204,7 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
         result.mapped = exposePointer ? mapped : nullptr;
         result.block = slot;
         result.dedicated = true;
+        result.deviceLocal = deviceLocal;
         return result;
     }
 
@@ -232,6 +236,7 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
         result.block = blockIndex;
         result.sub = sub;
         result.dedicated = false;
+        result.deviceLocal = (props.memoryHeaps[memType.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
         m_stats.usedBytes += size;
         m_stats.allocationCount += 1;
         return result;
@@ -255,6 +260,8 @@ MemoryAllocation DeviceAllocator::allocate(const VkMemoryRequirements& requireme
 
     pool.blocks.push_back(std::make_unique<Block>(Block{memory, blockSize, mapped, Tlsf(blockSize)}));
     m_stats.reservedBytes += blockSize;
+    if ((props.memoryHeaps[memType.heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+        m_stats.deviceLocalReservedBytes += blockSize;
     m_stats.blockCount += 1;
 
     Block& block = *pool.blocks.back();
@@ -281,6 +288,8 @@ void DeviceAllocator::free(MemoryAllocation& allocation) {
         m_dedicated[allocation.block] = VK_NULL_HANDLE;
         m_freeDedicatedSlots.push_back(allocation.block);
         m_stats.reservedBytes -= allocation.size;
+        if (allocation.deviceLocal)
+            m_stats.deviceLocalReservedBytes -= allocation.size;
         m_stats.dedicatedCount -= 1;
     } else {
         TV_ASSERT(allocation.pool < m_pools.size(), "stale pool index %u", allocation.pool);
@@ -296,6 +305,21 @@ void DeviceAllocator::free(MemoryAllocation& allocation) {
 
 MemoryStats DeviceAllocator::stats() const {
     return m_stats;
+}
+
+VkDeviceSize DeviceAllocator::deviceLocalHeapBytes() const {
+    VkDeviceSize best = 0;
+    for (uint32_t i = 0; i < m_memoryProperties.memoryHeapCount; ++i)
+        if ((m_memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+            best = std::max(best, m_memoryProperties.memoryHeaps[i].size);
+    return best;
+}
+
+VkDeviceSize DeviceAllocator::largestHeapBytes() const {
+    VkDeviceSize best = 0;
+    for (uint32_t i = 0; i < m_memoryProperties.memoryHeapCount; ++i)
+        best = std::max(best, m_memoryProperties.memoryHeaps[i].size);
+    return best;
 }
 
 } // namespace tv

@@ -91,6 +91,9 @@ public:
     bool hasSpecular() const { return m_hasSpecular; }
     float lightTotalPower() const { return m_lightTotalPower; }
     uint64_t generation() const { return m_generation; } // 0 before the first upload
+    // M14c: changes whenever the light list is replaced (an upload, or an edit that changed it):
+    // ReSTIR reservoirs name lights by index, so they are dropped when it changes.
+    uint64_t lightsGeneration() const { return m_lightsGeneration; }
     uint32_t rootLevel() const { return m_rootLevel; }
     uint32_t extent() const;        // 4^rootLevel
     uint64_t bytes() const;         // total size of the six buffers
@@ -111,6 +114,7 @@ private:
     uint32_t m_lightCount = 0;
     float m_lightTotalPower = 0.0f;
     uint64_t m_generation = 0;
+    uint64_t m_lightsGeneration = 0;
     uint32_t m_rootLevel = 0;
     uint64_t m_voxelCount = 0;
     uint64_t m_nodeCount = 0;

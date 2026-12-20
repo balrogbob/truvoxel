@@ -630,6 +630,7 @@ struct Acct {
     bool retained = false;  // a retained tree of a non-Full chunk
     uint64_t bytes = 0;     // its size
     bool req = false;       // a tier request not yet submitted
+    uint64_t gpuBytes = 0;  // M14d: the committed blocks' bytes in the GPU scene (chunkGpuBytes)
 };
 
 struct Chunk {
@@ -704,10 +705,12 @@ struct World::Impl {
     std::shared_ptr<std::atomic<uint64_t>> generated = std::make_shared<std::atomic<uint64_t>>(0);
     // O(1) counters of streamStats/hasTruncation, maintained by sync() from each chunk's Acct.
     uint32_t tierCount[5] = {};     // committed chunks per tier
+    uint64_t tierBytes[5] = {};     // M14d: committed GPU scene bytes per tier
     uint64_t contentVoxels = 0;     // solid voxels of the committed chunks' full content
     uint32_t retainedCount = 0;
     uint64_t retainedBytes = 0;
     uint32_t reqPendingCount = 0;
+    StreamBudgetReport budgetReport; // M14d
 
     // Flat arrays. nodes and lodNodes are parallel; their size is the capacity.
     std::vector<Node> nodes;
@@ -943,6 +946,19 @@ World::Impl::Impl(uint32_t level, std::span<const LodMaterial> mats, uint32_t th
 }
 
 namespace {
+// M14d: the bytes a committed chunk reserves in the GPU scene: each of its blocks (nodes with their LOD
+// nodes, attributes, LOD records) at the size class the arena gave it (1 << cls elements, the power-of-two
+// rounding of the pool's allocator), not the elements in use. The arrays' own spare capacity
+// (spareCapacity: bit_ceil of the high water + headroom) and the transient old copy of a growing array are
+// not per chunk; PLAN §6 "GPU memory budget" counts them as headroom.
+uint64_t chunkGpuBytes(const Chunk& c) {
+    if (!c.committed)
+        return 0;
+    const auto cap = [](const Block& b) { return b.used != 0 ? uint64_t(1) << b.cls : uint64_t(0); };
+    return cap(c.nodes) * (sizeof(Node) + sizeof(NodeLod)) + cap(c.attrs) * sizeof(VoxelAttr) +
+           cap(c.records) * sizeof(LodRecord);
+}
+
 Acct acctOf(const Chunk& c) {
     Acct a;
     a.committed = c.committed;
@@ -953,6 +969,7 @@ Acct acctOf(const Chunk& c) {
         a.bytes = uint64_t(c.tree.nodes().size()) * sizeof(Node) +
                   uint64_t(c.tree.attrs().size()) * sizeof(VoxelAttr);
     a.req = c.reqPending;
+    a.gpuBytes = chunkGpuBytes(c);
     return a;
 }
 } // namespace
@@ -960,6 +977,7 @@ Acct acctOf(const Chunk& c) {
 void World::Impl::addAcct(const Acct& a) {
     if (a.committed) {
         ++tierCount[a.tier];
+        tierBytes[a.tier] += a.gpuBytes;
         contentVoxels += a.voxels;
     }
     if (a.retained) {
@@ -973,6 +991,7 @@ void World::Impl::addAcct(const Acct& a) {
 void World::Impl::removeAcct(const Acct& a) {
     if (a.committed) {
         --tierCount[a.tier];
+        tierBytes[a.tier] -= a.gpuBytes;
         contentVoxels -= a.voxels;
     }
     if (a.retained) {
@@ -1237,6 +1256,8 @@ uint32_t World::Impl::submitReady(const CommitOptions& opt, bool all) {
     size_t limit = cand.size();
     if (!all && opt.maxChunks != 0)
         limit = std::min<size_t>(limit, opt.maxChunks);
+    if (all && opt.waitBatch != 0)
+        limit = std::min<size_t>(limit, opt.waitBatch);
     for (size_t i = 0; i < limit; ++i)
         submit(chunks.at(cand[i].key), cand[i].key);
     return uint32_t(limit);
@@ -2142,7 +2163,8 @@ bool World::Impl::validate() const {
             const Chunk& c = kv.second;
             const Acct a = acctOf(c);
             if (a.committed != c.acct.committed || a.tier != c.acct.tier || a.voxels != c.acct.voxels ||
-                a.retained != c.acct.retained || a.bytes != c.acct.bytes || a.req != c.acct.req) {
+                a.retained != c.acct.retained || a.bytes != c.acct.bytes || a.req != c.acct.req ||
+                a.gpuBytes != c.acct.gpuBytes) {
                 TV_LOG_ERROR("World::validate: stream counters of a chunk are stale");
                 return false;
             }
@@ -2543,7 +2565,25 @@ World::StreamStats World::streamStats() const {
     s.editsDropped = m.editsDropped;
     s.generated = m.generated->load(std::memory_order_relaxed);
     s.contentVoxels = m.contentVoxels;
+    for (int i = 0; i < 5; ++i) {
+        s.tierBytes[i] = m.tierBytes[i];
+        s.gpuBytes += m.tierBytes[i];
+    }
+    s.budget = m.budgetReport;
+    s.reservedBytes = uint64_t(m.nodeArena.hw) * (sizeof(Node) + sizeof(NodeLod)) +
+                      uint64_t(m.attrArena.hw) * sizeof(VoxelAttr) + uint64_t(m.recArena.hw) * sizeof(LodRecord);
+    s.capacityBytes = uint64_t(m.nodes.size()) * (sizeof(Node) + sizeof(NodeLod)) +
+                      uint64_t(m.attrs.size()) * sizeof(VoxelAttr) + uint64_t(m.records.size()) * sizeof(LodRecord);
     return s;
+}
+
+void World::setBudgetReport(const StreamBudgetReport& report) { m_impl->budgetReport = report; }
+
+uint64_t World::chunkGpuBytes(ivec3 chunkMin) const {
+    if (!m_impl->contains(chunkMin))
+        return 0;
+    const Chunk* c = m_impl->find(chunkOf(chunkMin));
+    return c != nullptr ? tv::voxel::chunkGpuBytes(*c) : 0;
 }
 
 CommitResult World::commit(const CommitOptions& options) { return m_impl->runCommit(options); }

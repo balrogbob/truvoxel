@@ -76,14 +76,19 @@ constexpr uint32_t kMinSceneSize = 64;
 constexpr uint32_t kMaxSceneSize = 16384;
 constexpr uint32_t kMinModelSceneSize = 1024;    // M13 --scene models: the ground, 1024 voxels or more
                                                  //   (--scene-size is at most kMaxStreamSceneSize here)
-constexpr uint32_t kMaxStreamSceneSize = 32768; // --stream only: the tree is never built whole
+constexpr uint32_t kMaxStreamSceneSize = 65536; // --stream only: the tree is never built whole (65536 = the 160 m world, terrain only)
 constexpr double kStreamBiasMin = 0.25;         // --stream-bias PX
 constexpr double kStreamBiasMax = 16.0;
 constexpr double kStreamDistanceMax = 1000.0;   // --stream-distance M
 constexpr uint32_t kStreamBudgetMax = 65536;    // --stream-budget N
+constexpr uint32_t kStreamMemoryMaxMiB = 1u << 20; // --stream-memory MiB (1 TiB)
+constexpr double kStreamMemoryHeapFraction = 0.35; // default stream memory budget: of the device-local heap
+constexpr double kStreamMemoryIntegratedFraction = 0.25; // ... on an integrated/CPU device: of its largest heap
+constexpr uint64_t kStreamMemoryMinBytes = 64ull << 20; // ... at least
 constexpr float kStreamPolicyMoveVoxels = 32.0f; // the policy reruns after 1/8 chunk of motion
 constexpr uint32_t kStreamPolicyFrames = 30;     // ... and at least every this many frames
 constexpr uint32_t kStreamTiersFrames = 4;       // ... a tier change reruns it at most every this many
+constexpr uint32_t kSettleBatch = 16384;        // jobs in flight during a wait settle (bounds the queue of the 160 m world: ~2 x 10^5 chunks)
 constexpr uint32_t kStreamSettleRounds = 8;      // policy + wait commit rounds to settle
 constexpr uint32_t kStreamSettleFrame = 0;       // --stream-check: settled from empty, verified
 constexpr uint32_t kStreamFinalFrame = 41;       // --stream-check: the fly's end, settled again
@@ -283,16 +288,20 @@ void printUsage(std::FILE* out) {
                  "  --no-vsync         do not wait for vblank when presenting\n"
                  "  --beam on|off|check  M14b beam pre-pass of the primary pass (compute backend; default\n"
                  "                     on); check also renders without it and compares (logs beam-check: PASSED)\n"
+                 "  --restir off|ris|temporal|full  M14c ReSTIR DI for emissive voxels at the first surface (default\n"
+                 "                     off = the plain emissive NEE; ris: unbiased resampling of the light list;\n"
+                 "                     temporal / full: plus temporal / temporal and spatial reuse)\n"
+                 "  --restir-m N       ReSTIR candidates per pixel, 1..64 (default 16)\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
-                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, occluder, models or materials\n"
+                 "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, lamps, occluder, models or materials\n"
                  "                     (default terrain)\n"
                  "                     (materials: M13b, eight specular materials on a checkered ground, size 512\n"
                  "                     recommended)\n"
                  "  --furnace          with --scene materials: the white furnace variant (no ground, no lamp, albedo 1,\n"
                  "                     uniform sky 1, no sun, --bounces 8 unless given)\n"
                  "  --scene-size N     scene size in voxels, 64..%u, multiple of 64 (default 2048; above 16384\n"
-                 "                     only with --stream)\n"
+                 "                     only with --stream, above 32768 (the 160 m world) only for --scene terrain)\n"
                  "  --view NAME        shaded, normal, depth, steps, material, voxel, face, path or\n"
                  "                     history or cache (default path; keys 1-9 and 0 at runtime)\n"
                  "  --camera SPEC      x,y,z,yawDegrees,pitchDegrees, overriding the scene's view\n"
@@ -314,7 +323,8 @@ void printUsage(std::FILE* out) {
                  "  --denoise on|off   path tracer denoiser (default on; F5 toggles)\n"
                  "  --taa on|off       path tracer TAA and sub-pixel jitter (default on; F6 toggles)\n"
                  "  --history N        history cap: samples per pixel kept by the path tracer, 1..%u\n"
-                 "                     (default 512)\n"
+                 "                     (default 512; --pt-reference with a smaller --history compares the\n"
+                 "                     windowed mean and only logs the relative luminance RMSE)\n"
                  "  --cache on|off     world-space light cache (default on; F7 toggles); the M5 checks\n"
                  "                     turn it off; --stability-check follows it\n"
                  "  --cache-entries N  cache table capacity, a power of two, 65536..67108864\n"
@@ -447,6 +457,13 @@ void printUsage(std::FILE* out) {
                  "  --stream-distance M  view distance in metres, 0..1000; 0 = unlimited (default 0; needs --stream)\n"
                  "  --stream-budget N  tier results per commit, 1..65536 (default 16; needs --stream); while edits\n"
                  "                     wait, the commit budget is this plus --edit-budget\n"
+                 "  --stream-memory MiB  GPU memory budget of the streamed chunks (nodes, LOD, attributes, records):\n"
+                 "                     past it the policy coarsens the farthest chunks first (L2, L3, L4, then drops\n"
+                 "                     the farthest); 0 = none. Default: 35%% of the largest device-local heap (an\n"
+                 "                     integrated/CPU device: 25%% of its largest heap) minus the device-local memory\n"
+                 "                     the renderer has allocated, at least 64 MiB. Needs --stream. Giving it with\n"
+                 "                     --stream-check makes the streamed image differ from the resident one by design\n"
+                 "                     (the check has no budget unless given)\n"
                  "  --stream-wait      at startup, settle the tiers before the first frame (needs --stream)\n"
                  "  --stream-exact     with --stream: the coarse tiers (L2..L4) are generated at full resolution\n"
                  "                     (exact, as M12) instead of approximately (M13e, on by default); --stream-check\n"
@@ -759,6 +776,18 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
                    static_cast<double>(s.retainedBytes) / kMiB, static_cast<unsigned long long>(s.generated));
         text.print(1, row++, DebugText::Cyan, "content: %s voxels  GPU scene: %.1f MiB (streamed)",
                    voxelCountText(s.contentVoxels).c_str(), static_cast<double>(o.gpuSceneBytes) / kMiB);
+        // M14d: the chunks' GPU bytes (nodes + LOD + attributes + records, what the budget counts) against the
+        // stream memory budget, and what the policy did to meet it.
+        if (s.budget.bytes != 0)
+            text.print(1, row++, s.budget.limited ? DebugText::Yellow : DebugText::Cyan,
+                       "stream memory: %.1f of %.1f MiB (reserved %.1f)%s  coarsened %u  dropped %u",
+                       static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.budget.bytes) / kMiB,
+                       static_cast<double>(s.reservedBytes) / kMiB,
+                       s.budget.exceeded ? "  OVER" : (s.budget.limited ? "  limited" : ""), s.budget.coarsened,
+                       s.budget.dropped);
+        else
+            text.print(1, row++, DebugText::Cyan, "stream memory: %.1f MiB (reserved %.1f), no budget",
+                       static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.reservedBytes) / kMiB);
     }
     // M11: the backend of this frame and, for hardware, the hardware scene (render/hw_scene.hpp).
     if (o.backend == TraceBackend::Hardware) {
@@ -1285,19 +1314,62 @@ bool checkStreamExact(const voxel::World& streamed, const voxel::VoxelTree& full
     return enoughHits && tiersCovered && fraction <= kStreamExactLimit;
 }
 
+// The stream policy's requests for `target` (nearest first), under `budget` (M14d; null or bytes 0: none). The
+// budget's inputs (the chunks' committed tiers and GPU bytes, the per-tier totals) come from the world, and its
+// result is reported back to it (World::setBudgetReport) for the overlay and the benchmark.
+std::vector<voxel::StreamRequest> streamPolicyUpdate(voxel::World& target, const voxel::ChunkSource& source,
+                                                     const voxel::StreamSettings& settings, vec3 camera, float scale,
+                                                     voxel::StreamBudget* budget) {
+    const bool budgeted = budget != nullptr && budget->bytes != 0;
+    if (budgeted) {
+        const voxel::World::StreamStats stats = target.streamStats();
+        for (size_t t = 0; t < 5; ++t) {
+            budget->tierBytes[t] = stats.tierBytes[t];
+            budget->tierChunks[t] = stats.chunks[t];
+        }
+        budget->committedTier = [&target](ivec3 c) { return target.chunkTier(c); };
+        budget->committedBytes = [&target](ivec3 c) { return target.chunkGpuBytes(c); };
+    }
+    const bool wasLimited = budgeted && budget->limited;
+    std::vector<voxel::StreamRequest> requests = voxel::StreamPolicy::update(
+        source, camera, scale, settings, [&target](ivec3 c) { return target.requestedTier(c); },
+        budgeted ? budget : nullptr);
+    if (budgeted) {
+        target.setBudgetReport(budget->report());
+        if (budget->limited != wasLimited)
+            TV_LOG_INFO("stream memory budget %s: wanted %.1f MiB of %.1f MiB; %u chunks coarsened, %u dropped",
+                        budget->limited ? "limits the policy" : "no longer limits the policy",
+                        static_cast<double>(budget->wanted) / kMiB, static_cast<double>(budget->bytes) / kMiB,
+                        budget->coarsened, budget->dropped);
+        if (budget->exceeded && !budget->exceededLogged)
+            TV_LOG_WARN("stream memory budget: %.1f MiB projected over %.1f MiB with nothing left to coarsen",
+                        static_cast<double>(budget->projected) / kMiB, static_cast<double>(budget->bytes) / kMiB);
+        budget->exceededLogged = budget->exceeded;
+    }
+    return requests;
+}
+
+// The rounds settleStreamAt may use. A budget re-derives its estimates from the sizes committed in the last
+// round (the tiers' means), so the chunks at its edge settle over a few more rounds.
+uint32_t settleRoundLimit(const voxel::StreamBudget* budget) {
+    return budget != nullptr && budget->bytes != 0 ? 4 * kStreamSettleRounds : kStreamSettleRounds;
+}
+
 // Settles `target` at (camera, scale): the policy's requests, then waiting commits, until nothing is requested
 // and nothing is dirty (at most kStreamSettleRounds rounds). Returns the rounds used. The policy and the commits
 // are the frame loop's (settleStream); the GPU copy is the caller's.
 uint32_t settleStreamAt(voxel::World& target, const voxel::ChunkSource& source, const voxel::StreamSettings& settings,
-                        vec3 camera, float scale) {
+                        vec3 camera, float scale, voxel::StreamBudget* budget = nullptr) {
     uint32_t round = 0;
-    for (; round < kStreamSettleRounds; ++round) {
-        const std::vector<voxel::StreamRequest> requests = voxel::StreamPolicy::update(
-            source, camera, scale, settings, [&](ivec3 c) { return target.requestedTier(c); });
+    const uint32_t rounds = settleRoundLimit(budget);
+    for (; round < rounds; ++round) {
+        const std::vector<voxel::StreamRequest> requests =
+            streamPolicyUpdate(target, source, settings, camera, scale, budget);
         for (const voxel::StreamRequest& r : requests) target.requestTier(r.chunkMin, r.tier, r.distance);
         if (requests.empty() && !target.dirty()) break;
         voxel::CommitOptions drain;
         drain.wait = true;
+        drain.waitBatch = kSettleBatch;
         target.commit(drain);
     }
     return round;
@@ -1620,7 +1692,10 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
     PtImage gpu;
     std::vector<float> counts;
     renderer.readHistoryNow(uploader, gpu, &counts);
-    const float expectedCount = static_cast<float>(options.ptReference);
+    // M14c: a --history cap below N makes the history an exponential window of at most that many
+    // samples; only the RMSE is reported then.
+    const bool windowed = options.historyCap < options.ptReference;
+    const float expectedCount = static_cast<float>(windowed ? options.historyCap : options.ptReference);
     for (size_t i = 0; i < counts.size(); ++i) {
         if (counts[i] != expectedCount) {
             TV_LOG_ERROR("pt-reference: first bad pixel (%zu, %zu) has n = %g, expected %u",
@@ -1644,9 +1719,48 @@ bool runPtReference(const AppOptions& options, const voxel::VoxelTree& tree,
                 cpuSeconds);
 
     const PtCompareResult result = comparePtImages(gpu, cpu);
-    logCompare("GPU vs CPU", result);
-    bool passed = result.passed();
+    if (!windowed) logCompare("GPU vs CPU", result);
+    bool passed = windowed || result.passed();
+    {
+        // M14c: the per-pixel luminance error of the GPU's N-sample mean against the CPU reference
+        // (relative to the reference's mean luminance): the variance metric of the ReSTIR checks.
+        double sumSq = 0.0;
+        double sumRef = 0.0;
+        const size_t n = std::min(gpu.mean.size(), cpu.mean.size());
+        std::vector<double> sq(n);
+        for (size_t i = 0; i < n; ++i) {
+            const double r = static_cast<double>(pt::luminance(cpu.mean[i]));
+            const double d = static_cast<double>(pt::luminance(gpu.mean[i])) - r;
+            sq[i] = d * d;
+            sumSq += d * d;
+            sumRef += r;
+        }
+        if (n > 0 && sumRef > 0.0) {
+            const double meanRef = sumRef / static_cast<double>(n);
+            // Single samples are heavy tailed (a few fireflies decide the plain RMSE), so the trimmed RMSE
+            // drops the 1 % largest squared errors and the median is the typical pixel's |error|.
+            std::sort(sq.begin(), sq.end());
+            const size_t kept = n - n / 100;
+            double sumKept = 0.0;
+            for (size_t i = 0; i < kept; ++i) sumKept += sq[i];
+            TV_LOG_INFO("pt-reference: relative luminance RMSE %.6f (GPU %u spp vs CPU %u spp)",
+                        std::sqrt(sumSq / static_cast<double>(n)) / meanRef, gpu.samples, cpu.samples);
+            TV_LOG_INFO("pt-reference: relative luminance trimmed RMSE %.6f (1%% largest errors dropped), "
+                        "median abs error %.6f",
+                        std::sqrt(sumKept / static_cast<double>(kept)) / meanRef,
+                        std::sqrt(sq[n / 2]) / meanRef);
+        }
+    }
 
+    if (windowed) {
+        TV_LOG_WARN("pt-reference: history cap %u < %u spp: windowed mean, the reference comparison is "
+                    "skipped (RMSE and non-finite check only)", options.historyCap, options.ptReference);
+        if (result.nonFinitePixels > 0) {
+            TV_LOG_ERROR("pt-reference: %u non-finite pixels", result.nonFinitePixels);
+            return false;
+        }
+        return true;
+    }
     if (static_cast<world::SceneKind>(options.scene) == world::SceneKind::Furnace) {
         // Every surface has albedo 0.5 and emission 1: each pixel converges to sum_{d<=bounces} 0.5^d.
         double expected = 0.0;
@@ -3266,6 +3380,13 @@ AppOptions parseOptions(int argc, char** argv) {
             BeamMode beam = BeamMode::On;
             if (!parseBeamMode(value, beam)) usageError(std::string(arg) + " expects on, off or check, got '" + value + "'");
             setBeamMode(beam);
+        } else if (std::strcmp(arg, "--restir") == 0) {
+            const char* value = takeValue(argc, argv, i);
+            RestirMode restir = RestirMode::Off;
+            if (!parseRestirMode(value, restir)) usageError(std::string(arg) + " expects off, ris, temporal or full, got '" + value + "'");
+            setRestirMode(restir);
+        } else if (std::strcmp(arg, "--restir-m") == 0) {
+            setRestirCandidates(parseUnsigned(arg, takeValue(argc, argv, i), 1, 64));
         } else if (std::strcmp(arg, "--render-size") == 0) {
             const char* value = takeValue(argc, argv, i);
             const char* x = std::strchr(value, 'x');
@@ -3297,7 +3418,7 @@ AppOptions parseOptions(int argc, char** argv) {
             }
             world::SceneKind kind{};
             if (!world::parseSceneKind(value, kind))
-                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights, occluder, models or materials, got '" + value + "'");
+                usageError(std::string(arg) + " expects terrain, blobs, spheres, box, furnace, lights, lamps, occluder, models or materials, got '" + value + "'");
             opts.models = false;
             opts.materials = false;
             opts.scene = static_cast<uint32_t>(kind);
@@ -3385,6 +3506,7 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.taa = parseOnOff(arg, takeValue(argc, argv, i));
         } else if (std::strcmp(arg, "--history") == 0) {
             opts.historyCap = parseUnsigned(arg, takeValue(argc, argv, i), 1, kMaxHistory);
+            opts.historyGiven = true;
         } else if (std::strcmp(arg, "--temporal-check") == 0) {
             opts.temporalCheck = true;
         } else if (std::strcmp(arg, "--denoise-check") == 0) {
@@ -3492,6 +3614,10 @@ AppOptions parseOptions(int argc, char** argv) {
         } else if (std::strcmp(arg, "--stream-budget") == 0) {
             opts.streamBudget = parseUnsigned(arg, takeValue(argc, argv, i), 1, kStreamBudgetMax);
             streamOptionGiven = true;
+        } else if (std::strcmp(arg, "--stream-memory") == 0) {
+            opts.streamMemoryMiB = parseUnsigned(arg, takeValue(argc, argv, i), 0, kStreamMemoryMaxMiB);
+            opts.streamMemoryGiven = true;
+            streamOptionGiven = true;
         } else if (std::strcmp(arg, "--stream-wait") == 0) {
             opts.streamWait = true;
             streamOptionGiven = true;
@@ -3571,6 +3697,8 @@ AppOptions parseOptions(int argc, char** argv) {
     if (opts.stream) {
         if (opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain) && !opts.models)
             usageError("--stream needs --scene terrain or models (the other scenes are not streamed)");
+        if (opts.sceneSize > 32768 && opts.scene != static_cast<uint32_t>(world::SceneKind::Terrain))
+            usageError("--scene-size above 32768 needs --scene terrain");
     } else if (opts.sceneSize > kMaxSceneSize) {
         usageError("--scene-size above " + std::to_string(kMaxSceneSize) + " needs --stream");
     }
@@ -3760,7 +3888,10 @@ AppOptions parseOptions(int argc, char** argv) {
         opts.maxSamples = opts.ptReference;
         opts.denoise = false;
         opts.taa = false;
-        opts.historyCap = std::max(opts.historyCap, opts.ptReference);
+        // M14c: an explicit --history below N keeps the cap (a windowed mean: the variance check of
+        // the ReSTIR modes compares the last frame's samples, --history 1); the run then only logs
+        // the luminance RMSE against the reference (runPtReference).
+        if (!opts.historyGiven) opts.historyCap = std::max(opts.historyCap, opts.ptReference);
     }
 
     // The M5 checks test the per-pixel path tracer, so the light cache is off for them.
@@ -4653,12 +4784,48 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     const vec3 streamDirection(1.0f, 0.0f, 0.0f);
     const float streamLength = static_cast<float>(kStreamFlyFraction * static_cast<double>(options.sceneSize));
 
+    // M14d: the GPU memory budget of the streamed chunks (voxel/stream.hpp "GPU memory budget"): --stream-memory
+    // MiB (0 = none), else a fraction of a heap less the device-local memory the allocator holds now (the render
+    // targets and pools exist by here; host-visible and staging blocks are not subtracted; the scene's own
+    // buffers grow with the world). Discrete: 35 % of the largest DEVICE_LOCAL heap. Integrated, CPU, virtual
+    // (the DEVICE_LOCAL heap may be a small carve-out of the system memory): 25 % of the largest heap of any
+    // kind. At least 64 MiB. The check runs compare the streamed world with an unbudgeted one, so they have
+    // none unless it is given (which breaks their comparison: documented at --stream-memory).
+    voxel::StreamBudget streamBudget;
+    const char* streamBudgetSource = "none";
+    uint64_t streamBudgetHeap = 0;
+    uint64_t streamBudgetBasis = 0; // what was deducted from the heap's share
+    if (streaming) {
+        if (options.streamMemoryGiven) {
+            streamBudget.bytes = uint64_t(options.streamMemoryMiB) << 20;
+            streamBudgetSource = "option";
+        } else if (!options.checkRun) {
+            const VkPhysicalDeviceType deviceType = context.properties().deviceType;
+            const bool discrete = deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            streamBudgetHeap = discrete ? allocator.deviceLocalHeapBytes() : allocator.largestHeapBytes();
+            streamBudgetBasis = allocator.stats().deviceLocalReservedBytes;
+            streamBudgetSource = discrete ? "device-local" : "system-heap";
+            const double share = (discrete ? kStreamMemoryHeapFraction : kStreamMemoryIntegratedFraction) *
+                                 static_cast<double>(streamBudgetHeap);
+            streamBudget.bytes = std::max<uint64_t>(
+                kStreamMemoryMinBytes,
+                share > static_cast<double>(streamBudgetBasis) ? static_cast<uint64_t>(share) - streamBudgetBasis : 0);
+        }
+        if (bench != nullptr)
+            bench->setStreamBudgetInfo(streamBudgetSource, static_cast<double>(streamBudgetHeap) / kMiB,
+                                       static_cast<double>(streamBudgetBasis) / kMiB);
+        if (streamBudget.bytes != 0)
+            TV_LOG_INFO("stream memory budget: %.1f MiB (%s; heap %.1f MiB, device-local allocated %.1f MiB)",
+                        static_cast<double>(streamBudget.bytes) / kMiB, streamBudgetSource,
+                        static_cast<double>(streamBudgetHeap) / kMiB, static_cast<double>(streamBudgetBasis) / kMiB);
+        else
+            TV_LOG_INFO("stream memory budget: none");
+    }
     // The tiers the policy asks for at `at` (nearest first), requested in the world. Returns how many.
     auto requestStreamTiers = [&](const Camera& at, uint32_t renderHeight) -> size_t {
         const float scale = voxel::lodScale(options.streamBias, std::tan(0.5f * at.verticalFov), renderHeight);
-        const std::vector<voxel::StreamRequest> requests = voxel::StreamPolicy::update(
-            *streamSource, at.position, scale, streamSettings,
-            [&](ivec3 c) { return voxelWorld.requestedTier(c); });
+        const std::vector<voxel::StreamRequest> requests =
+            streamPolicyUpdate(voxelWorld, *streamSource, streamSettings, at.position, scale, &streamBudget);
         for (const voxel::StreamRequest& r : requests) voxelWorld.requestTier(r.chunkMin, r.tier, r.distance);
         return requests.size();
     };
@@ -4667,23 +4834,34 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     // Returns the rounds used.
     auto settleStream = [&](const Camera& at, uint32_t renderHeight) -> uint32_t {
         const float scale = voxel::lodScale(options.streamBias, std::tan(0.5f * at.verticalFov), renderHeight);
-        return settleStreamAt(voxelWorld, *streamSource, streamSettings, at.position, scale);
+        return settleStreamAt(voxelWorld, *streamSource, streamSettings, at.position, scale, &streamBudget);
     };
     // Logs the streaming state after a settle or an upload (the GPU copy is current).
     auto logStreamState = [&](const char* label, double ms) {
         const voxel::World::StreamStats s = voxelWorld.streamStats();
         TV_LOG_INFO("stream %s: %.1f ms; tiers Full %u, L2 %u, L3 %u, L4 %u; pending %u; retained %u (%.1f MiB); "
-                    "generated %llu; content %llu voxels; GPU scene %.1f MiB",
+                    "generated %llu; content %llu voxels; GPU scene %.1f MiB; chunks %.1f MiB of budget %.1f MiB",
                     label, ms, s.chunks[1], s.chunks[2], s.chunks[3], s.chunks[4], s.requestsPending, s.retained,
                     static_cast<double>(s.retainedBytes) / kMiB, static_cast<unsigned long long>(s.generated),
-                    static_cast<unsigned long long>(s.contentVoxels), static_cast<double>(gpuScene.bytes()) / kMiB);
+                    static_cast<unsigned long long>(s.contentVoxels), static_cast<double>(gpuScene.bytes()) / kMiB,
+                    static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.budget.bytes) / kMiB);
+        TV_LOG_INFO("stream memory per tier (MiB): Full %.2f  L2 %.2f  L3 %.2f  L4 %.2f; reserved %.1f MiB",
+                    static_cast<double>(s.tierBytes[1]) / kMiB, static_cast<double>(s.tierBytes[2]) / kMiB,
+                    static_cast<double>(s.tierBytes[3]) / kMiB, static_cast<double>(s.tierBytes[4]) / kMiB,
+                    static_cast<double>(s.reservedBytes) / kMiB);
+        // M14d: a settled world is under its budget (the policy projects from the committed sizes and no
+        // request is left), unless nothing coarsenable is left (budget.exceeded).
+        if (s.budget.bytes != 0 && s.requestsPending == 0 && s.gpuBytes > s.budget.bytes)
+            TV_LOG_ERROR("stream memory: the settled world holds %.1f MiB of chunks, over its %.1f MiB budget%s",
+                         static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.budget.bytes) / kMiB,
+                         s.budget.exceeded ? " (nothing left to coarsen)" : "");
     };
     // --stream-wait: the startup settle, then the GPU copy uploaded whole (no frame has used it yet).
     if (streaming && options.streamWait && !streamChecking) {
         const auto settleStart = std::chrono::steady_clock::now();
         const uint32_t rounds = settleStream(camera, streamRenderHeight(options, swapchain.extent()));
-        if (rounds == kStreamSettleRounds)
-            TV_LOG_WARN("stream: the startup settle did not finish in %u rounds (requests remain)", kStreamSettleRounds);
+        if (rounds >= settleRoundLimit(&streamBudget))
+            TV_LOG_WARN("stream: the startup settle did not finish in %u rounds (requests remain)", rounds);
         lights = buildLightList(voxelWorld.view(), materials);
         gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, 0);
         logStreamState("startup settle", std::chrono::duration<double, std::milli>(
@@ -5208,9 +5386,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                 context.waitIdle(); // the GPU copy is replaced whole below; nothing may still read it
                 const auto settleStart = std::chrono::steady_clock::now();
                 const uint32_t rounds = settleStream(camera, renderHeight);
-                if (rounds == kStreamSettleRounds)
+                if (rounds >= settleRoundLimit(&streamBudget))
                     TV_LOG_ERROR("stream-check: frame %llu did not settle in %u rounds",
-                                 static_cast<unsigned long long>(frameNumber), kStreamSettleRounds);
+                                 static_cast<unsigned long long>(frameNumber), rounds);
                 streamWholeUpload = true;
                 streamPolicyRun = true;
                 streamPolicyCamera = camera.position;
@@ -5696,6 +5874,11 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             sample.streamPending = benchStream.requestsPending;
             sample.streamRetainedBytes = benchStream.retainedBytes;
             sample.streamGenerated = benchStream.generated;
+            sample.streamGpuBytes = benchStream.gpuBytes;
+            sample.streamBudgetBytes = benchStream.budget.bytes;
+            sample.streamLimited = benchStream.budget.limited;
+            sample.streamCoarsened = benchStream.budget.coarsened;
+            sample.streamDropped = benchStream.budget.dropped;
             bench->endFrame(sample);
         }
 

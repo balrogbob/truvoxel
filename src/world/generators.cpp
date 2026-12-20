@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "voxel/tree.hpp"
@@ -334,6 +335,284 @@ void generateTerrainWindow(VoxelTree& tree, const TerrainDesc& desc, ivec3 windo
         }
         x0 = x1;
     }
+}
+
+namespace {
+
+// M14d: occupancy of a column block as sorted, disjoint y intervals [a, b) in the block's own
+// cell units (2^l voxels at halving level l). A level is a grid of blocks, row-major (z, x).
+using YInterval = YRun;
+
+struct IntervalLevel {
+    int32_t nx = 0;
+    int32_t nz = 0;
+    std::vector<uint32_t> start; // nx * nz + 1 offsets into `iv`
+    std::vector<YInterval> iv;
+};
+
+// One halving of the LOD collapse (lod.hpp: a cell is solid iff at least 4 of its 8 children
+// are): the parent block (2 x 2 child blocks) at y cell j is solid iff the number of solid
+// child cells at y in {2j, 2j + 1} over the 4 columns' blocks is >= 4. That count is the sum of
+// the overlaps of the child intervals with [2j, 2j + 2); it only changes at the cells that hold
+// an interval's first or last y cell, so it is evaluated at those cells and once between.
+void halveIntervals(const IntervalLevel& in, IntervalLevel& out) {
+    out.nx = in.nx / 2;
+    out.nz = in.nz / 2;
+    out.start.assign(static_cast<std::size_t>(out.nx) * static_cast<std::size_t>(out.nz) + 1, 0);
+    out.iv.clear();
+    std::vector<YInterval> gather;
+    std::vector<int32_t> special;
+    for (int32_t pz = 0; pz < out.nz; ++pz) {
+        for (int32_t px = 0; px < out.nx; ++px) {
+            out.start[static_cast<std::size_t>(pz) * static_cast<std::size_t>(out.nx) + static_cast<std::size_t>(px)] =
+                static_cast<uint32_t>(out.iv.size());
+            gather.clear();
+            for (int32_t d = 0; d < 4; ++d) {
+                const std::size_t idx = static_cast<std::size_t>(2 * pz + (d >> 1)) * static_cast<std::size_t>(in.nx) +
+                                        static_cast<std::size_t>(2 * px + (d & 1));
+                for (uint32_t k = in.start[idx]; k < in.start[idx + 1]; ++k)
+                    gather.push_back(in.iv[k]);
+            }
+            if (gather.size() < 2)
+                continue; // one interval gives at most 2 per cell
+            special.clear();
+            for (const YInterval& v : gather) {
+                special.push_back(v.a >> 1);
+                special.push_back((v.b - 1) >> 1);
+            }
+            std::sort(special.begin(), special.end());
+            special.erase(std::unique(special.begin(), special.end()), special.end());
+            const auto solid = [&](int32_t j) {
+                int32_t count = 0;
+                for (const YInterval& v : gather)
+                    count += std::max(0, std::min(v.b, 2 * j + 2) - std::max(v.a, 2 * j));
+                return count >= 4;
+            };
+            int32_t runStart = -1;
+            int32_t runEnd = -1;
+            const auto add = [&](int32_t j0, int32_t j1) {
+                if (runStart >= 0 && runEnd == j0) {
+                    runEnd = j1;
+                    return;
+                }
+                if (runStart >= 0)
+                    out.iv.push_back(YInterval{runStart, runEnd});
+                runStart = j0;
+                runEnd = j1;
+            };
+            for (std::size_t i = 0; i < special.size(); ++i) {
+                const int32_t j = special[i];
+                if (solid(j))
+                    add(j, j + 1);
+                const int32_t next = i + 1 < special.size() ? special[i + 1] : j + 1;
+                if (next > j + 1 && solid(j + 1))
+                    add(j + 1, next);
+            }
+            if (runStart >= 0)
+                out.iv.push_back(YInterval{runStart, runEnd});
+        }
+    }
+    out.start.back() = static_cast<uint32_t>(out.iv.size());
+}
+
+// What a block of columns looks like to the LOD records (lod.hpp "Appearance": a cell's colour is
+// the blend of its voxels weighted by their empty face neighbours): per band the count of columns,
+// per depth class of the stored voxel (0: the surface voxel, 1: depth 1-2, 2: deeper) the number of
+// exposed voxel faces (top, bottom and the four sides, from the neighbouring columns' ranges), and
+// the sum of the column normals.
+struct BlockAccum {
+    uint32_t band[3] = {0, 0, 0};
+    uint32_t faces[3] = {0, 0, 0};
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float nz = 0.0f;
+};
+
+// The stored y range of a column (local y, inclusive) as the coarse generator sees it.
+struct StoredColumn {
+    int32_t low = 0;
+    int32_t top = -1;
+    int32_t surface = -1;
+    Band band = Band::Grass;
+    enum class State : uint8_t { Empty, Stored } state = State::Empty;
+};
+
+// Adds to out[k] the number of y in [p, q] of depth class k below the surface S.
+void addClassCounts(int32_t p, int32_t q, int32_t surface, uint32_t out[3]) {
+    if (p > q)
+        return;
+    const auto overlap = [&](int32_t a, int32_t b) { return std::max(0, std::min(q, b) - std::max(p, a) + 1); };
+    out[0] += static_cast<uint32_t>(overlap(surface, surface));
+    out[1] += static_cast<uint32_t>(overlap(surface - 2, surface - 1));
+    out[2] += static_cast<uint32_t>(std::max(0, std::min(q, surface - 3) - p + 1));
+}
+
+} // namespace
+
+TerrainCoarseColumn buildTerrainCoarseColumn(const TerrainDesc& desc, int32_t columnX, int32_t columnZ,
+                                             uint32_t levels) {
+    constexpr int32_t kChunkColumns = 256;
+    const int32_t s = int32_t{1} << (2 * levels); // voxels per coarse voxel
+    const int32_t blocksPerAxis = kChunkColumns / s;
+    const Box region{desc.minCorner, desc.maxExclusive};
+    // y of cell 0: the region's bottom rounded down to a chunk boundary (a multiple of every cell size).
+    const int32_t yBase = region.lo.y - (((region.lo.y % kChunkColumns) + kChunkColumns) % kChunkColumns);
+
+    TerrainCoarseColumn out;
+    out.levels = levels;
+    out.blocks = blocksPerAxis;
+    out.cellY0 = yBase / s;
+    out.start.assign(static_cast<std::size_t>(blocksPerAxis) * static_cast<std::size_t>(blocksPerAxis) + 1, 0);
+    out.material.assign(static_cast<std::size_t>(blocksPerAxis) * static_cast<std::size_t>(blocksPerAxis), 0);
+    out.normal.assign(out.material.size(), 0);
+
+    const ivec3 wMin(columnX, 0, columnZ);
+    const Box win = intersect(region, Box{ivec3(columnX, region.lo.y, columnZ),
+                                          ivec3(columnX + kChunkColumns, region.hi.y, columnZ + kChunkColumns)});
+    if (win.empty())
+        return out;
+    TerrainDesc d = desc;
+    d.storeNormals = false; // the normal sums below come straight from the heights
+    // Heights of the window and of the neighbours of its ring (watertight rule, normals).
+    const TerrainHeights heights(desc, win.lo.x - 1, win.lo.z - 1, win.hi.x + 1, win.hi.z + 1);
+    std::vector<BlockAccum> accum(out.material.size());
+
+    // The columns of the chunk column and their one-column ring (the exposure of a side face needs
+    // the neighbour's range). A ring column outside the region stores nothing.
+    const int32_t width = kChunkColumns;
+    const int32_t gridX = width + 2;
+    std::vector<StoredColumn> grid(static_cast<std::size_t>(gridX) * static_cast<std::size_t>(gridX));
+    const auto cell = [&](int32_t x, int32_t z) -> StoredColumn& {
+        return grid[static_cast<std::size_t>(z - wMin.z + 1) * static_cast<std::size_t>(gridX) +
+                    static_cast<std::size_t>(x - wMin.x + 1)];
+    };
+    for (int32_t z = std::max(wMin.z - 1, win.lo.z - 1); z <= std::min(wMin.z + width, win.hi.z); ++z) {
+        for (int32_t x = std::max(wMin.x - 1, win.lo.x - 1); x <= std::min(wMin.x + width, win.hi.x); ++x) {
+            if (x < region.lo.x || x >= region.hi.x || z < region.lo.z || z >= region.hi.z)
+                continue; // Empty
+            const Column c = describeColumn(d, heights, x, z, region);
+            if (c.top < c.low)
+                continue;
+            StoredColumn& sc = cell(x, z);
+            sc.state = StoredColumn::State::Stored;
+            sc.low = c.low;
+            sc.top = c.top;
+            sc.surface = c.surface;
+            sc.band = c.band;
+        }
+    }
+
+    IntervalLevel level;
+    level.nx = width;
+    level.nz = width;
+    level.start.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(width) + 1, 0);
+    for (int32_t z = wMin.z; z < wMin.z + width; ++z) {
+        for (int32_t x = wMin.x; x < wMin.x + width; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(z - wMin.z) * static_cast<std::size_t>(width) +
+                                    static_cast<std::size_t>(x - wMin.x);
+            level.start[idx] = static_cast<uint32_t>(level.iv.size());
+            const StoredColumn& c = cell(x, z);
+            if (c.state != StoredColumn::State::Stored)
+                continue;
+            const int32_t a = region.lo.y + c.low - yBase;
+            const int32_t b = region.lo.y + c.top + 1 - yBase;
+            level.iv.push_back(YInterval{a, b});
+            BlockAccum& acc = accum[static_cast<std::size_t>((z - wMin.z) / s) * static_cast<std::size_t>(blocksPerAxis) +
+                                    static_cast<std::size_t>((x - wMin.x) / s)];
+            ++acc.band[static_cast<int>(c.band)];
+            addClassCounts(c.top, c.top, c.surface, acc.faces); // top face of the top voxel
+            addClassCounts(c.low, c.low, c.surface, acc.faces); // bottom face of the lowest
+            const int32_t nxs[4] = {x - 1, x + 1, x, x};
+            const int32_t nzs[4] = {z, z, z - 1, z + 1};
+            for (int k = 0; k < 4; ++k) {
+                const StoredColumn& n = cell(nxs[k], nzs[k]);
+                if (n.state == StoredColumn::State::Empty) {
+                    addClassCounts(c.low, c.top, c.surface, acc.faces);
+                } else {
+                    addClassCounts(c.low, std::min(c.top, n.low - 1), c.surface, acc.faces);
+                    addClassCounts(std::max(c.low, n.top + 1), c.top, c.surface, acc.faces);
+                }
+            }
+            if (desc.storeNormals) {
+                const float dhdx = 0.5f * (heights.at(x + 1, z) - heights.at(x - 1, z));
+                const float dhdz = 0.5f * (heights.at(x, z + 1) - heights.at(x, z - 1));
+                const vec3 n = normalize(vec3(-dhdx, 1.0f, -dhdz));
+                acc.nx += n.x;
+                acc.ny += n.y;
+                acc.nz += n.z;
+            }
+        }
+    }
+    level.start.back() = static_cast<uint32_t>(level.iv.size());
+
+    IntervalLevel next;
+    for (uint32_t i = 0; i < 2 * levels; ++i) {
+        halveIntervals(level, next);
+        std::swap(level, next);
+    }
+    // Exact-size copies: the level vectors were reused from the 65536-column level (their capacity is
+    // large) and a product stays in the source's cache.
+    out.start.assign(level.start.begin(), level.start.end());
+    out.runs.assign(level.iv.begin(), level.iv.end());
+
+    // A coarse voxel holds one material, so the blend of the block's classes is spread over its
+    // coarse voxels by an ordered dither (2 x 2 Bayer in x, z): each LOD group (2 x 2 x 2 coarse
+    // voxels) then blends to the block's face-weighted mix, as the exact cell does.
+    static constexpr float kBayer[4] = {0.125f, 0.625f, 0.875f, 0.375f};
+    for (int32_t bz = 0; bz < blocksPerAxis; ++bz) {
+        for (int32_t bx = 0; bx < blocksPerAxis; ++bx) {
+            const std::size_t idx = static_cast<std::size_t>(bz) * static_cast<std::size_t>(blocksPerAxis) + static_cast<std::size_t>(bx);
+            if (out.start[idx] == out.start[idx + 1])
+                continue;
+            const BlockAccum& acc = accum[idx];
+            // The band most columns of the block are in (ties: grass, sand, snow order).
+            int band = 0;
+            for (int k = 1; k < 3; ++k)
+                if (acc.band[k] > acc.band[band])
+                    band = k;
+            const uint16_t mats[3] = {terrainMaterial(static_cast<Band>(band), 0),
+                                      terrainMaterial(static_cast<Band>(band), 1),
+                                      terrainMaterial(static_cast<Band>(band), 3)};
+            const float total = static_cast<float>(acc.faces[0] + acc.faces[1] + acc.faces[2]);
+            const float cut0 = total > 0.0f ? static_cast<float>(acc.faces[0]) / total : 1.0f;
+            const float cut1 = total > 0.0f ? cut0 + static_cast<float>(acc.faces[1]) / total : 1.0f;
+            const vec3 sum(acc.nx, acc.ny, acc.nz);
+            if (desc.storeNormals && dot(sum, sum) > 1e-12f)
+                out.normal[idx] = voxel::encodeNormal(normalize(sum));
+            // The column origin is a multiple of 256, so block parity is the chunk-local coarse parity.
+            const float u = kBayer[(bx & 1) | ((bz & 1) << 1)];
+            out.material[idx] = u < cut0 ? mats[0] : (u < cut1 ? mats[1] : mats[2]);
+        }
+    }
+    return out;
+}
+
+void writeTerrainCoarse(VoxelTree& coarse, const TerrainCoarseColumn& column, ivec3 chunkMin, ivec3 localMin,
+                        ivec3 localMax) {
+    const int32_t blocks = column.blocks;
+    if (blocks == 0)
+        return;
+    const int32_t s = int32_t{1} << (2 * column.levels);
+    const int32_t chunkCellY = chunkMin.y / s;
+    for (int32_t bz = std::max(localMin.z, 0); bz < std::min(localMax.z, blocks); ++bz) {
+        for (int32_t bx = std::max(localMin.x, 0); bx < std::min(localMax.x, blocks); ++bx) {
+            const std::size_t idx = static_cast<std::size_t>(bz) * static_cast<std::size_t>(blocks) + static_cast<std::size_t>(bx);
+            for (uint32_t k = column.start[idx]; k < column.start[idx + 1]; ++k) {
+                const int32_t y0 = std::max(column.cellY0 + column.runs[k].a - chunkCellY, localMin.y);
+                const int32_t y1 = std::min(column.cellY0 + column.runs[k].b - chunkCellY, localMax.y);
+                if (y0 >= y1)
+                    continue;
+                coarse.fillBox(ivec3(bx, y0, bz), ivec3(bx + 1, y1, bz + 1),
+                               VoxelAttr{column.material[idx], column.normal[idx]});
+            }
+        }
+    }
+}
+
+void generateTerrainCoarse(VoxelTree& coarse, const TerrainDesc& desc, ivec3 chunkMin, uint32_t levels,
+                           ivec3 localMin, ivec3 localMax) {
+    const TerrainCoarseColumn column = buildTerrainCoarseColumn(desc, chunkMin.x, chunkMin.z, levels);
+    writeTerrainCoarse(coarse, column, chunkMin, localMin, localMax);
 }
 
 bool terrainWindowEmpty(const TerrainDesc& desc, ivec3 windowMin, ivec3 windowMax, const TerrainHeights& field) {

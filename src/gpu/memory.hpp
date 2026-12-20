@@ -40,6 +40,7 @@ struct MemoryAllocation {
     uint32_t block = ~0u;
     Tlsf::Allocation sub{};
     bool dedicated = false;
+    bool deviceLocal = false; // the memory type's heap is DEVICE_LOCAL (for MemoryStats::deviceLocalReservedBytes)
 
     explicit operator bool() const { return memory != VK_NULL_HANDLE; }
 };
@@ -50,6 +51,7 @@ struct MemoryStats {
     uint32_t blockCount = 0;
     uint32_t allocationCount = 0;   // live allocations including dedicated
     uint32_t dedicatedCount = 0;
+    VkDeviceSize deviceLocalReservedBytes = 0; // the part of reservedBytes in DEVICE_LOCAL heaps (M14d)
 };
 
 // Every VkDeviceMemory is allocated with VkMemoryAllocateFlagsInfo DEVICE_ADDRESS_BIT so
@@ -72,6 +74,10 @@ public:
     void free(MemoryAllocation& allocation);
 
     MemoryStats stats() const;
+    // Size of the largest DEVICE_LOCAL memory heap (M14d: the stream budget's default is a fraction of it).
+    VkDeviceSize deviceLocalHeapBytes() const;
+    // Size of the largest memory heap of any kind (the budget's basis on integrated GPUs).
+    VkDeviceSize largestHeapBytes() const;
 
 private:
     struct Block;

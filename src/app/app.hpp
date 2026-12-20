@@ -61,6 +61,7 @@ struct AppOptions {
     bool denoise = true;         // --denoise on|off (also key F5 at runtime)
     bool taa = true;             // --taa on|off (also key F6 at runtime)
     uint32_t historyCap = 512;   // --history N (1..65535)
+    bool historyGiven = false;   // --history was given (--pt-reference keeps a cap below its N, M14c)
     // Light cache (M6, render/light_cache.hpp): --cache on|off (default on; key F7 toggles),
     // --cache-entries N (power of two 65536..67108864), --cache-samples N (1..16, default 1),
     // --cache-detect on|off (change detection, default on), --cache-cap N (16..65535,
@@ -297,7 +298,7 @@ struct AppOptions {
     // on an object. Bit flags (HwExpect).
     uint32_t hwExpect = 0;
     // M12 streaming (voxel/stream.hpp, voxel/world.hpp "Streaming", docs/PLAN.md §6 "As built
-    // (M12)"). --stream (terrain only; --scene-size up to 32768 with it, 16384 otherwise): the scene
+    // (M12)"). --stream (terrain only; --scene-size up to 65536 with it, 16384 otherwise): the scene
     // is the streamed terrain source of world::terrainSource (watertight), the world starts empty
     // and each frame asks the policy (StreamPolicy::update, lodScale(--stream-bias)) for the tiers
     // of the chunks around the camera. The policy runs when the camera has moved 32 voxels (1/8
@@ -316,6 +317,8 @@ struct AppOptions {
     float streamBias = 2.0f;      // --stream-bias PX (0.25..16)
     float streamDistance = 0.0f;  // --stream-distance M (0..1000); 0 = unlimited
     uint32_t streamBudget = 16;   // --stream-budget N (1..65536): tier results per commit
+    uint32_t streamMemoryMiB = 0; // --stream-memory MiB: GPU budget of the streamed chunks (0 = none)
+    bool streamMemoryGiven = false; // ... given (else the default from the device's memory)
     bool streamWait = false;      // --stream-wait
     // --stream-check (implies --stream; 42 frames, shaded, count on, LOD on at lodBias = streamBias:
     // --lod-bias is overridden so that the streamed image equals the resident one). Scripted:
@@ -399,7 +402,7 @@ struct AppOptions {
     uint32_t benchFrames = 300;      // --bench-frames N: measured frames per camera path (1..100000)
     uint32_t benchWarmup = 16;       // --bench-warmup N: frames before the path starts (0..10000)
     bool benchSmall = false;         // --bench-small: small scenes and render size (smoke runs)
-    uint32_t benchTerrainSize = 16384; // --bench-terrain-size N (1024..32768, multiple of 64): terrain_large's scene size
+    uint32_t benchTerrainSize = 16384; // --bench-terrain-size N (1024..65536, multiple of 64): terrain_large's scene size
     std::string benchContent;        // --bench-content DIR: the Procibattle test models (default: the source tree)
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).

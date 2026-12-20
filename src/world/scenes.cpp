@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -120,9 +121,43 @@ public:
         generateTerrainWindow(chunk, desc, windowMin, windowMax, heights.get());
     }
 
+    // M14d: coarse tiers from the column heights alone (generateTerrainCoarse): a coarse voxel is the
+    // exact LOD collapse of its cube. f = keepLevel - 1 for the tiers L2..L4.
+    uint32_t coarseLevels(uint32_t keepLevel) const override {
+        return keepLevel >= 2 && keepLevel <= 4 ? keepLevel - 1 : 0;
+    }
+
+    void generateCoarse(ivec3 chunkMin, uint32_t levels, ivec3 localMin, ivec3 localMax,
+                        voxel::VoxelTree& coarse) const override {
+        const std::shared_ptr<const TerrainCoarseColumn> column = coarseColumnOf(chunkMin.x, chunkMin.z, levels);
+        writeTerrainCoarse(coarse, *column, chunkMin, localMin, localMax);
+    }
+
 private:
     static constexpr int32_t kChunk = 256;
     static constexpr std::size_t kHeightCapacity = 64;
+    // Coarse columns are small (about 1 KiB at f = 3, 4 KiB at f = 2, 64 KiB at f = 1 per chunk column): the
+    // cache holds a whole 82 m world's L4 and L3 columns, so a chunk's border reads (4 neighbouring columns)
+    // and the y-chunks of a column share one build.
+    static constexpr std::size_t kCoarseCacheBytes = std::size_t(256) << 20;
+    static std::size_t coarseBytes(const TerrainCoarseColumn& c) {
+        return sizeof(c) + c.start.capacity() * sizeof(uint32_t) + c.runs.capacity() * sizeof(YRun) +
+               (c.material.capacity() + c.normal.capacity()) * sizeof(uint16_t);
+    }
+
+    // Key of a coarse column: the chunk column's corner (x << 32 | z) and the level count (a struct: packing the
+    // level into the corner's bits would overlap x).
+    struct CoarseKey {
+        uint64_t column = 0;
+        uint32_t levels = 0;
+        bool operator==(const CoarseKey& o) const { return column == o.column && levels == o.levels; }
+    };
+    struct CoarseKeyHash {
+        std::size_t operator()(const CoarseKey& k) const {
+            return std::hash<uint64_t>{}(k.column ^ (uint64_t{k.levels} * 0x9E3779B97F4A7C15ull));
+        }
+    };
+    using CoarseEntry = std::pair<CoarseKey, std::shared_ptr<const TerrainCoarseColumn>>;
 
     struct Extent {
         bool any = false;
@@ -174,7 +209,17 @@ private:
             m_heightBuilt.wait(lock);
         }
         lock.unlock();
-        auto built = std::make_shared<const TerrainHeights>(m_desc, bx, bz, bx + kChunk, bz + kChunk);
+        std::shared_ptr<const TerrainHeights> built;
+        try {
+            built = std::make_shared<const TerrainHeights>(m_desc, bx, bz, bx + kChunk, bz + kChunk);
+        } catch (...) {
+            // Do not leave the key in the building set: the waiters would block forever.
+            lock.lock();
+            m_heightBuilding.erase(key);
+            lock.unlock();
+            m_heightBuilt.notify_all();
+            throw;
+        }
         lock.lock();
         m_heightBuilding.erase(key);
         m_heightLru.emplace_front(key, built);
@@ -188,6 +233,51 @@ private:
         return built;
     }
 
+    // The coarse product of the chunk column at (bx, bz) for level f: from an LRU (small entries: a
+    // column's y-chunks, its tiers' border layers and its neighbours' all read the same one), or built
+    // outside the lock; built once while it stays in the cache (the workers ask together).
+    std::shared_ptr<const TerrainCoarseColumn> coarseColumnOf(int32_t bx, int32_t bz, uint32_t levels) const {
+        bx = alignDown(bx);
+        bz = alignDown(bz);
+        const CoarseKey key{(uint64_t{static_cast<uint32_t>(bx)} << 32) | static_cast<uint32_t>(bz), levels};
+        std::unique_lock<std::mutex> lock(m_coarseMutex);
+        for (;;) {
+            const auto it = m_coarseIndex.find(key);
+            if (it != m_coarseIndex.end()) {
+                m_coarseLru.splice(m_coarseLru.begin(), m_coarseLru, it->second);
+                return it->second->second;
+            }
+            if (m_coarseBuilding.insert(key).second)
+                break;
+            m_coarseBuilt.wait(lock);
+        }
+        lock.unlock();
+        std::shared_ptr<const TerrainCoarseColumn> built;
+        try {
+            built = std::make_shared<const TerrainCoarseColumn>(buildTerrainCoarseColumn(m_desc, bx, bz, levels));
+        } catch (...) {
+            // Do not leave the key in the building set: the waiters would block forever.
+            lock.lock();
+            m_coarseBuilding.erase(key);
+            lock.unlock();
+            m_coarseBuilt.notify_all();
+            throw;
+        }
+        lock.lock();
+        m_coarseBuilding.erase(key);
+        m_coarseLru.emplace_front(key, built);
+        m_coarseIndex[key] = m_coarseLru.begin();
+        m_coarseBytes += coarseBytes(*built);
+        while (m_coarseBytes > kCoarseCacheBytes && m_coarseLru.size() > 1) {
+            m_coarseBytes -= coarseBytes(*m_coarseLru.back().second);
+            m_coarseIndex.erase(m_coarseLru.back().first);
+            m_coarseLru.pop_back();
+        }
+        lock.unlock();
+        m_coarseBuilt.notify_all();
+        return built;
+    }
+
     TerrainDesc m_desc;
     mutable std::mutex m_mutex;
     mutable std::unordered_map<uint64_t, Extent> m_cache;
@@ -197,6 +287,12 @@ private:
     mutable std::unordered_map<uint64_t, std::list<HeightEntry>::iterator> m_heightIndex;
     mutable std::unordered_set<uint64_t> m_heightBuilding; // columns being built (m_heightMutex)
     mutable std::condition_variable m_heightBuilt;
+    mutable std::mutex m_coarseMutex;
+    mutable std::list<CoarseEntry> m_coarseLru;
+    mutable std::unordered_map<CoarseKey, std::list<CoarseEntry>::iterator, CoarseKeyHash> m_coarseIndex;
+    mutable std::unordered_set<CoarseKey, CoarseKeyHash> m_coarseBuilding;
+    mutable std::size_t m_coarseBytes = 0;
+    mutable std::condition_variable m_coarseBuilt;
 };
 
 // Writes `material` (no stored normal) over [minCorner, maxExclusive).
@@ -342,6 +438,10 @@ bool parseSceneKind(const char* name, SceneKind& out) {
         out = SceneKind::Occluder;
         return true;
     }
+    if (std::strcmp(name, "lamps") == 0) {
+        out = SceneKind::Lamps;
+        return true;
+    }
     return false;
 }
 
@@ -354,6 +454,7 @@ const char* sceneKindName(SceneKind kind) {
     case SceneKind::Furnace: return "furnace";
     case SceneKind::Lights: return "lights";
     case SceneKind::Occluder: return "occluder";
+    case SceneKind::Lamps: return "lamps";
     }
     return "unknown";
 }
@@ -517,6 +618,39 @@ SceneInfo buildScene(voxel::VoxelTree& tree, SceneKind kind, uint32_t size, uint
         info.defaultCamera = occluderCamera(floorMin, size);
         break;
     }
+    case SceneKind::Lamps: {
+        const ivec3 floorMin(kCentre - half, kFloorBaseY, kCentre - half);
+        const ivec3 floorMax(floorMin.x + s, kFloorBaseY + kFloorThickness, floorMin.z + s);
+        fillRegion(tree, floorMin, floorMax, kWhite);
+        const int32_t floorTop = floorMax.y;
+        const int32_t block = s / 8;
+        for (const int32_t fx : {30, 70}) {
+            for (const int32_t fz : {30, 70}) {
+                const int32_t x = floorMin.x + (s * fx) / 100 - block / 2;
+                const int32_t z = floorMin.z + (s * fz) / 100 - block / 2;
+                fillRegion(tree, ivec3(x, floorTop, z), ivec3(x + block, floorTop + s / 4, z + block),
+                           kStone);
+            }
+        }
+        uint32_t state = 12345u;
+        const auto next = [&state]() {
+            state = state * 1664525u + 1013904223u;
+            return state >> 8;
+        };
+        const uint32_t count = size * size / 16;
+        const uint32_t height = size / 4;
+        for (uint32_t k = 0; k < count; ++k) {
+            const int32_t x = floorMin.x + static_cast<int32_t>(next() % size);
+            const int32_t z = floorMin.z + static_cast<int32_t>(next() % size);
+            const int32_t y = floorTop + 3 + static_cast<int32_t>(next() % height);
+            const uint16_t material = k % 8 == 0 ? kLamp : (k % 8 == 4 ? kLampBlue : kLampDim);
+            fillRegion(tree, ivec3(x, y, z), ivec3(x + 1, y + 1, z + 1), material);
+        }
+        std::snprintf(text, sizeof text, "lamps %ux%u floor, %u single-voxel emitters (%.2f m)", size,
+                      size, count, static_cast<double>(meters));
+        info.defaultCamera = lightsCamera(floorMin, size);
+        break;
+    }
     case SceneKind::Spheres: {
         const ivec3 minCorner(kCentre - half, kCentre - half, kCentre - half);
         const ivec3 maxExclusive = minCorner + ivec3(s);
@@ -552,7 +686,7 @@ SceneInfo buildTerrain(voxel::VoxelTree& tree, uint32_t size, bool watertight) {
 }
 
 std::shared_ptr<voxel::ChunkSource> terrainSource(uint32_t size, bool watertight, SceneInfo* info) {
-    TV_ASSERT(size >= 64 && size <= 32768 && size % 64 == 0, "terrain size=%u", size);
+    TV_ASSERT(size >= 64 && size <= 65536 && size % 64 == 0, "terrain size=%u", size);
     const TerrainDesc desc = terrainDesc(size, watertight);
     if (info != nullptr) {
         info->description = terrainDescription(size);

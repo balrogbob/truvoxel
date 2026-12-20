@@ -226,6 +226,7 @@ tv_add_shaders(TARGET truvoxel
         shaders/beam_compare.comp
         shaders/shade.comp
         shaders/pathtrace.comp
+        shaders/restir.comp
         shaders/denoise_prep.comp
         shaders/atrous.comp
         shaders/remodulate.comp
@@ -241,12 +242,14 @@ tv_add_shaders(TARGET truvoxel
         shaders/primary.comp
         shaders/shade.comp
         shaders/pathtrace.comp
+        shaders/restir.comp
         shaders/cache_refresh.comp
     # M13b: also compiled without the specular / glass code ("<stem>_nospec.comp.spv", gpu/pipelines.hpp
     # ComputePipelineDesc::specVariants), used while the material table has no non-diffuse material.
     NOSPEC_SOURCES
         shaders/shade.comp
         shaders/pathtrace.comp
+        shaders/restir.comp
         shaders/denoise_prep.comp
         shaders/atrous.comp
         shaders/remodulate.comp
@@ -255,6 +258,7 @@ tv_add_shaders(TARGET truvoxel
     NOSPEC_HW_SOURCES
         shaders/shade.comp
         shaders/pathtrace.comp
+        shaders/restir.comp
         shaders/cache_refresh.comp
 )
 
@@ -294,8 +298,10 @@ if(BUILD_TESTING)
         tests/hw_boxes_test.cpp
         tests/truncate_test.cpp
         tests/stream_test.cpp
+        tests/stream_budget_test.cpp
         tests/world_stream_test.cpp
         tests/coarse_gen_test.cpp
+        tests/terrain_coarse_test.cpp
         tests/water_sim_test.cpp
         tests/buoyancy_test.cpp
         tests/water_optics_test.cpp
@@ -708,6 +714,59 @@ if(BUILD_TESTING)
     set_tests_properties(gpu_models_coarse_check PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_models_coarse_check_hw PROPERTIES LABELS gpu TIMEOUT 300
                          SKIP_RETURN_CODE 77)
+
+    # M14d: the same check on the heightfield terrain (its coarse tiers are computed from the column heights):
+    # a 2.56 m world (L2), and a 10 m world seen from above (L2 and L3).
+    add_test(NAME gpu_terrain_coarse_check COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --coarse-check --render-size 96x54 --validation)
+    add_test(NAME gpu_terrain_coarse_check_hw COMMAND truvoxel --scene terrain --scene-size 1024 --stream
+             --coarse-check --backend hw --render-size 96x54 --validation)
+    add_test(NAME gpu_terrain_coarse_check_far COMMAND truvoxel --scene terrain --scene-size 4096 --stream
+             --camera 32768,31300,31000,0,-25 --coarse-check --render-size 96x54 --validation)
+    set_tests_properties(gpu_terrain_coarse_check gpu_terrain_coarse_check_far PROPERTIES LABELS gpu TIMEOUT 300)
+    set_tests_properties(gpu_terrain_coarse_check_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+    # M14d stream memory budget: a 10 m terrain with a small stream bias (a lot of Full chunks, ~390 MiB
+    # unbudgeted) streamed under --stream-memory 64: the settled world must stay under the budget (the app logs
+    # an error otherwise), validation clean, and the GPU traversal equals the CPU one (--verify) on a view with
+    # hits (the verify counts them).
+    add_test(NAME gpu_stream_memory COMMAND truvoxel --scene terrain --scene-size 4096 --stream --stream-bias 0.25
+             --camera 32768,30700,32000,0,-25 --stream-wait --stream-memory 64 --verify --frames 3
+             --render-size 240x135 --validation)
+    add_test(NAME gpu_stream_memory_hw COMMAND truvoxel --scene terrain --scene-size 4096 --stream --stream-bias 0.25
+             --camera 32768,30700,32000,0,-25 --stream-wait --stream-memory 64 --verify --frames 3
+             --backend hw --render-size 240x135 --validation)
+    set_tests_properties(gpu_stream_memory PROPERTIES LABELS gpu TIMEOUT 300
+        FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
+    set_tests_properties(gpu_stream_memory_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77
+        FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
+
+    # M14c ReSTIR DI (docs/PLAN.md section 4.4, "ReSTIR DI (M14c)" in src/render/pt_common.hpp): --restir ris
+    # on the many-light `lamps` scene (1024 single-voxel emitters) against the CPU reference's ris estimator
+    # (tile z-test, validation clean), on both backends, and on the box scene. The variance test renders one
+    # frame of history (a single sample) per mode at four render sizes (each size is another noise
+    # realization) and compares the median over the sizes of the relative luminance RMSE against the CPU
+    # reference as ratios to `off` (tests/restir_rmse.cmake; measured on lavapipe over nine sizes: ris/off
+    # 0.54-1.14, temporal/off 0.37-0.49, full/off 0.39-0.61; limits 0.85 / 0.70 / 0.70, one CTest of about
+    # 90 s). The smoke runs put the full mode with the denoiser and the light cache through the stability check.
+    add_test(NAME gpu_restir_ris_lamps COMMAND truvoxel ${_pt_common} --scene lamps --scene-size 128
+             --sun 0,-20 --bounces 2 --pt-reference 128 --restir ris)
+    add_test(NAME gpu_restir_ris_lamps_hw COMMAND truvoxel --backend hw ${_pt_common} --scene lamps
+             --scene-size 128 --sun 0,-20 --bounces 2 --pt-reference 64 --restir ris)
+    add_test(NAME gpu_restir_ris_box COMMAND truvoxel ${_pt_common} --scene box --scene-size 128
+             --pt-reference 64 --restir ris)
+    add_test(NAME gpu_restir_variance
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:truvoxel>
+                     -P ${PROJECT_SOURCE_DIR}/tests/restir_rmse.cmake)
+    set_tests_properties(gpu_restir_variance PROPERTIES LABELS gpu TIMEOUT 300)
+    add_test(NAME gpu_restir_smoke_full COMMAND truvoxel --render-size 240x135 --validation --scene box
+             --scene-size 128 --stability-check --restir full)
+    add_test(NAME gpu_restir_smoke_full_hw COMMAND truvoxel --backend hw --render-size 240x135 --validation
+             --scene box --scene-size 128 --stability-check --restir full)
+    set_tests_properties(gpu_restir_ris_lamps gpu_restir_ris_box gpu_restir_smoke_full
+                         PROPERTIES LABELS gpu TIMEOUT 120)
+    set_tests_properties(gpu_restir_ris_lamps_hw gpu_restir_smoke_full_hw
+                         PROPERTIES LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)
 
     # M14a benchmark suite (docs/PLAN.md section 8): every scenario at a tiny size for a few frames; the run
     # writes its JSON, parses it back (src/app/benchmark.cpp) and exits 0 whatever the targets say. The compare
