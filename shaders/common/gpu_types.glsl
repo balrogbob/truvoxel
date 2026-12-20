@@ -180,7 +180,8 @@ struct TvFrameStats {
     uint64_t totalSteps;
     uint maxSteps;
     uint hashOverflow;
-    uint reserved[2];
+    uint beamMismatch;
+    uint beamOverflow;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvStatsRef {
     TvFrameStats s;
@@ -211,6 +212,10 @@ struct TvHistory {
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TvHistoryRef {
     TvHistory h[];
+};
+// M14b beam pre-pass: one start distance per 8x8 tile (shaders/beam.comp).
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer TvBeamRef {
+    float t[];
 };
 // Persistent copy of a frame's visibility texels.
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer TvVisBufRef {

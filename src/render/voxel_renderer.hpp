@@ -12,6 +12,18 @@
 //                  slot's uniform buffer. The hardware variant pipelines (variant "hw") replace
 //                  primary, shade, pathtrace and cache_refresh; hwCullMask (set in addPasses)
 //                  selects the traced scene. Nothing else is recorded for it.
+//   "beam"         (M14b, compute backend with BeamMode On or Check) shaders/beam.comp: one
+//                  invocation per 8x8 tile writes the tile's beam start (float, a persistent buffer
+//                  "voxel_beam_tiles", ComputeWrite) read by primary (PrimaryPush::beam): no solid
+//                  world cell is met before it by any ray of the tile, so each ray's world walk
+//                  starts there (see docs/PLAN.md "Beam pre-pass (M14b)"). Objects and water are
+//                  traced from t = 0. The hardware backend does not use it. BeamMode::Check also
+//                  records "primary_ref" (the same pass without the beam into the texel buffer
+//                  "voxel_beam_ref", before the beam passes) and, after "primary", "beam_compare"
+//                  (counts the pixels whose texel differs, steps excluded, in
+//                  FrameStats::beamMismatch); beginFrame accumulates them, the destructor logs
+//                  (FrameStats::beamOverflow: tiles whose beam walk overflowed its stack, see beam.comp)
+//                  "beam-check: ... PASSED|FAILED". Check forces counting on.
 //   "primary"      shaders/primary.comp: one ray per pixel -> visibility image
 //                  (R32G32B32A32_UINT, transient "visibility", ComputeWrite); with countUnique,
 //                  inserts each hit voxel into the hash set and accumulates FrameStats
@@ -248,7 +260,18 @@ struct VoxelFrameStats {
     double averageSteps = 0.0;     // totalSteps / (width * height)
     uint32_t maxSteps = 0;
     uint32_t hashOverflow = 0;
+    uint32_t beamOverflow = 0;     // M14b: beam tiles whose walk overflowed its stack (start 0)
 };
+
+// M14b beam pre-pass mode (process-wide, set from --beam before the first frame).
+//   Off    no pre-pass: every world walk starts at t = 0.
+//   On     the pre-pass runs on the compute backend.
+//   Check  On, plus the no-beam reference pass and the comparison (see the top of the file).
+enum class BeamMode : uint8_t { Off, On, Check };
+void setBeamMode(BeamMode mode);
+BeamMode beamMode();
+const char* beamModeName(BeamMode mode);
+bool parseBeamMode(const char* name, BeamMode& out); // "on", "off", "check"
 
 class VoxelRenderer {
 public:
@@ -265,6 +288,10 @@ public:
     // The scene buffers were updated in place (GpuVoxelScene::recordUpdate) since the last
     // addPasses: the next path-traced frame sets kPtEdited (see top of file).
     void sceneEdited();
+    // M14b --beam check: consumes the beam checks of every slot (their stats are read back here) and
+    // returns true if any counted frame had a pixel whose beam texel differs from the reference. Call it
+    // after the device is idle (context.waitIdle()) once the last frame has been rendered.
+    bool beamCheckFailed();
     // M11 hardware ray tracing. Available iff the Context has ray tracing enabled and the hw
     // pipelines built. The caller reports scene changes so HwScene stays in step (whatever the
     // backend of the frame, so switching backends needs no rebuild):
@@ -327,6 +354,7 @@ private:
         Buffer water;          // uint32_t[waterWidth * waterDepth] cells, Upload (M10); grown on demand
         uint64_t waterBytes = 0; // capacity of `water` in bytes (0 = not created)
         bool counted = false;  // this slot's last frame copied stats back
+        bool beamChecked = false; // that frame ran the beam check (stats.beamMismatch not yet consumed)
         bool cacheCounted = false; // this slot's last frame ran the cache passes (M6)
         uint64_t frameNumber = 0;
         uint64_t cacheFrame = 0;   // frame number of the last cache frame in this slot
@@ -338,6 +366,8 @@ private:
     PipelineManager& m_pipelines;
     DeletionQueue& m_deletions;
     PipelineHandle m_primary = kInvalidPipeline;
+    PipelineHandle m_beam = kInvalidPipeline;            // M14b
+    PipelineHandle m_beamCompare = kInvalidPipeline;
     PipelineHandle m_shade = kInvalidPipeline;
     PipelineHandle m_pathTrace = kInvalidPipeline;
     PipelineHandle m_denoisePrep = kInvalidPipeline;
@@ -376,6 +406,16 @@ private:
     std::vector<Slot> m_slots;
     uint32_t m_slot = 0;
     uint64_t m_frameNumber = 0;
+    Buffer m_beamTiles;        // float[tilesX * tilesY], GpuOnly STORAGE (M14b); grown, never shrunk
+    Buffer m_beamRef;          // VisibilityTexel[w * h], GpuOnly STORAGE (beam check); grown
+    uint64_t m_beamTileCount = 0;
+    uint64_t m_beamRefTexels = 0;
+    // Beam check accumulation (BeamMode::Check).
+    uint64_t m_beamCheckFrames = 0;
+    uint64_t m_beamCheckPixels = 0;
+    uint64_t m_beamCheckMismatch = 0;
+    uint64_t m_beamCheckOverflow = 0; // beam tiles that overflowed the walk's stack (counted frames)
+    void consumeBeamCheck(Slot& slot);
     Buffer m_hashSet;          // GpuOnly, STORAGE | TRANSFER_DST
     Buffer m_stats;            // GpuOnly, STORAGE | TRANSFER_DST | TRANSFER_SRC
     uint64_t m_hashCapacity = 0;

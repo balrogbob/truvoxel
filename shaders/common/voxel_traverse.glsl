@@ -131,8 +131,10 @@ int tvVoxelCoord(float p, int lo, int hi) {
 // with t <= tMax; origin/dir are tree space; dir need not be normalized. A miss with steps = 0
 // for a non-finite input, a zero direction or an empty entry, as the CPU does.
 // tvTraceRay is this with the whole tree as the box, so the two are the same code.
-TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
-                    vec3 dir, float tMax, ivec3 boxMin, uint boxExp, uint kind) {
+// tvTraceRayBoxFrom starts the walk at t >= tBegin (beam pre-pass, shaders/beam.comp); tvTraceRayBox
+// is tBegin = 0.
+TvHit tvTraceRayBoxFrom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                        vec3 dir, float tMax, ivec3 boxMin, uint boxExp, uint kind, float tBegin) {
     rootLevel = min(rootLevel, 8u);   // nodeAt[9] holds levels 0..8
     TvHit r;
     r.hit = false;
@@ -198,6 +200,11 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
     }
     // std::max(0, tEntry)
     precise float tStart = 0.0 < tEntry ? tEntry : 0.0;
+    // M14b beam pre-pass: the walk starts no earlier than tBegin (0 = the plain walk). tBegin comes
+    // from beam.comp: no solid cell (voxel, LOD cell, truncated node) is met before it, so the cells
+    // skipped are all empty and the hit is the one the walk from 0 finds. A ray that never meets the
+    // box after tBegin misses.
+    tStart = tStart < tBegin ? tBegin : tStart;
     // Half-open box, plus the start-inside case accepted at t = 0. !(...) also rejects NaN tMax.
     const bool startsInside = inside && tStart == 0.0;
     if (!(tStart < tBoxExit || startsInside) || !(tStart <= tMax)) {
@@ -408,6 +415,11 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
     return r;   // cap reached: miss
 }
 
+TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                    vec3 dir, float tMax, ivec3 boxMin, uint boxExp, uint kind) {
+    return tvTraceRayBoxFrom(nodes, attrs, lod, rootLevel, origin, dir, tMax, boxMin, boxExp, kind, 0.0);
+}
+
 // Traces one ray through the whole tree (rootLevel) with the LOD state lod (tvLodFromFrame, or
 // tvLodOff()): tvTraceRayBox over the tree's box [0, 4^rootLevel)^3. Returns the first solid
 // voxel, or with LOD on the first solid cell (lod.hpp), with t <= tMax. origin/dir are tree
@@ -416,8 +428,17 @@ TvHit tvTraceRayBox(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
 TvHit tvTraceRay(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
                  vec3 dir, float tMax) {
     const uint root = min(rootLevel, 8u);
-    return tvTraceRayBox(nodes, attrs, lod, root, origin, dir, tMax, ivec3(0), 2u * root,
-                         TV_HW_BOX_WALK);
+    return tvTraceRayBoxFrom(nodes, attrs, lod, root, origin, dir, tMax, ivec3(0), 2u * root,
+                             TV_HW_BOX_WALK, 0.0);
+}
+
+// tvTraceRay starting at t >= tBegin (the beam start of the pixel's tile; tBegin >= TV_FAR: the
+// world is never met, a miss with steps 0).
+TvHit tvTraceRayFrom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel, vec3 origin,
+                     vec3 dir, float tMax, float tBegin) {
+    const uint root = min(rootLevel, 8u);
+    return tvTraceRayBoxFrom(nodes, attrs, lod, root, origin, dir, tMax, ivec3(0), 2u * root,
+                             TV_HW_BOX_WALK, tBegin);
 }
 
 #endif // TV_VOXEL_TRAVERSE_GLSL

@@ -1,0 +1,41 @@
+#version 460
+
+// M14b beam check (BeamMode::Check): compares the visibility texels of the beam pass (the image)
+// with the reference pass without the beam (a texel buffer) and counts the pixels that differ in
+// FrameStats::beamMismatch. The steps field of a world texel is not compared (the beam changes
+// it); an object texel carries no steps and is compared whole.
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "common/bindless.glsl"
+#include "common/gpu_types.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Must match tv::BeamComparePush (src/render/gpu_types.hpp), scalar layout, 32 bytes.
+layout(push_constant, scalar) uniform BeamComparePush {
+    uint64_t frame;      // TvFrameUniforms*
+    uint64_t reference;  // TvVisBufRef: the reference texels
+    uint64_t stats;      // TvFrameStats*
+    uint visibility;     // tvUImages2D index (the beam pass's texels)
+    uint reserved;
+} pc;
+
+void main() {
+    const TvFrameUniforms frame = TvFrameRef(pc.frame).f;
+    const uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= frame.width || pixel.y >= frame.height) {
+        return;
+    }
+    uvec4 a = imageLoad(tvUImages2D[pc.visibility], ivec2(pixel));
+    uvec4 b = TvVisBufRef(pc.reference).v[pixel.y * frame.width + pixel.x];
+    if (!tvVisIsObject(a)) {
+        a.y &= ~(0xFFu << 23);
+    }
+    if (!tvVisIsObject(b)) {
+        b.y &= ~(0xFFu << 23);
+    }
+    if (a != b) {
+        atomicAdd(TvStatsRef(pc.stats).s.beamMismatch, 1u);
+    }
+}

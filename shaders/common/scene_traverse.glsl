@@ -112,11 +112,13 @@ bool tvRayBox(vec3 origin, vec3 invDir, vec3 dir, vec3 bmin, vec3 bmax, float tM
 }
 
 // The world and object walk shared by tvTraceScene and tvOccludedScene (stopAtFirst true:
-// returns as soon as any hit with t <= tMax is found).
+// returns as soon as any hit with t <= tMax is found). tBegin (M14b beam pre-pass): the world walk
+// starts at t >= tBegin; the objects are traced from t = 0 as always.
 TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
-                               TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+                               TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst,
+                               float tBegin) {
     TvSceneHit s;
-    s.hit = tvTraceRay(nodes, attrs, lod, rootLevel, origin, dir, tMax);
+    s.hit = tvTraceRayFrom(nodes, attrs, lod, rootLevel, origin, dir, tMax, tBegin);
     s.instance = 0u;
     s.worldNormal = vec3(s.hit.normal);
     s.localOrigin = origin;
@@ -214,21 +216,29 @@ TvSceneHit tvTraceSceneObjects(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint
 // world or an object). Water hits have instance 0 and the water material. Shadow queries skip it.
 // The world and the objects without the water: the geometry hits only (the sun shadow walk of
 // M13b ignores water, pt_common.hpp "Glass shadow transmittance").
-TvSceneHit tvTraceSceneGeom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
-                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
+TvSceneHit tvTraceSceneGeomFrom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                                TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst,
+                                float tBegin) {
 #if defined(TV_HW_RT)
     // hw variant with the TLAS in use (hwCullMask != 0): the ray query walk. Otherwise the compute walk.
     return f.hwCullMask != 0u
                ? tvTraceSceneObjectsHw(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst)
-               : tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
+               : tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst, tBegin);
 #else
-    return tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
+    return tvTraceSceneObjects(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst, tBegin);
 #endif
 }
 
-TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+TvSceneHit tvTraceSceneGeom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                             TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst) {
-    TvSceneHit s = tvTraceSceneGeom(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst);
+    return tvTraceSceneGeomFrom(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, stopAtFirst, 0.0);
+}
+
+TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, bool stopAtFirst,
+                            float tBegin) {
+    TvSceneHit s = tvTraceSceneGeomFrom(nodes, attrs, lod, rootLevel, f, origin, dir, tMax,
+                                        stopAtFirst, tBegin);
     if (!stopAtFirst && f.waterWidth != 0u) {
         const float wMax = s.hit.hit ? s.hit.t : tMax;
         const TvHit wh = tvTraceWater(f, origin, dir, wMax);
@@ -247,12 +257,20 @@ TvSceneHit tvTraceSceneImpl(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint ro
 
 TvSceneHit tvTraceScene(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                         TvFrameUniforms f, vec3 origin, vec3 dir, float tMax) {
-    return tvTraceSceneImpl(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, false);
+    return tvTraceSceneImpl(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, false, 0.0);
+}
+
+// tvTraceScene with the world walk starting at t >= tBegin (the beam start of the pixel's tile,
+// shaders/beam.comp; a hw frame ignores it). The result is tvTraceScene's if no solid cell of the
+// world lies before tBegin along this ray (grazing ties aside); steps count the walk from tBegin.
+TvSceneHit tvTraceSceneFrom(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
+                            TvFrameUniforms f, vec3 origin, vec3 dir, float tMax, float tBegin) {
+    return tvTraceSceneImpl(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, false, tBegin);
 }
 
 bool tvOccludedScene(TvNodeRef nodes, TvAttrRef attrs, TvLod lod, uint rootLevel,
                      TvFrameUniforms f, vec3 origin, vec3 dir, float tMax) {
-    return tvTraceSceneImpl(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, true).hit.hit;
+    return tvTraceSceneImpl(nodes, attrs, lod, rootLevel, f, origin, dir, tMax, true, 0.0).hit.hit;
 }
 
 #endif // TV_SCENE_TRAVERSE_GLSL

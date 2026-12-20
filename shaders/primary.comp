@@ -17,7 +17,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// Must match tv::PrimaryPush (src/render/gpu_types.hpp), scalar layout, 64 bytes.
+// Must match tv::PrimaryPush (src/render/gpu_types.hpp), scalar layout, 72 bytes.
 layout(push_constant, scalar) uniform PrimaryPush {
     uint64_t frame;      // TvFrameUniforms*
     uint64_t nodes;      // voxel::Node[]
@@ -29,6 +29,7 @@ layout(push_constant, scalar) uniform PrimaryPush {
     uint rootLevel;
     uint hashMask;       // capacity - 1
     uint reserved;
+    uint64_t beam;       // M14b: float[tilesX * tilesY] beam start per 8x8 tile (shaders/beam.comp); 0 = none
 } pc;
 
 // Per-workgroup reduction of the statistics (flushed by local invocation 0 once per workgroup).
@@ -50,7 +51,9 @@ void main() {
     const TvFrameUniforms frame = TvFrameRef(pc.frame).f;
     const uvec2 pixel = gl_GlobalInvocationID.xy;
     const bool inRange = pixel.x < frame.width && pixel.y < frame.height;
-    const bool counting = frame.countUnique != 0u;   // uniform across the workgroup
+    // Uniform across the workgroup. pc.stats == 0 with countUnique set: the beam check's reference
+    // pass (VoxelRenderer, BeamMode::Check) writes the texels only.
+    const bool counting = frame.countUnique != 0u && pc.stats != uint64_t(0);
 
     if (counting) {
         if (gl_LocalInvocationIndex == 0u) {
@@ -69,9 +72,16 @@ void main() {
         tvCameraRay(frame, pixel, origin, dir);
         // M8: the world and the frame's moving objects (scene_traverse.glsl). Object hits store
         // their object-local voxel and normal (tvPackObjectVisibility).
-        const TvSceneHit sh = tvTraceScene(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
-                                           tvLodFromFrame(frame), pc.rootLevel, frame, origin, dir,
-                                           TV_FAR);
+        // M14b: the world walk starts at the beam start of the pixel's 8x8 tile (no solid cell of the
+        // world before it, for any ray of the tile); objects and water are traced from t = 0.
+        float tBegin = 0.0;
+        if (pc.beam != uint64_t(0)) {
+            const uint tilesX = (frame.width + 7u) / 8u;
+            tBegin = TvBeamRef(pc.beam).t[(pixel.y >> 3u) * tilesX + (pixel.x >> 3u)];
+        }
+        const TvSceneHit sh = tvTraceSceneFrom(TvNodeRef(pc.nodes), TvAttrRef(pc.attrs),
+                                               tvLodFromFrame(frame), pc.rootLevel, frame, origin,
+                                               dir, TV_FAR, tBegin);
         const TvHit hit = sh.hit;
         const bool objectHit = sh.instance != 0u;
 

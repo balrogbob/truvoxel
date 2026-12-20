@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -158,6 +159,7 @@ VoxelFrameStats decodeStats(const FrameStats& raw, uint64_t frameNumber, uint32_
     out.averageSteps = pixels > 0.0 ? static_cast<double>(raw.totalSteps) / pixels : 0.0;
     out.maxSteps = raw.maxSteps;
     out.hashOverflow = raw.hashOverflow;
+    out.beamOverflow = raw.beamOverflow;
     return out;
 }
 
@@ -269,6 +271,32 @@ void retirePersistent(Buffer& buffer, const Context& context, DeviceAllocator& a
 
 } // namespace
 
+namespace {
+BeamMode g_beamMode = BeamMode::On;
+constexpr uint32_t kBeamTile = 8;       // pixels per tile side (the primary workgroup)
+constexpr uint32_t kBeamGroup = 32;     // beam.comp local_size_x
+} // namespace
+
+void setBeamMode(BeamMode mode) { g_beamMode = mode; }
+BeamMode beamMode() { return g_beamMode; }
+const char* beamModeName(BeamMode mode) {
+    switch (mode) {
+        case BeamMode::Off: return "off";
+        case BeamMode::On: return "on";
+        case BeamMode::Check: return "check";
+    }
+    return "?";
+}
+bool parseBeamMode(const char* name, BeamMode& out) {
+    for (const BeamMode m : {BeamMode::Off, BeamMode::On, BeamMode::Check}) {
+        if (std::string_view(name) == beamModeName(m)) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
+
 VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator, BindlessHeap& heap,
                              PipelineManager& pipelines, DeletionQueue& deletions,
                              uint32_t framesInFlight)
@@ -284,6 +312,13 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     ComputePipelineDesc primaryDesc;
     primaryDesc.shader = "primary.comp";
     m_primary = pipelines.createCompute(primaryDesc);
+
+    ComputePipelineDesc beamDesc;
+    beamDesc.shader = "beam.comp";
+    m_beam = pipelines.createCompute(beamDesc);
+    ComputePipelineDesc beamCompareDesc;
+    beamCompareDesc.shader = "beam_compare.comp";
+    m_beamCompare = pipelines.createCompute(beamCompareDesc);
 
     ComputePipelineDesc shadeDesc;
     shadeDesc.specVariants = true; // M13b: nospec module while the scene has no specular material
@@ -411,7 +446,39 @@ VoxelRenderer::VoxelRenderer(const Context& context, DeviceAllocator& allocator,
     m_stats = createBuffer(context, allocator, statsDesc);
 }
 
+void VoxelRenderer::consumeBeamCheck(Slot& slot) {
+    if (!slot.beamChecked) return;
+    slot.beamChecked = false;
+    const FrameStats raw = readMapped(slot.statsReadback.mapped());
+    ++m_beamCheckFrames;
+    m_beamCheckPixels += static_cast<uint64_t>(slot.width) * slot.height;
+    m_beamCheckMismatch += raw.beamMismatch;
+    m_beamCheckOverflow += raw.beamOverflow;
+    if (raw.beamMismatch != 0) {
+        TV_LOG_ERROR("beam-check: frame %llu: %u of %u pixels differ with the beam on",
+                     static_cast<unsigned long long>(slot.frameNumber), raw.beamMismatch,
+                     slot.width * slot.height);
+    }
+}
+
+bool VoxelRenderer::beamCheckFailed() {
+    for (Slot& slot : m_slots) consumeBeamCheck(slot);
+    return m_beamCheckMismatch != 0;
+}
+
 VoxelRenderer::~VoxelRenderer() {
+    for (Slot& slot : m_slots) consumeBeamCheck(slot);
+    if (m_beamCheckFrames != 0) {
+        TV_LOG_INFO("beam-check: %llu frames, %llu pixels compared, %llu differ with the beam on (steps excluded), "
+                    "overflow tiles %llu",
+                    static_cast<unsigned long long>(m_beamCheckFrames),
+                    static_cast<unsigned long long>(m_beamCheckPixels),
+                    static_cast<unsigned long long>(m_beamCheckMismatch),
+                    static_cast<unsigned long long>(m_beamCheckOverflow));
+        TV_LOG_INFO("beam-check: %s", m_beamCheckMismatch == 0 ? "PASSED" : "FAILED");
+    }
+    destroyBuffer(m_context, m_allocator, m_beamTiles);
+    destroyBuffer(m_context, m_allocator, m_beamRef);
     for (Slot& slot : m_slots) {
         destroyBuffer(m_context, m_allocator, slot.uniforms);
         destroyBuffer(m_context, m_allocator, slot.statsReadback);
@@ -447,10 +514,21 @@ void VoxelRenderer::sceneEdited() {
 void VoxelRenderer::beginFrame(uint32_t slot, uint64_t frameNumber) {
     m_slot = slot;
     m_frameNumber = frameNumber;
-    const Slot& s = m_slots[slot];
+    Slot& s = m_slots[slot];
+    consumeBeamCheck(s);
     if (s.counted) {
         m_lastStats = decodeStats(readMapped(s.statsReadback.mapped()), s.frameNumber, s.width,
                                   s.height);
+        // Dev aid for the M14b measurements: TV_LOG_STEPS=1 logs the traversal steps of every
+        // counted frame as it is read back (beam on/off compare, docs/PLAN.md "Beam pre-pass").
+        static const bool logSteps = std::getenv("TV_LOG_STEPS") != nullptr;
+        if (logSteps) {
+            TV_LOG_INFO("steps: frame %llu beam %s: avg %.3f max %u hits %u beam overflow tiles %u",
+                        static_cast<unsigned long long>(m_lastStats.frameNumber),
+                        beamModeName(g_beamMode),
+                        m_lastStats.averageSteps, m_lastStats.maxSteps, m_lastStats.hitPixels,
+                        m_lastStats.beamOverflow);
+        }
     } else {
         m_lastStats = VoxelFrameStats{}; // valid == false: the slot's last frame did not count
     }
@@ -513,7 +591,9 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     Slot& slot = m_slots[m_slot];
     const uint32_t width = params.renderExtent.width;
     const uint32_t height = params.renderExtent.height;
-    const bool counting = params.countUnique;
+    const bool beamEnabled = g_beamMode != BeamMode::Off;
+    const bool beamCheckMode = g_beamMode == BeamMode::Check;
+    const bool counting = params.countUnique || beamCheckMode; // the check reads its result from the stats
     const PathTraceSettings& pt = params.pathTrace;
     const bool historyView = params.view == DebugView::History;
     const bool cacheView = params.view == DebugView::Cache;
@@ -663,6 +743,10 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     const bool useHw = params.backend == TraceBackend::Hardware && m_hwScene != nullptr &&
                        m_hwScene->decomposable();
     m_lastBackend = useHw ? TraceBackend::Hardware : TraceBackend::Compute;
+    // M14b: the beam pre-pass serves the compute walk; the ray query backend skips empty space in
+    // the TLAS and takes no beam start.
+    const bool beamOn = beamEnabled && !useHw;
+    const bool beamCheck = beamCheckMode && beamOn;
     if (useHw) {
         // The coarse boxes are traversed exactly when the shader's LOD view is on (lodNodes),
         // not when the params ask for LOD: lodNodes is 0 without a LOD buffer.
@@ -990,6 +1074,7 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
     m_lastUniforms = uniforms;
 
     slot.counted = counting;
+    slot.beamChecked = beamCheck;
     slot.frameNumber = m_frameNumber;
     slot.width = width;
     slot.height = height;
@@ -1169,18 +1254,108 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             });
     }
 
+    // M14b beam pre-pass (and, for the check, the reference pass without it).
+    const uint32_t tilesX = (width + kBeamTile - 1) / kBeamTile;
+    const uint32_t tilesY = (height + kBeamTile - 1) / kBeamTile;
+    BufferHandle beamTilesH{};
+    BufferHandle beamRefH{};
+    // Grows `buf` (GpuOnly storage) to `bytes`, the old one going through the deletion queue; the
+    // import is initial = final = ComputeWrite (None for a new buffer).
+    const auto growAndImport = [&](Buffer& buf, uint64_t& have, uint64_t need, uint64_t unit,
+                                   const char* name) {
+        bool fresh = false;
+        if (!buf || have < need) {
+            if (buf) {
+                Buffer old = buf;
+                m_deletions.push(m_frameNumber,
+                                 [context = &m_context, allocator = &m_allocator, old]() mutable {
+                                     destroyBuffer(*context, *allocator, old);
+                                 });
+                buf = Buffer{};
+            }
+            BufferDesc desc;
+            desc.size = need * unit;
+            desc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            desc.memory = MemoryUsage::GpuOnly;
+            desc.name = name;
+            buf = createBuffer(m_context, m_allocator, desc);
+            have = need;
+            fresh = true;
+        }
+        return graph.importBuffer(name, buf.handle, buf.size, buf.address,
+                                  fresh ? Access::None : Access::ComputeWrite, Access::ComputeWrite);
+    };
+    if (beamOn) {
+        beamTilesH = growAndImport(m_beamTiles, m_beamTileCount,
+                                   static_cast<uint64_t>(tilesX) * tilesY, sizeof(float),
+                                   "voxel_beam_tiles");
+    }
+    if (beamCheck) {
+        beamRefH = growAndImport(m_beamRef, m_beamRefTexels, static_cast<uint64_t>(width) * height,
+                                 sizeof(VisibilityTexel), "voxel_beam_ref");
+        // The same primary pass without the beam (no counting: stats == 0), texels into the
+        // reference buffer; "primary" below overwrites the image with the beam's.
+        graph.addPass(
+            "primary_ref",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeWrite);
+                pass.use(beamRefH, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, primary, visibility, beamRefH, rootLevel, frameAddr, nodesAddr,
+             attrsAddr, width, height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(primary));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+                PrimaryPush push{};
+                push.frame = frameAddr;
+                push.nodes = nodesAddr;
+                push.attrs = attrsAddr;
+                push.visibilityCopy = ctx.address(beamRefH);
+                push.visibility = ctx.storageIndex(visibility);
+                push.rootLevel = rootLevel;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
+    if (beamOn) {
+        const PipelineHandle beamPipeline = m_beam;
+        graph.addPass(
+            "beam",
+            [&](PassBuilder& pass) {
+                pass.use(beamTilesH, Access::ComputeWrite);
+                if (counting) pass.use(statsH, Access::ComputeWrite); // beamOverflow
+            },
+            [&heap, &pipelines, beamPipeline, beamTilesH, statsH, counting, rootLevel, frameAddr,
+             nodesAddr, tilesX, tilesY](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(beamPipeline));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+                BeamPush push{};
+                push.frame = frameAddr;
+                push.nodes = nodesAddr;
+                push.tiles = ctx.address(beamTilesH);
+                push.stats = counting ? ctx.address(statsH) : 0;
+                push.rootLevel = rootLevel;
+                push.tilesX = tilesX;
+                push.tilesY = tilesY;
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+                vkCmdDispatch(cmd, (tilesX * tilesY + kBeamGroup - 1) / kBeamGroup, 1, 1);
+            });
+    }
+
     graph.addPass(
         "primary",
         [&](PassBuilder& pass) {
             pass.use(visibility, Access::ComputeWrite);
+            if (beamOn) pass.use(beamTilesH, Access::ComputeRead);
             if (counting) {
                 pass.use(hashH, Access::ComputeWrite);
                 pass.use(statsH, Access::ComputeWrite);
             }
             if (pathView) pass.use(visHistW, Access::ComputeWrite);
         },
-        [&heap, &pipelines, primary, visibility, hashH, statsH, visHistW, pathView, counting,
-         hashMask, rootLevel, frameAddr, nodesAddr, attrsAddr, width, height](PassContext& ctx) {
+        [&heap, &pipelines, primary, visibility, hashH, statsH, visHistW, beamTilesH, beamOn, pathView,
+         counting, hashMask, rootLevel, frameAddr, nodesAddr, attrsAddr, width, height](PassContext& ctx) {
             VkCommandBuffer cmd = ctx.cmd();
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(primary));
             heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -1195,10 +1370,35 @@ ImageHandle VoxelRenderer::addPasses(RenderGraph& graph, const GpuVoxelScene& sc
             push.visibility = ctx.storageIndex(visibility);
             push.rootLevel = rootLevel;
             push.hashMask = hashMask;
+            push.beam = beamOn ? ctx.address(beamTilesH) : 0;
             heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
 
             vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
         });
+
+    if (beamCheck) {
+        const PipelineHandle comparePipeline = m_beamCompare;
+        graph.addPass(
+            "beam_compare",
+            [&](PassBuilder& pass) {
+                pass.use(visibility, Access::ComputeRead);
+                pass.use(beamRefH, Access::ComputeRead);
+                pass.use(statsH, Access::ComputeWrite);
+            },
+            [&heap, &pipelines, comparePipeline, visibility, beamRefH, statsH, frameAddr, width,
+             height](PassContext& ctx) {
+                VkCommandBuffer cmd = ctx.cmd();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines.get(comparePipeline));
+                heap.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+                BeamComparePush push{};
+                push.frame = frameAddr;
+                push.reference = ctx.address(beamRefH);
+                push.stats = ctx.address(statsH);
+                push.visibility = ctx.storageIndex(visibility);
+                heap.pushConstants(cmd, &push, static_cast<uint32_t>(sizeof(push)));
+                vkCmdDispatch(cmd, dispatchCount(width), dispatchCount(height), 1);
+            });
+    }
 
     if (cacheActive && (cacheReset || carryFresh)) {
         // A reset clears the table and every counter. A carry recreation only clears carryNext

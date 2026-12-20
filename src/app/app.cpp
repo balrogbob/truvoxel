@@ -52,6 +52,7 @@
 #include "render/stability.hpp"
 #include "render/traversal_check.hpp"
 #include "render/voxel_renderer.hpp"
+#include "app/benchmark.hpp"
 #include "app/materials_scene.hpp"
 #include "render/voxel_scene.hpp"
 #include "voxel/lod.hpp"
@@ -280,6 +281,8 @@ void printUsage(std::FILE* out) {
                  "  --validation       enable Vulkan validation layers\n"
                  "  --no-validation    disable Vulkan validation layers\n"
                  "  --no-vsync         do not wait for vblank when presenting\n"
+                 "  --beam on|off|check  M14b beam pre-pass of the primary pass (compute backend; default\n"
+                 "                     on); check also renders without it and compares (logs beam-check: PASSED)\n"
                  "  --render-size WxH  primary/shade resolution, each 1..%u, at most %llu pixels in\n"
                  "                     total (default: the swapchain size)\n"
                  "  --scene NAME       terrain, blobs, spheres, box, furnace, lights, occluder, models or materials\n"
@@ -475,13 +478,31 @@ void printUsage(std::FILE* out) {
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
                  "                     --object-check, --physics-check, --water-check, --backend-check and\n"
                  "                     --stream-check and --coarse-check are mutually exclusive\n"
+                 "  --benchmark NAME|all  M14a benchmark suite (docs/PLAN.md section 8): fixed scenes along fixed camera\n"
+                 "                     paths with the full frame (path view, 1 spp, --bounces, denoiser, light cache,\n"
+                 "                     vsync off, validation off unless --validation); scenarios terrain_large,\n"
+                 "                     models_400, unique_4m, materials, water, objects and edit (the edit latency of a\n"
+                 "                     10 k-voxel edit). Per-frame CPU/GPU/per-pass times, unique voxels, steps per ray\n"
+                 "                     and memory go to a JSON file with a summary against the section 1 targets\n"
+                 "                     (exit 0 even when a target fails). Scene options are the scenario's;\n"
+                 "                     --render-size (default 1280x720; unique_4m 3840x2160), --backend, --bounces,\n"
+                 "                     --lod ... are yours. Not with a check mode, --verify or --frames\n"
+                 "  --bench-out PATH   the JSON result (default bench-<name>.json)\n"
+                 "  --bench-frames N   measured frames per camera path (1..100000, default 300)\n"
+                 "  --bench-warmup N   frames before the path starts (0..10000, default 16)\n"
+                 "  --screenshot PATH  with --benchmark: the last frame of each scenario, as PATH with -<scenario> before\n"
+                 "                     the extension (a debug aid: --bench-frames 1 shows the path's start)\n"
+                 "  --bench-terrain-size N  the scene size of terrain_large (1024..%u, multiple of 64, default 16384 =\n"
+                 "                     41 m; 32768 = 82 m settles ~4x slower: minutes on a few cores)\n"
+                 "  --bench-small      small scenes and render size (96x54): a smoke run, not a measurement\n"
+                 "  --bench-content DIR  the models of models_400 (default: tests/data/content of the source tree)\n"
                  "  --help             print this message and exit\n",
                  kMaxDimension, kMaxDimension, kMaxDimension,
                  static_cast<unsigned long long>(kMaxRenderPixels), kMaxStreamSceneSize, kMinExposure,
                  kMaxExposure, kVerifyFrames, kMaxDimension, kVerifyFrames, kMaxBounces,
                  kMaxPtSamples, kMaxHistory, kMaxPtSamples, kMaxPtSamples, kTemporalMoveFrame,
                  kTemporalDefaultFrames, kTemporalMinFrames, kDenoiseMinFrames, kDenoiseMaxFrames,
-                 kTaaCheckTurnFrame, kTaaCheckFrames, kTaaCheckMinFrames);
+                 kTaaCheckTurnFrame, kTaaCheckFrames, kTaaCheckMinFrames, kMaxStreamSceneSize);
 }
 
 // The next argument is the value of `flag`. A value may not start with "--": a missing value is
@@ -3191,6 +3212,8 @@ AppOptions parseOptions(int argc, char** argv) {
     bool detailGiven = false;       // M13c: --detail
     bool objectScaleGiven = false;  // M13c: --model-objects-scale
     bool objectScaleDemoGiven = false; // M13c: --object-scale (the --objects demo objects)
+    bool validationGiven = false;   // M14a: --benchmark turns validation off unless it is given
+    bool benchOptionGiven = false;  // M14a: --bench-warmup, --bench-small, --bench-content, --bench-out, --bench-frames
 
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
@@ -3206,10 +3229,43 @@ AppOptions parseOptions(int argc, char** argv) {
             framesGiven = true;
         } else if (std::strcmp(arg, "--validation") == 0) {
             opts.validation = true;
+            validationGiven = true;
         } else if (std::strcmp(arg, "--no-validation") == 0) {
             opts.validation = false;
         } else if (std::strcmp(arg, "--no-vsync") == 0) {
             opts.vsync = false;
+        } else if (std::strcmp(arg, "--benchmark") == 0) {
+            opts.benchmark = takeValue(argc, argv, i);
+            if (!bench::isScenarioName(opts.benchmark)) {
+                std::string names;
+                for (const std::string& n : bench::scenarioNames()) names += ", " + n;
+                usageError(std::string(arg) + " expects all" + names + ", got '" + opts.benchmark + "'");
+            }
+        } else if (std::strcmp(arg, "--bench-out") == 0) {
+            opts.benchOut = takeValue(argc, argv, i);
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--bench-frames") == 0) {
+            opts.benchFrames = parseUnsigned(arg, takeValue(argc, argv, i), 1, 100000);
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--bench-warmup") == 0) {
+            opts.benchWarmup = parseUnsigned(arg, takeValue(argc, argv, i), 0, 10000);
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--bench-terrain-size") == 0) {
+            opts.benchTerrainSize = parseUnsigned(arg, takeValue(argc, argv, i), 1024, kMaxStreamSceneSize);
+            if (opts.benchTerrainSize % kMinSceneSize != 0)
+                usageError(std::string(arg) + " must be a multiple of " + std::to_string(kMinSceneSize));
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--bench-small") == 0) {
+            opts.benchSmall = true;
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--bench-content") == 0) {
+            opts.benchContent = takeValue(argc, argv, i);
+            benchOptionGiven = true;
+        } else if (std::strcmp(arg, "--beam") == 0) {
+            const char* value = takeValue(argc, argv, i);
+            BeamMode beam = BeamMode::On;
+            if (!parseBeamMode(value, beam)) usageError(std::string(arg) + " expects on, off or check, got '" + value + "'");
+            setBeamMode(beam);
         } else if (std::strcmp(arg, "--render-size") == 0) {
             const char* value = takeValue(argc, argv, i);
             const char* x = std::strchr(value, 'x');
@@ -3855,6 +3911,16 @@ AppOptions parseOptions(int argc, char** argv) {
         if (opts.backend != BackendOption::Hardware && opts.backendCheck == 0)
             usageError("--hw-expect needs --backend hw (or --backend-check)");
     }
+    // M14a: --benchmark runs the scenarios' own scenes and settings (bench::configureScenario); it is not a check.
+    if (benchOptionGiven && opts.benchmark.empty())
+        usageError("--bench-out, --bench-frames, --bench-warmup, --bench-small, --bench-terrain-size and --bench-content need --benchmark");
+    if (!opts.benchmark.empty()) {
+        if (modes != 0 || opts.verify || opts.backendCheck != 0)
+            usageError("--benchmark cannot be combined with --verify or a check mode");
+        if (framesGiven) usageError("--benchmark sets its own frame count (--bench-frames, --bench-warmup)");
+        opts.vsync = false;
+        if (!validationGiven) opts.validation = false;
+    }
     // Last, so that no option above can change the check modes after this count.
     opts.checkRun = modes != 0;
     return opts;
@@ -4284,7 +4350,7 @@ bool loadImportedContent(const AppOptions& options, ImportedContent& imported) {
 }
 
 static void runScoped(const AppOptions& options, ImportedContent& imported, bool& validationActive,
-                      bool& runFailed, bool& skipped) {
+                      bool& runFailed, bool& skipped, bench::Run* bench = nullptr) {
     // M13: the imported content (runApp) is the material table's owner: its built-in entries, then the imports.
     content::MaterialTable& materialTable = imported.materials;
     std::shared_ptr<content::ModelSceneSource>& modelsSource = imported.models;
@@ -4503,6 +4569,57 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             placeModelPartsAhead(*modelParts, camera, voxelWorld, streaming ? streamSource.get() : nullptr,
                                  sceneGroundY(sceneKind, options.sceneSize), options.sceneSize);
     }
+    // M14a: the benchmark's device, scene and path. The camera becomes the path's start before the startup
+    // settle below (the measured frames start from a settled world); a streamed scene's ground is read from the
+    // source's content ranges (the top of the chunk columns around a point).
+    if (bench) {
+        const VkPhysicalDeviceProperties& props = context.properties();
+        auto versionText = [](uint32_t v) {
+            return std::to_string(VK_API_VERSION_MAJOR(v)) + "." + std::to_string(VK_API_VERSION_MINOR(v)) + "." +
+                   std::to_string(VK_API_VERSION_PATCH(v));
+        };
+        bench::DeviceInfo info;
+        info.name = props.deviceName;
+        info.driver = versionText(props.driverVersion) + " (0x" + [&] {
+            char hex[16];
+            std::snprintf(hex, sizeof hex, "%x", props.driverVersion);
+            return std::string(hex);
+        }() + ")";
+        info.api = versionText(props.apiVersion);
+        info.vendorId = props.vendorID;
+        switch (props.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: info.type = "integrated"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: info.type = "discrete"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: info.type = "virtual"; break;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: info.type = "cpu"; break;
+        default: info.type = "other"; break;
+        }
+        bench->setDevice(info);
+        bench::Run::GroundFn ground;
+        if (streamSource) {
+            const voxel::ChunkSource* source = streamSource.get();
+            ground = [source](int32_t x, int32_t z, int32_t& top) {
+                constexpr int32_t kChunk = voxel::kChunkSize;
+                const int32_t cx = (x >= 0 ? x / kChunk : -((-x + kChunk - 1) / kChunk)) * kChunk;
+                const int32_t cz = (z >= 0 ? z / kChunk : -((-z + kChunk - 1) / kChunk)) * kChunk;
+                bool any = false;
+                top = std::numeric_limits<int32_t>::min();
+                for (int32_t dz = -1; dz <= 1; ++dz) {
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                        int32_t lo = 0;
+                        int32_t hi = 0;
+                        if (source->contentRange(cx + dx * kChunk, cz + dz * kChunk, lo, hi)) {
+                            top = std::max(top, hi);
+                            any = true;
+                        }
+                    }
+                }
+                return any;
+            };
+        }
+        bench->begin(camera, options.sceneSize, ground);
+        bench->setSceneInfo(sceneInfo.description, streaming, static_cast<double>(gpuScene.bytes()) / kMiB);
+    }
     const float flySpeed = static_cast<float>(options.sceneSize) * 0.25f; // voxels per second
     const float exposure = options.exposure;
     uint32_t view = options.view;
@@ -4607,10 +4724,11 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     // in --water-check; parseOptions turns it off for the other checks.
     const bool waterOn = options.water;
     const bool waterFrozen = options.waterStill;
+    const bool benchmarking = bench != nullptr; // M14a: scripted camera, one world step per frame
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
                           cacheChecking || stabilityChecking || lodChecking || editChecking ||
                           objectChecking || physicsChecking || waterChecking || backendChecking ||
-                          streamChecking;
+                          streamChecking || benchmarking;
     // --backend-check spawns them too (still, so both backends see the same objects).
     // M13: --model-objects are object slots too (after the demo objects), so they are on whenever the
     // demo objects are.
@@ -4788,6 +4906,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                              options.objects, waterOn);
         }
     }
+    // M14a: the benchmark's water scene floods and runs its hull (waves), stepped once per frame.
+    if (benchmarking && waterOn) setHullOn(hull, true, waterRest, *waterSim, !waterFrozen);
     // One physics step. The bakes write the world (the frame's commit uploads them); the shapes of
     // the bodies removed by the step leave the GPU pool, frames in flight keep their buffers.
     auto stepPhysics = [&]() {
@@ -4842,7 +4962,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     };
 
     while (!window.shouldClose() && (options.frames == 0 || frameNumber < options.frames) &&
-           !editFinalNow) {
+           !editFinalNow && !(bench && bench->finished(frameNumber))) {
         window.pollEvents();
         int minWidth = 0;
         int minHeight = 0;
@@ -4868,6 +4988,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         const uint32_t slot = static_cast<uint32_t>(frameNumber % kFramesInFlight);
         FrameSync& frame = frames[slot];
         TV_VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+        const auto benchCpuStart = std::chrono::steady_clock::now(); // M14a: this frame's CPU work starts here
 
         // The slot's previous frame is complete now, so everything it released can go.
         if (frameNumber >= kFramesInFlight) deletions.collect(frameNumber - kFramesInFlight);
@@ -4897,6 +5018,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         }
 
         const auto now = std::chrono::steady_clock::now();
+        const double benchIntervalMs = std::chrono::duration<double, std::milli>(now - lastFrameTime).count(); // M14a: unclamped
         const double intervalMs = std::min(
             kMaxFrameSampleMs, std::chrono::duration<double, std::milli>(now - lastFrameTime).count());
         lastFrameTime = now;
@@ -4942,6 +5064,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                             static_cast<float>(kStreamFinalFrame);
             camera.position = streamStart + streamDirection * (streamLength * t);
         }
+        if (bench) bench->applyCamera(frameNumber, camera); // M14a: the benchmark's camera path
         // M8 edit tools (interactive): the left button erases and the right button places stone at
         // the voxel under the screen centre, repeated while held. --edit-check: its scripted edit
         // for this frame (committed below, in this frame).
@@ -5047,7 +5170,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         // kPhysicsMaxStepsPerFrame a frame); physics-check: exactly one step per frame.
         bakedThisFrame = false;
         if (physicsOn || waterOn) {
-            if (physicsChecking || waterChecking) {
+            if (physicsChecking || waterChecking || benchmarking) {
                 stepWorld();
             } else if (!physicsPaused) {
                 physicsAccumulator += std::min(intervalMs, 100.0) * 0.001;
@@ -5134,6 +5257,13 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             // --physics-check: every commit completes, so the last frame's world is clean. A frame whose
             // step baked a body waits too: the baked voxels show in the frame the body disappears.
             commitOptions.wait = physicsChecking || waterChecking || bakedThisFrame;
+            if (bench) { // M14a: the edit-latency scenario's edit (applied before the commit, as a mouse edit)
+                const VkExtent2D shown = swapchain.extent();
+                const uint32_t aw = options.renderWidth != 0 ? options.renderWidth : shown.width;
+                const uint32_t ah = options.renderHeight != 0 ? options.renderHeight : shown.height;
+                bench->beforeCommit(frameNumber, voxelWorld, camera,
+                                    static_cast<float>(aw) / static_cast<float>(ah), commitOptions);
+            }
             const auto commitStart = std::chrono::steady_clock::now();
             // A settled frame's commits were drained by the settle (its GPU copy is uploaded whole below).
             const voxel::CommitResult commit = streamWholeUpload ? voxel::CommitResult{}
@@ -5189,6 +5319,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             } else if (!commit.chunksChanged.empty() || !inPlace) {
                 hwSceneStale = true;
             }
+            if (bench)
+                bench->afterCommit(frameNumber, voxelWorld.dirty(), record.commitMs, record.updateMs,
+                                   record.chunksRebuilt, record.bytes);
             // --edit-check: the frames of the current edit accumulate; the edit settles when the
             // world is clean (or after kEditCheckMaxSettle frames, which fails the check).
             if (editChecking && editWaiting) {
@@ -5212,6 +5345,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         }
 
         profiler.beginFrame(frame.cmd, slot);
+        if (bench) bench->gpuResolved(frameNumber, profiler, renderer.lastStats()); // results of frame - K
         // M11 --backend-check: this call resolved the slot's previous frame (frameNumber - kFramesInFlight).
         // Its primary pass time goes to that frame's backend; the first frame of each phase is not
         // timed (it builds the pipelines' first use and, for hardware, the first BLASes).
@@ -5335,10 +5469,12 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         if (physicsOn) physicsScene.markFrame(); // this frame's transforms are the next frame's previous
 
         // Readbacks for --verify and --screenshot happen on the last frame, before present.
-        const bool lastFrame = editFinalNow || (options.frames != 0 && frameNumber + 1 == options.frames);
+        const bool lastFrame = editFinalNow || (options.frames != 0 && frameNumber + 1 == options.frames) ||
+                               (bench && bench->lastFrame(frameNumber));
         if (lastFrame) {
             lastFrameRecorded = true;
             lastFrameCounted = counting;
+            if (bench) hdrB.addPass(graph, "hdr_bench_readback", hdr, renderExtent, 8); // the NaN check
             if (verifying || cacheChecking || editChecking || objectChecking || physicsChecking || waterChecking ||
                 streamChecking)
                 verifyReadback.addPass(graph, "verify_readback", visibility, renderExtent,
@@ -5537,6 +5673,32 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             needRebuild = true;
         }
 
+        // M14a: the frame's record. The CPU time ends with the present; the edit scenario's visible frame is
+        // waited for (its latency ends when the GPU has finished it).
+        if (bench) {
+            const double benchCpuMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - benchCpuStart).count();
+            if (bench->wantsFenceWait(frameNumber))
+                TV_VK_CHECK(vkWaitForFences(device, 1, &frame.inFlight, VK_TRUE, UINT64_MAX));
+            const MemoryStats benchMemory = allocator.stats();
+            const voxel::World::StreamStats benchStream =
+                streaming ? voxelWorld.streamStats() : voxel::World::StreamStats{};
+            bench::FrameSample sample;
+            sample.frame = frameNumber;
+            sample.intervalMs = benchIntervalMs;
+            sample.cpuMs = benchCpuMs;
+            sample.camera = &camera;
+            sample.sceneMiB = static_cast<double>(gpuScene.bytes()) / kMiB;
+            sample.allocReserved = benchMemory.reservedBytes;
+            sample.allocUsed = benchMemory.usedBytes;
+            sample.hardware = renderer.lastBackend() == TraceBackend::Hardware;
+            sample.streaming = streaming;
+            sample.streamPending = benchStream.requestsPending;
+            sample.streamRetainedBytes = benchStream.retainedBytes;
+            sample.streamGenerated = benchStream.generated;
+            bench->endFrame(sample);
+        }
+
         ++frameNumber;
 
         // --lod-check: the phase clock starts when its first frame is done (device idle), so the
@@ -5643,6 +5805,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
 
     // The last frame is complete once the device is idle; then the readbacks can be read.
     context.waitIdle();
+    if (bench) { // M14a: every pixel of the last frame's HDR image must be finite
+        bench->setNonFinite(lastFrameRecorded ? countNonFinite(copyRgb(hdrB)) : 0);
+    }
     if (options.logGpuTimings && profiler.supported()) {
         TV_LOG_INFO("gpu: total %.3f ms", profiler.totalMs());
         for (const GpuTiming& timing : profiler.timings())
@@ -5856,6 +6021,13 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                        lastFrameRecorded, lastFrameCounted, physicsRecord, waterRecord))
         runFailed = true;
 
+    // M14b --beam check: a pixel whose beam texel differs from the no-beam reference fails the run.
+    // The renderer's checks are read after the device is idle (the last frame may still be in flight).
+    if (beamMode() == BeamMode::Check) {
+        context.waitIdle();
+        if (renderer.beamCheckFailed()) runFailed = true;
+    }
+
     // Release everything this function created. Pending deletions reference the heap and the
     // allocator, so they run now, while both still exist. The remaining objects are destroyed
     // by their destructors in reverse declaration order when this function returns.
@@ -5868,7 +6040,8 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     frames.clear();
 }
 
-int runApp(const AppOptions& options) {
+// One whole run: the imported content, the window and the frame loop. `bench` (M14a) is the scenario's record.
+static int runOnce(const AppOptions& options, bench::Run* bench) {
     TV_LOG_INFO("options: %ux%u frames=%u validation=%s vsync=%s", options.width, options.height,
                 options.frames, options.validation ? "on" : "off", options.vsync ? "on" : "off");
 
@@ -5879,7 +6052,7 @@ int runApp(const AppOptions& options) {
     bool validationActive = false;
     bool runFailed = false;
     bool skipped = false;
-    runScoped(options, imported, validationActive, runFailed, skipped);
+    runScoped(options, imported, validationActive, runFailed, skipped, bench);
 
     // Read the counters only now: teardown messages (leaked objects reported by vkDestroyDevice /
     // vkDestroyInstance) are emitted while the render objects, Swapchain, Context and Window are
@@ -5895,9 +6068,18 @@ int runApp(const AppOptions& options) {
         const uint32_t warnings = Context::validationWarningCount();
         TV_LOG_INFO("validation: %u errors, %u warnings", errors, warnings);
         if (errors > 0) failed = true;
+        if (bench) bench->setValidationErrors(errors);
     }
     if (failed) return 1;
     return skipped ? kSkipReturnCode : 0;
+}
+
+int runApp(const AppOptions& options) {
+    if (!options.benchmark.empty())
+        return bench::runSuite(options, [](const AppOptions& scenario, bench::Run& run) {
+            return runOnce(scenario, &run);
+        });
+    return runOnce(options, nullptr);
 }
 
 } // namespace tv

@@ -193,11 +193,14 @@ struct FrameStats {
     uint32_t hashOverflow;   // inserts that found no slot in 64 probes (count is then a lower bound)
     // uniqueVoxels/hashOverflow are accumulated per workgroup in shared memory and added
     // once per workgroup, like hitPixels/totalSteps/maxSteps.
-    uint32_t reserved[2];
+    uint32_t beamMismatch;   // M14b BeamMode::Check: pixels whose beam texel differs from the
+                             // no-beam reference (shaders/beam_compare.comp); else 0
+    uint32_t beamOverflow;   // M14b: tiles whose beam walk ran out of its stack (shaders/beam.comp,
+                             // BEAM_STACK; their start is 0); counted only when counting is on
 };
 static_assert(sizeof(FrameStats) == 32);
 
-// Push constants of shaders/primary.comp (scalar layout). 56 bytes.
+// Push constants of shaders/primary.comp (scalar layout). 72 bytes.
 struct PrimaryPush {
     uint64_t frame;        // FrameUniforms*
     uint64_t nodes;        // voxel::Node[] (16 B each)
@@ -211,8 +214,33 @@ struct PrimaryPush {
     uint32_t rootLevel;
     uint32_t hashMask;     // capacity - 1 (capacity is a power of two)
     uint32_t reserved;
+    uint64_t beam;         // M14b: float[tilesX * tilesY] beam start per 8x8 tile (BeamPush::tiles);
+                           // 0 = every ray starts at 0. stats == 0: no counting (beam check reference)
 };
-static_assert(sizeof(PrimaryPush) == 64);
+static_assert(sizeof(PrimaryPush) == 72);
+
+// Push constants of shaders/beam.comp (M14b beam pre-pass, one invocation per 8x8 tile). 48 bytes.
+struct BeamPush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t nodes;        // voxel::Node[]
+    uint64_t tiles;        // float[tilesX * tilesY], written
+    uint64_t stats;        // FrameStats* (beamOverflow counts); 0 = no counting
+    uint32_t rootLevel;
+    uint32_t tilesX;       // ceil(width / 8)
+    uint32_t tilesY;       // ceil(height / 8)
+    uint32_t reserved;
+};
+static_assert(sizeof(BeamPush) == 48);
+
+// Push constants of shaders/beam_compare.comp (the beam check). 32 bytes.
+struct BeamComparePush {
+    uint64_t frame;        // FrameUniforms*
+    uint64_t reference;    // VisibilityTexel[width * height]: the no-beam pass's texels
+    uint64_t stats;        // FrameStats*
+    uint32_t visibility;   // storage image index (the beam pass's texels)
+    uint32_t reserved;
+};
+static_assert(sizeof(BeamComparePush) == 32);
 
 // Push constants of shaders/shade.comp. 40 bytes.
 struct ShadePush {

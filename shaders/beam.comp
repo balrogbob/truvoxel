@@ -1,0 +1,205 @@
+#version 460
+
+// M14b beam pre-pass: one invocation per 8x8 pixel tile of the primary pass. Writes a start
+// distance tBeam such that no ray of the tile meets a solid cell of the world before it; the
+// primary pass starts each ray's world walk there (voxel_traverse.glsl tvTraceRayBoxFrom).
+//
+// All rays of a tile share the camera origin O; ray (sx, sy) is O + t * d with
+// d = forward + right * sx + up * sy (camera.glsl), so the rays of the tile (every pixel, any
+// jitter, plus a pixel of slack on each side) have direction components d_a in per-axis intervals
+// [dlo_a, dhi_a] (exact for a linear function over the rectangle of (sx, sy)). At the same t, a
+// ray's coordinate on axis a lies in [O_a + t dlo_a, O_a + t dhi_a], so a ray can only be inside
+// an axis-aligned box at a t where, on every axis, that interval meets the box's slab: for each
+// axis two linear inequalities in t, hence an interval of t; the lower end maximised over the
+// axes (beamBox) is a lower bound of the t at which any ray of the tile enters the box. tBeam is
+// the minimum of that bound over "occupied" boxes, found by a depth-first walk of the tree with
+// pruning (children pushed far first along the central direction):
+//   * a set child of a node is occupied: its box is a candidate when it is at most kStop voxels
+//     wide (coarse stop) or the LOD says the cell is a leaf, else the walk descends;
+//   * LOD on (lod.hpp): a set child whose group (2 x 2 x 2 children, aligned) is a leaf by tvLodIsLeaf
+//     contributes the group's box, one that is itself a leaf the child's box; these are the cells
+//     tvTraceRayBox can report (a group or collapsed child is hit as a whole, also where its
+//     children are empty), so every solid cell of the LOD-on walk lies in a candidate box;
+//   * a truncated node (M12, level >= 2) is a candidate as a whole (its children are not stored;
+//     the walk reports its groups).
+// With a margin (2 voxels + 1e-4 relative) for float rounding of the walk against the interval
+// arithmetic. No candidate: tBeam = TV_FAR (the ray misses the world). A full stack (cannot happen
+// below ~90 live boxes along a path; the walk is front-to-back) gives 0 (no skipping) and is counted
+// once per tile in FrameStats::beamOverflow (when counting is on).
+// Objects and water are not part of this: the primary pass traces them from t = 0.
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "common/bindless.glsl"
+#include "common/gpu_types.glsl"
+#include "common/voxel_traverse.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// Must match tv::BeamPush (src/render/gpu_types.hpp), scalar layout, 48 bytes.
+layout(push_constant, scalar) uniform BeamPush {
+    uint64_t frame;     // TvFrameUniforms*
+    uint64_t nodes;     // voxel::Node[]
+    uint64_t tiles;     // float[tilesX * tilesY]
+    uint64_t stats;     // TvFrameStats*: beamOverflow counts the overflowing tiles; 0 = no counting
+    uint rootLevel;
+    uint tilesX;
+    uint tilesY;
+    uint reserved;
+} pc;
+
+#define BEAM_STOP 16     // children of at most this many voxels are candidates (when not descended)
+#define BEAM_STACK 96
+
+// Applies a * t <= b to the interval [tMin, tMax]; infeasible: tMin = TV_FAR, tMax = 0.
+void beamHalf(float a, float b, inout float tMin, inout float tMax) {
+    if (a > 0.0) {
+        tMax = min(tMax, b / a);
+    } else if (a < 0.0) {
+        tMin = max(tMin, b / a);
+    } else if (b < 0.0) {
+        tMin = TV_FAR;
+        tMax = 0.0;
+    }
+}
+
+// Lower bound of the t >= 0 at which a ray with direction in [dlo, dhi] from o is inside the box
+// [bmin, bmin + size)^3 (closed here); TV_FAR if there is none.
+float beamBox(vec3 o, vec3 dlo, vec3 dhi, ivec3 bmin, int size) {
+    float tMin = 0.0;
+    float tMax = TV_FAR;
+    for (int a = 0; a < 3; ++a) {
+        const float lo = float(bmin[a]);
+        const float hi = float(bmin[a] + size);
+        beamHalf(-dhi[a], o[a] - lo, tMin, tMax);   // o + t dhi >= lo
+        beamHalf(dlo[a], hi - o[a], tMin, tMax);    // o + t dlo <= hi
+    }
+    return tMin <= tMax ? tMin : TV_FAR;
+}
+
+void main() {
+    const uint tile = gl_GlobalInvocationID.x;
+    if (tile >= pc.tilesX * pc.tilesY) {
+        return;
+    }
+    const TvFrameUniforms f = TvFrameRef(pc.frame).f;
+    const uint tx = tile % pc.tilesX;
+    const uint ty = tile / pc.tilesX;
+
+    // Direction intervals of the tile (pixel rectangle clipped to the image, +-1 pixel of slack
+    // around the jittered pixel centres).
+    const float uLo = float(tx * 8u) + f.jitterX - 1.0;
+    const float uHi = float(min(tx * 8u + 8u, f.width)) + f.jitterX + 1.0;
+    const float vLo = float(ty * 8u) + f.jitterY - 1.0;
+    const float vHi = float(min(ty * 8u + 8u, f.height)) + f.jitterY + 1.0;
+    const float kx = f.tanHalfFovY * f.aspect;
+    const float sxA = ((uLo * f.invWidth) * 2.0 - 1.0) * kx;
+    const float sxB = ((uHi * f.invWidth) * 2.0 - 1.0) * kx;
+    const float syA = (1.0 - (vLo * f.invHeight) * 2.0) * f.tanHalfFovY;
+    const float syB = (1.0 - (vHi * f.invHeight) * 2.0) * f.tanHalfFovY;
+    vec3 dlo;
+    vec3 dhi;
+    for (int a = 0; a < 3; ++a) {
+        const float r0 = f.cameraRight[a] * sxA;
+        const float r1 = f.cameraRight[a] * sxB;
+        const float u0 = f.cameraUp[a] * syA;
+        const float u1 = f.cameraUp[a] * syB;
+        dlo[a] = f.cameraForward[a] + min(r0, r1) + min(u0, u1) - 1.0e-5;
+        dhi[a] = f.cameraForward[a] + max(r0, r1) + max(u0, u1) + 1.0e-5;
+    }
+    const vec3 o = f.cameraPosition;
+    const vec3 dmid = 0.5 * (dlo + dhi);
+
+    TvLod lod = tvLodFromFrame(f);
+    const bool lodOn = lod.enabled;
+    TvNodeRef nodes = TvNodeRef(pc.nodes);
+    const uint root = min(pc.rootLevel, 8u);
+
+    float best = TV_FAR;
+    bool overflow = false;
+    uint stNode[BEAM_STACK];
+    ivec3 stMin[BEAM_STACK];
+    uint stLevel[BEAM_STACK];
+    float stT[BEAM_STACK];
+    int sp = 0;
+    {
+        const float t0 = beamBox(o, dlo, dhi, ivec3(0), 1 << int(2u * root));
+        if (t0 < TV_FAR) {
+            stNode[0] = 0u;
+            stMin[0] = ivec3(0);
+            stLevel[0] = root;
+            stT[0] = t0;
+            sp = 1;
+        }
+    }
+    while (sp > 0 && !overflow) {
+        --sp;
+        const float tNode = stT[sp];
+        if (!(tNode < best)) {
+            continue;
+        }
+        const uint nodeIdx = stNode[sp];
+        const ivec3 nodeMin = stMin[sp];
+        const int level = int(stLevel[sp]);
+        const uvec4 n = nodes.n[nodeIdx];
+        if (level >= 2 && (n.w & TV_NODE_TRUNCATED) != 0u) {
+            best = tNode;   // the whole node (its groups are reported by the walk)
+            continue;
+        }
+        const int sc = 1 << (2 * (level - 1));
+        for (int zi = 0; zi < 4 && !overflow; ++zi) {
+            const int lz = dmid.z >= 0.0 ? 3 - zi : zi;   // far to near along the central direction
+            for (int yi = 0; yi < 4 && !overflow; ++yi) {
+                const int ly = dmid.y >= 0.0 ? 3 - yi : yi;
+                for (int xi = 0; xi < 4; ++xi) {
+                    const int lx = dmid.x >= 0.0 ? 3 - xi : xi;
+                    const uint i = uint(lx) + 4u * uint(ly) + 16u * uint(lz);
+                    if (!tvMaskBit(n, i)) {
+                        continue;
+                    }
+                    const ivec3 cmin = nodeMin + ivec3(lx, ly, lz) * sc;
+                    // Candidate box: the child, or the leaf group of it with LOD on.
+                    ivec3 bmin = cmin;
+                    int bsize = sc;
+                    bool candidate = level == 1 || sc <= BEAM_STOP;
+                    if (lodOn) {
+                        const int gsize = 2 * sc;
+                        const ivec3 gmin = ivec3(cmin.x & ~(gsize - 1), cmin.y & ~(gsize - 1),
+                                                 cmin.z & ~(gsize - 1));
+                        if (tvLodIsLeaf(lod, gmin, gsize)) {
+                            bmin = gmin;
+                            bsize = gsize;
+                            candidate = true;
+                        } else if (level >= 2 && tvLodIsLeaf(lod, cmin, sc)) {
+                            candidate = true;
+                        }
+                    }
+                    const float tc = beamBox(o, dlo, dhi, bmin, bsize);
+                    if (!(tc < best)) {
+                        continue;
+                    }
+                    if (candidate) {
+                        best = tc;
+                    } else if (sp >= BEAM_STACK) {
+                        overflow = true;
+                    } else {
+                        stNode[sp] = n.z + tvMaskRank(n, i);
+                        stMin[sp] = cmin;
+                        stLevel[sp] = uint(level - 1);
+                        stT[sp] = tc;
+                        ++sp;
+                    }
+                }
+            }
+        }
+    }
+
+    if (overflow && pc.stats != 0) {
+        atomicAdd(TvStatsRef(pc.stats).s.beamOverflow, 1u);   // once per tile
+    }
+    float result = 0.0;
+    if (!overflow) {
+        result = best >= TV_FAR ? TV_FAR : max(0.0, best - (2.0 + best * 1.0e-4));
+    }
+    TvBeamRef(pc.tiles).t[tile] = result;
+}

@@ -390,6 +390,17 @@ struct AppOptions {
     // Set by parseOptions when a --verify or check mode is on (--backend hw is then required: it
     // skips, exit code 77, when hardware ray tracing is unavailable).
     bool checkRun = false;
+    // M14a benchmark suite (src/app/benchmark.hpp; docs/PLAN.md §8): --benchmark NAME|all runs fixed scenes
+    // along fixed camera paths with the full frame and writes a JSON result. A scenario sets the scene
+    // options itself (the other scene options are ignored); --render-size, --backend, --validation and the
+    // rendering settings (--bounces, --denoise, --lod ...) are the user's.
+    std::string benchmark;           // "" = off; a scenario name or "all"
+    std::string benchOut;            // --bench-out PATH (default bench-<name>.json)
+    uint32_t benchFrames = 300;      // --bench-frames N: measured frames per camera path (1..100000)
+    uint32_t benchWarmup = 16;       // --bench-warmup N: frames before the path starts (0..10000)
+    bool benchSmall = false;         // --bench-small: small scenes and render size (smoke runs)
+    uint32_t benchTerrainSize = 16384; // --bench-terrain-size N (1024..32768, multiple of 64): terrain_large's scene size
+    std::string benchContent;        // --bench-content DIR: the Procibattle test models (default: the source tree)
     // Option values may not start with "--" (a missing value is reported, not swallowed).
     // --render-size is capped at 67108864 pixels (8192x8192).
 };

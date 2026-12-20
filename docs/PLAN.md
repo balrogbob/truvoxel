@@ -21,6 +21,9 @@ whose world representation *is* the acceleration structure for path tracing.
 - Floor on both: ≥ 60 fps at 720p and ≥ 30 fps at 1080p, primary visibility + 1 spp,
   2-bounce path tracing. Goal: ≥ 60 fps at 1440p (headroom at the lower resolutions).
 - ≥ 4 M *unique* voxels hit by primary rays in the benchmark scene (measured, not estimated — see §8).
+  Unique voxels cannot exceed hit pixels, so this is checked at 2160p (8.3 M pixels; the
+  benchmark's `unique_4m` scenario); at 1440p (3.7 M pixels) the equivalent is close to one
+  distinct voxel per pixel.
 - World size: at least 160 m × 160 m × 40 m addressable; ≥ 1 billion stored voxels streamed.
 - Edit latency: a 10 k-voxel edit visible within the next frame.
 
@@ -135,7 +138,7 @@ or objects) and exit 77 (skipped) when the device has no ray queries.
 2. **AS maintenance (HW path)**: rebuild BLAS of dirty sectors (budgeted N per frame), refit TLAS.
 3. **Primary visibility**: one ray per pixel → visibility buffer
    (`voxel id`, `hit t`, `face/normal`, `material`, motion vector). Ray start can be
-   accelerated with a low-res "beam" pre-pass (trace 1 ray per 8×8 tile at coarse level to get a safe start distance).
+   accelerated with a low-res "beam" pre-pass (one start distance per 8×8 tile, see "Beam pre-pass (M14b)" below).
 4. **Path tracing**: from the visibility buffer, 1 spp, N bounces (default 2),
    next-event estimation against an emissive-voxel light list + sun/sky,
    all shadow and bounce rays through the same traversal.
@@ -148,6 +151,53 @@ or objects) and exit 77 (skipped) when the device has no ray queries.
 
 A small render-graph layer handles barriers (synchronization2), transient image aliasing,
 and timestamps for every pass.
+
+**Beam pre-pass (M14b).** On the compute backend a pre-pass `beam` (`shaders/beam.comp`, one invocation per 8×8
+pixel tile, before `primary`) writes one float per tile, `tBeam`, such that no primary ray of the tile meets a solid
+cell of the world before it; `primary` starts each ray's *world* walk at `t >= tBeam` (`tvTraceRayBoxFrom`,
+`tvTraceSceneFrom`; objects and water are traced from t = 0 as before, so they need no handling here). All rays of a
+tile share the camera origin, so a tile is a pyramid: the direction components `d_a = forward + right·sx + up·sy` over the
+tile's pixel rectangle (clipped to the image, ±1 px of slack for the TAA jitter and rounding) lie in per-axis intervals,
+and at a given t a ray's coordinate on axis a lies in `[o_a + t·dlo_a, o_a + t·dhi_a]`. A ray can be inside an aligned
+box only at t where that interval meets the box's slab on every axis: two linear inequalities per axis, i.e. an interval
+of t, whose lower end maximised over the axes is a lower bound of the entry t of any ray of the tile (a slab test with
+interval directions, no per-ray work). `tBeam` is the minimum of that bound over the occupied boxes, found by a
+front-to-back depth-first walk of the 64-tree with pruning by the best so far: a set child is a candidate once it is at
+most 16 voxels wide. LOD (lod.hpp) and truncation are handled by widening the candidates to every cell the traversal can
+report: with LOD on, a set child whose 2×2×2 group is a leaf by the same `tvLodIsLeaf` (distance from the camera, detail
+floor `minCell`) contributes the group's box, one that is itself a leaf its own box (a group or collapsed child is hit
+as a whole, also where its children are empty); a truncated node (M12, level >= 2) is a candidate as a whole. The leaf rule
+depends on the camera, not on the ray start, so starting later cannot change which cell is hit. A margin of 2 voxels plus
+1e-4 of the distance covers the float rounding of the walk; no candidate gives `TV_FAR` (the walk is skipped: a miss
+with 0 steps), a full DFS stack gives 0 (no skipping). The hardware backend does not take a beam start: its ray query
+already skips empty space in the TLAS, and the per-candidate box walks start at their box entry. The pass is a graph pass
+named `beam` (GPU timing like the others). `--beam on|off|check` (process-wide, default on): `check` additionally renders
+`primary_ref` (the same pass without the beam) and `beam_compare` counts the pixels whose visibility texel differs, steps
+excluded (`FrameStats::beamMismatch`); the renderer logs `beam-check: ... PASSED|FAILED` at exit, and the run exits 1 on a
+mismatch (`VoxelRenderer::beamCheckFailed()`, read after the final `waitIdle`). `FrameStats::beamOverflow` counts the tiles
+whose walk ran out of its 96-entry stack (start 0, still correct; counted when counting is on; logged as `overflow tiles N`).
+Measured with `--beam check --count`: no overflow on terrain 4096 (camera near the ground at the centre and in a tree corner,
+also streamed), nor on the models scene (streamed and verified). The `gpu_beam_*` CTests run
+it with `--verify` / `--stream-check` on terrain (LOD off/on, detail floor, camera inside and outside the tree), spheres,
+objects, water, streamed terrain and car (truncated nodes), the models scene, and `gpu_beam_far` (streamed terrain 32768 with the camera at
+(32000, 40000, 32000)); the primary hits are identical with and without the beam. The tests fail on the exit code, not on a
+PASS regex (ctest takes a PASS_REGULAR_EXPRESSION match over the exit code). `TV_LOG_STEPS=1` logs the traversal steps of every counted frame (dev aid). Measured on lavapipe with
+`--count` (steps per ray, exact; hits identical; the pre-pass's own work is not in the steps) and `--log-gpu-timings`
+(milliseconds on a shared 4-core CPU, indicative only):
+
+| scene (render size) | avg steps off → on | max steps off → on | primary ms off → on (+ beam ms) |
+|---|---|---|---|
+| terrain 512 (960×540) | 18.9 → 11.5 | 102 → 94 | 127 → 86 (+4.4) |
+| terrain 1024 (960×540) | 20.7 → 13.7 | 222 → 208 | 177 → 143 (+5.8) |
+| terrain 2048 (960×540) | 23.1 → 11.1 | 107 → 98 | 217 → 150 (+8.1) |
+| terrain 1024, camera near the ground (960×540) | 25.0 → 9.5 | 141 → 138 | 243 → 146 (+13) |
+| models, 3 streamed models (480×270) | 25.0 → 9.3 | 124 → 117 | 71 → 61 (+4.4) |
+| models (960×540) | 25.0 → 7.9 | 139 → 131 | 294 → 145 (+16) |
+
+The beam removes the empty-space descent near the camera: a third to two thirds of the average steps. The maximum
+barely moves (the worst rays are near-surface rays inside the geometry, which no start distance shortens). The pre-pass
+costs about 3-10 % of the primary pass here (one invocation per tile, a pruned tree walk). On the reference GPUs the
+gain is to be measured with the benchmark suite; `--beam off` gives the baseline.
 
 ### 3.3 Appearance at 2.5 mm
 
@@ -504,7 +554,11 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M13d | Streaming speed, exact (§6.5 "Streaming cost"): skip border faces of empty chunks, a per-model emptiness test (`Voxelizer::mayHaveVoxels`) in the model source's content queries and generation, window-clipped sampling for border slabs, bulk tree writes, the calling thread working during a wait settle | The 5-model 400 voxels/m scene settles at least 2x faster with the identical committed world (stream checks, counts) |
 | M13e | Coarse chunk generation (§6.5 "Coarse generation"): ChunkSource::generateCoarse for coarse tiers (models voxelized at 1/4^f density, flat ground exact by majority), World builds LOD from the coarse tree with level and sum remapping; on by default for streaming, off for exactness checks; a tolerance check against the exact path | The 5-model 400 voxels/m scene settles several times faster again; the coarse-generated image stays within the tolerance check of the exact one (`--coarse-check`). Done: settle 74 s → 0.32 s; image diff mean 1.5 / 1.2 % pixels over 32 (limits 3.0 / 3 %) |
 | M13b | Specular materials: GGX roughness/metal and glass (a dielectric event like water's) in the estimator, the CPU reference, the light cache and the denoiser | Furnace and reference checks with rough and smooth metals and glass. Done: `--scene materials`, GPU matches the CPU reference on both backends (default and through-glass views); furnace: smooth metal, glass and pane 1.00, rough metals 0.92 / 0.87 on voxel spheres (1.00 on flat blocks; the gap is the below-face bounce stop on stair-stepped faces) with multiple-scattering compensation |
-| M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction | Meets all §1 targets on reference GPUs |
+| M14 | Optimisation pass: beam pre-pass, ReSTIR DI, wave-level traversal tuning, memory compaction (split into M14a-d below; tuning decisions come from benchmark runs on the reference GPUs, which the cloud CI cannot do) | Meets all §1 targets on reference GPUs |
+| M14a | Benchmark suite (§8): `--benchmark NAME|all` runs fixed scenes along fixed camera paths with the full frame (path tracing at 1 spp, 2 bounces, denoiser, light cache) at a given render size, after the streaming settle; records per-frame CPU and GPU time per pass, unique voxels, steps per ray and memory; edit latency of a 10 k-voxel edit; writes a JSON result and a summary against the §1 targets; `tools/bench_compare.py` compares two results; a tiny CI run proves it works | Runs on lavapipe in CI; on the reference GPUs it produces the numbers M14b-d are judged by. Done: `--benchmark all` (terrain_large, models_400, unique_4m, materials, water, objects, edit), JSON `truvoxel-bench-1`, `tools/bench_compare.py`, CTests `gpu_benchmark_smoke` / `gpu_benchmark_compare*`; see §8 "Benchmark suite (M14a)" for the scenarios, the edit-latency definition and the 1440p / 4 M-voxel note |
+| M14b | Primary and traversal speed: beam pre-pass (one coarse ray per 8 x 8 tile gives a conservative start distance), traversal tuning options (workgroup shape, subgroup use, stack/descent variants) selectable for benchmarking | Primary hits unchanged (`--verify`, `--backend-check`); fewer steps per ray on the benchmark scenes; faster on the reference GPUs |
+| M14c | ReSTIR DI for emissive voxels (§4.4): reservoir resampling of the light list with temporal and spatial reuse, opt-in until benchmarked; the reference checks run with it off and an unbiased configuration converges to the reference | Lower variance per frame on many-light scenes at equal cost |
+| M14d | Memory and streaming budget: a GPU memory budget in the stream policy (coarsen the farthest chunks; the 4 GB GTX 1650 floor), node/attr pool compaction, device-local hardware-RT buffers and TLAS refit | The benchmark world fits the budget on a 4 GB card; fewer MiB per stored voxel; no image change |
 
 Deferred tuning (after M9, folded into M14 unless needed earlier):
 - Moving objects (M8 part 2): per-slot world bounds on the GPU (cull like the CPU; exact
@@ -549,6 +603,40 @@ the same structure.
   the number the 4 M target is checked against.
 - Per-pass GPU timestamps, average traversal step count per ray, memory per pool.
 - Fixed camera-path benchmark scenes with saved results, so regressions are caught.
+
+**Benchmark suite (M14a).** `truvoxel --benchmark NAME|all [--bench-out PATH.json] [--bench-frames N]
+[--bench-warmup N] [--render-size WxH] [--backend compute|hw|auto]` runs fixed, deterministic scenes along fixed camera
+paths (keyframes, Catmull-Rom, one camera per frame) with the full frame: path view, 1 spp, 2 bounces (`--bounces`),
+denoiser, TAA and light cache on, LOD on, vsync off, validation off (unless `--validation`), exact counting on. A streamed
+scene is settled at the path's first camera before frame 0 (`--stream-wait`), then `--bench-warmup` frames (default 16)
+stand still, then `--bench-frames` (default 300) are measured, then a few frames drain (the GPU timestamps and stats of a
+frame resolve two frames later). The scenarios, in the order `all` runs them: `terrain_large` (streamed terrain of 32768
+voxels = 81.9 m, the largest `--scene-size` the app supports; the 160 m world of §1 needs the 65536 voxel tree of the
+whole domain, which `--scene-size` does not offer yet; a low flight over 41 m of it, so the streaming that follows the camera
+is measured too), `models_400` (the five Procibattle models at 400 voxels/m, streamed, the M13d/M13e timing scene),
+`unique_4m` (terrain at 2.5 mm seen from 1-2 m above the ground; default render size 3840x2160: with LOD on every hit
+cell is about a pixel wide, so the unique count is bounded by the hit pixels, and 4 M needs a render of more than 4 M pixels,
+1440p has 3.69 M; the target is evaluated for renders of >= 4 M pixels and reads "n/a" below), `materials` (the specular
+row, orbit), `water` (flooded terrain with a moving hull), `objects` (24 moving voxel objects) and `edit`. Per frame it
+records the wall frame time, the CPU time, the GPU time (raw `GpuProfiler` timestamps per pass and their top-level sum),
+unique voxels, hit pixels, average steps per ray and maximum steps (`FrameStats`), the GPU scene and allocator bytes and the
+streaming counters. The JSON (`truvoxel-bench-1`, documented in `src/app/benchmark.hpp`) has the device, the build type
+and `git describe`, per scenario the per-frame arrays and a summary (mean, median, p95, p99 of the frame time, fps from the
+median, per-pass medians) and the targets with `PASS`/`FAIL`/`n/a`. The targets are those of §1: >= 60 fps at 720p, >= 30
+fps at 1080p, >= 60 fps (goal) at 1440p (median frame time; "n/a" at other render sizes), >= 4 M unique voxels in
+`unique_4m`, edit latency <= 1 frame. A failing target does not change the exit code (it is a measurement); a failed
+run (validation errors, a non-finite pixel in the last frame, an edit that never shows) exits 1. The `edit` scenario applies
+four sphere carves of >= 10000 solid voxels on a resident terrain (World's edit API, in the input stage of frame f,
+before its commit) and reports `latency_frames` = m - f, where m is the first frame whose commit left the world clean
+(`World::dirty()` false, so the frame's GPU scene update holds the edit and the frame renders it: 0 = the next frame, target
+<= 1), and `latency_ms` from the edit call to the completion of frame m on the GPU; three trials use the normal non-blocking
+commit (chunk rebuilds on the workers), the last a blocking commit. `tools/bench_compare.py BASE.json NEW.json
+[--fail-above P]` prints the per-scenario, per-pass deltas in percent and exits 1 on a regression above P percent.
+`--bench-small` shrinks the scenes and the render size for smoke runs (the `gpu_benchmark_smoke` CTest runs every scenario
+that way for 4 frames); its numbers are not measurements. On the reference GPUs: build Release, run
+`truvoxel --benchmark all --bench-out bench-<gpu>-<commit>.json --render-size 1280x720` (then 1920x1080 and 2560x1440, and
+`--backend compute` / `--backend hw` for the A770M and the RTX 3060) and compare runs with `bench_compare.py`; every
+M14b-d change is judged by those files.
 
 ---
 

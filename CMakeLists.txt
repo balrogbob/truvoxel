@@ -193,16 +193,37 @@ tv_configure_target(tv_gpu)
 add_executable(truvoxel
     src/main.cpp
     src/app/app.cpp
+    src/app/benchmark.cpp
     src/app/materials_scene.cpp
 )
 target_link_libraries(truvoxel PRIVATE tv_gpu)
 tv_configure_target(truvoxel)
+# M14a benchmark results record the build: `git describe` at configure time ("unknown" without git or a
+# repository), the configuration, and where the benchmark's model files are.
+set(TV_GIT_DESCRIBE "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty --tags
+                    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                    OUTPUT_VARIABLE _tv_git_describe OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET RESULT_VARIABLE _tv_git_result)
+    if(_tv_git_result EQUAL 0 AND NOT _tv_git_describe STREQUAL "")
+        set(TV_GIT_DESCRIBE "${_tv_git_describe}")
+    endif()
+endif()
+target_compile_definitions(truvoxel PRIVATE
+    TV_GIT_DESCRIBE="${TV_GIT_DESCRIBE}"
+    TV_BUILD_TYPE="$<CONFIG>"
+    TV_BENCH_CONTENT_DIR="${PROJECT_SOURCE_DIR}/tests/data/content"
+)
 
 tv_add_shaders(TARGET truvoxel
     SOURCES
         shaders/fullscreen.vert
         shaders/present.frag
         shaders/primary.comp
+        shaders/beam.comp
+        shaders/beam_compare.comp
         shaders/shade.comp
         shaders/pathtrace.comp
         shaders/denoise_prep.comp
@@ -627,6 +648,52 @@ if(BUILD_TESTING)
              --stream-check --detail 4 --render-size 96x54 --validation)
     set_tests_properties(gpu_stream_check_detail_models PROPERTIES LABELS gpu TIMEOUT 300)
 
+    # M14b beam pre-pass (docs/PLAN.md "Beam pre-pass (M14b)"): every run renders with --beam check, i.e. each
+    # frame twice (with and without the pre-pass) and compares the visibility texels (steps excluded); the
+    # renderer logs "beam-check: PASSED" at exit. The runs also keep their own checks (verify, stream-check,
+    # object-check, water-check), so the beam is checked against the CPU ray cast as well. Scenes: terrain
+    # without and with LOD (bias 2), the detail floor, camera inside the tree and outside it, objects, water,
+    # the streamed terrain and car (truncated nodes), the models scene. The hardware backend does not use the
+    # pre-pass (the check is then trivially empty: no "beam-check" line), so there is no hw variant.
+    set(_beam_common --beam check --validation)
+    set(_beam_verify ${_beam_common} --frames 3 --render-size 480x270 --verify)
+    add_test(NAME gpu_beam_terrain_nolod COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 1024 --lod off)
+    add_test(NAME gpu_beam_terrain_lod COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 1024
+             --lod on --lod-bias 2)
+    add_test(NAME gpu_beam_detail COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 1024
+             --lod on --lod-bias 2 --detail 3)
+    add_test(NAME gpu_beam_spheres COMMAND truvoxel ${_beam_verify} --scene spheres --scene-size 512)
+    add_test(NAME gpu_beam_camera_inside COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 256
+             --camera 32768,30010,32768,30,-10)
+    add_test(NAME gpu_beam_outside_tree COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 256
+             --camera 32768,70000,-4000,0,-40)
+    add_test(NAME gpu_beam_objects COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 1024
+             --objects 24 --objects-still)
+    add_test(NAME gpu_beam_water COMMAND truvoxel ${_beam_verify} --scene terrain --scene-size 256 --water)
+    add_test(NAME gpu_beam_stream COMMAND truvoxel ${_beam_common} --scene terrain --scene-size 1024 --stream
+             --stream-check --render-size 96x54)
+    add_test(NAME gpu_beam_stream_models COMMAND truvoxel ${_beam_common} --scene models
+             --model ${_content}/car_sedan.glb --model-vpm 32 --model-palette-vpm 8 --scene-size 2048
+             --stream-check --detail 4 --render-size 96x54)
+    add_test(NAME gpu_beam_models COMMAND truvoxel ${_beam_common} --frames 3 --render-size 240x135 --verify
+             --scene models --model ${_content}/car_sedan.glb --model ${_content}/excavator.glb
+             --model ${_content}/tree_oak.glb --model ${_content}/building_shop.glb
+             --model ${_content}/street_light.glb --model-vpm 32 --model-palette-vpm 8
+             --scene-size 2048 --stream-wait)
+    # Far from the origin: the streamed terrain at 32768 columns (the largest --scene-size) with the camera at
+    # (32000, 40000, 32000), above the surface (the scene's surface is 30000 + baseHeight +- amplitude, i.e.
+    # at most about 39600 with baseHeight 4096 and amplitude 5461). Tests the beam's interval arithmetic at
+    # large coordinates.
+    add_test(NAME gpu_beam_far COMMAND truvoxel ${_beam_common} --frames 3 --render-size 480x270 --scene terrain
+             --scene-size 32768 --stream --camera 32000,40000,32000,30,-20)
+    # The result is the exit code: a mismatch makes the run fail (exit 1, "beam-check: FAILED"). No PASS regex:
+    # ctest takes a PASS_REGULAR_EXPRESSION match over the exit code.
+    set(_beam_tests gpu_beam_terrain_nolod gpu_beam_terrain_lod gpu_beam_detail gpu_beam_spheres
+        gpu_beam_camera_inside gpu_beam_outside_tree gpu_beam_objects gpu_beam_water gpu_beam_stream
+        gpu_beam_stream_models gpu_beam_models gpu_beam_far)
+    set_tests_properties(${_beam_tests} PROPERTIES LABELS gpu TIMEOUT 300
+        FAIL_REGULAR_EXPRESSION "beam-check: FAILED;verify: FAILED;stream-check[^\n]*FAILED;\\[error\\]")
+
     # M13e --coarse-check: the streamed world with coarse generation against the same source generated exactly,
     # both settled at the start camera and rendered on the CPU; the tolerances are in src/app/app.cpp. Only the
     # models source has coarse generation (32 voxels/m, the same scene as gpu_models_stream_check).
@@ -641,4 +708,25 @@ if(BUILD_TESTING)
     set_tests_properties(gpu_models_coarse_check PROPERTIES LABELS gpu TIMEOUT 300)
     set_tests_properties(gpu_models_coarse_check_hw PROPERTIES LABELS gpu TIMEOUT 300
                          SKIP_RETURN_CODE 77)
+
+    # M14a benchmark suite (docs/PLAN.md section 8): every scenario at a tiny size for a few frames; the run
+    # writes its JSON, parses it back (src/app/benchmark.cpp) and exits 0 whatever the targets say. The compare
+    # tool runs on the result against itself (needs python3: no regression, exit 0) and against a copy that is
+    # 50 % slower (exit 1). The numbers of a small lavapipe run mean nothing.
+    add_test(NAME gpu_benchmark_smoke COMMAND truvoxel --benchmark all --bench-small --bench-frames 4
+             --bench-warmup 2 --width 160 --height 90
+             --bench-out ${CMAKE_CURRENT_BINARY_DIR}/bench-smoke.json)
+    set_tests_properties(gpu_benchmark_smoke PROPERTIES LABELS gpu TIMEOUT 600 FIXTURES_SETUP bench_smoke)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME gpu_benchmark_compare
+                 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/bench_compare.py
+                         ${CMAKE_CURRENT_BINARY_DIR}/bench-smoke.json ${CMAKE_CURRENT_BINARY_DIR}/bench-smoke.json
+                         --fail-above 1)
+        add_test(NAME gpu_benchmark_compare_regression
+                 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/bench_compare.py --self-test
+                         ${CMAKE_CURRENT_BINARY_DIR}/bench-smoke.json)
+        set_tests_properties(gpu_benchmark_compare gpu_benchmark_compare_regression
+                             PROPERTIES LABELS gpu TIMEOUT 60 FIXTURES_REQUIRED bench_smoke)
+    endif()
 endif()
