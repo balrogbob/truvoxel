@@ -71,11 +71,17 @@ jobs:
             fetchcontent-linux-
 
       - name: Configure
+        # Debug legs build with -Og: assertions stay on (NDEBUG is not defined) and the code stays
+        # debuggable, but the CPU side of the GPU tests (terrain generation, streaming, the CPU
+        # reference renders) no longer dominates the run. Unoptimized Debug took ~50 of the 60
+        # minutes. The flags only apply to the Debug configuration, so Release legs are unchanged.
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.deps
           -DTV_WARNINGS_AS_ERRORS=ON
+          "-DCMAKE_C_FLAGS_DEBUG=-g -Og"
+          "-DCMAKE_CXX_FLAGS_DEBUG=-g -Og"
 
       - name: Build
         run: cmake --build build --parallel
@@ -96,8 +102,10 @@ jobs:
             echo "lavapipe ICD manifest not found; relying on loader defaults"
           fi
 
-      - name: Run tests (GPU smoke test under Xvfb)
-        run: xvfb-run -a ctest --test-dir build --output-on-failure
+      - name: Run tests (GPU tests under Xvfb)
+        # Two tests at a time on the 4-vCPU runner (lavapipe spreads each over the cores). Measured
+        # locally with -Og: 17 minutes for the whole suite instead of ~27 serial.
+        run: xvfb-run -a ctest --test-dir build --output-on-failure -j 2
 
   windows:
     name: Windows (${{ matrix.build_type }})

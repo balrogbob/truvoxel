@@ -736,9 +736,9 @@ if(BUILD_TESTING)
     add_test(NAME gpu_stream_memory_hw COMMAND truvoxel --scene terrain --scene-size 4096 --stream --stream-bias 0.25
              --camera 32768,30700,32000,0,-25 --stream-wait --stream-memory 64 --verify --frames 3
              --backend hw --render-size 240x135 --validation)
-    set_tests_properties(gpu_stream_memory PROPERTIES LABELS gpu TIMEOUT 300
+    set_tests_properties(gpu_stream_memory PROPERTIES LABELS gpu TIMEOUT 600
         FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
-    set_tests_properties(gpu_stream_memory_hw PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77
+    set_tests_properties(gpu_stream_memory_hw PROPERTIES LABELS gpu TIMEOUT 600 SKIP_RETURN_CODE 77
         FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
 
     # M14c ReSTIR DI (docs/PLAN.md section 4.4, "ReSTIR DI (M14c)" in src/render/pt_common.hpp): --restir ris
