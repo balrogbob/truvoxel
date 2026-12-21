@@ -610,6 +610,10 @@ void VoxelRenderer::hwChunksChanged(voxel::TreeView tree, uint32_t rootLevel,
     if (m_hwScene && !chunks.empty()) m_hwScene->chunksChanged(tree, rootLevel, chunks);
 }
 
+void VoxelRenderer::setHwCompactMinKiB(uint32_t kib) {
+    if (m_hwScene) m_hwScene->setCompactMinKiB(kib);
+}
+
 HwSceneStats VoxelRenderer::hwStats() const {
     return m_hwScene ? m_hwScene->stats() : HwSceneStats{};
 }

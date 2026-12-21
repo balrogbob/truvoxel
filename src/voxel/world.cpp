@@ -10,7 +10,10 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <iterator>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -46,42 +49,166 @@ uint32_t childDigit(ivec3 cc, uint32_t childLevel) {
     return uint32_t((cc.x >> s) & 3) + 4u * uint32_t((cc.y >> s) & 3) + 16u * uint32_t((cc.z >> s) & 3);
 }
 
-uint8_t classOf(uint32_t n) { return static_cast<uint8_t>(std::bit_width(n - 1u)); }
+// Size classes of the pools (M14d). Exact for n <= 8 (1, 2, 4, 8 elements: classes 0..3); above that four
+// per octave, 2^k * {1, 1.25, 1.5, 1.75} for k >= 3 (8, 10, 12, 14, 16, 20, 24, 28, 32, ...: class
+// 3 + 4 (k - 3) + j for 2^k + j 2^(k-2)). The class of n is the smallest one that holds it.
+constexpr uint32_t kMaxBlock = uint32_t(1) << 30;
 
-// A block of an arena: `used` live elements at `first` inside a class of 1 << cls elements.
+uint8_t classOf(uint32_t n) {
+    if (n <= 8)
+        return static_cast<uint8_t>(std::bit_width(n - 1u));
+    const uint32_t m = n - 1u;
+    const uint32_t k = uint32_t(std::bit_width(m)) - 1u; // >= 3
+    return static_cast<uint8_t>(3u + 4u * (k - 3u) + (((m >> (k - 2u)) & 3u) + 1u));
+}
+
+uint32_t classSize(uint8_t cls) {
+    if (cls <= 3)
+        return uint32_t(1) << cls;
+    const uint32_t k = 3u + (cls - 3u) / 4u;
+    const uint32_t r = (cls - 3u) % 4u;
+    return (uint32_t(1) << k) + r * (uint32_t(1) << (k - 2u));
+}
+
+// A block of an arena: `used` live elements at `first` inside a class of classSize(cls) elements.
 struct Block {
     uint32_t first = 0;
     uint32_t used = 0; // 0 = no block
     uint8_t cls = 0;
 };
 
-// Size-class allocator over [base, highWater) of one flat array.
+// Allocator of one flat array over [base, hw): a coalescing free-extent allocator (M14d). A block's size is
+// classSize(cls) elements. Free space is a set of extents, kept by position (`freeByPos`: first -> length)
+// and by size (`freeBySize`: (length, first)); an extent is never adjacent to another (give() merges) and
+// never ends at hw (it lowers hw instead), so a free extent is always followed by a live block. Live blocks
+// are indexed by position (`live`: first -> the owner chunk's key) so compaction finds the highest one.
+// Invariant (World::validate): the live blocks' sizes plus the free extents tile [base, hw) exactly.
 struct Arena {
+    // lowestFit() scans the free extents from the lowest address at most this many before it falls back to the
+    // best fit of the size index (a cap on the cost of one compaction step).
+    static constexpr uint32_t kScanLimit = 2048;
+
     uint32_t base = 0;
     uint32_t hw = 0;
-    std::array<std::vector<uint32_t>, 33> freeList{};
+    uint64_t freeElems = 0; // elements of the free extents inside [base, hw)
+    std::map<uint32_t, uint32_t> freeByPos;
+    std::set<std::pair<uint32_t, uint32_t>> freeBySize;
+    std::map<uint32_t, uint64_t> live;
 
     void reset(uint32_t newBase) {
         base = hw = newBase;
-        for (auto& f : freeList)
-            f.clear();
+        freeElems = 0;
+        freeByPos.clear();
+        freeBySize.clear();
+        live.clear();
     }
-    uint32_t take(uint32_t n, uint8_t& cls) {
+    uint32_t extent() const { return hw - base; }
+    // A block for n > 0 elements of the size class of n: the free extent of the least length >= that size
+    // (the lowest first on ties; the rest of it stays free), else the end (hw grows).
+    uint32_t take(uint32_t n, uint8_t& cls, uint64_t owner) {
+        TV_ASSERT(n > 0 && n <= kMaxBlock, "block of %u elements", n);
         cls = classOf(n);
-        auto& f = freeList[cls];
-        if (!f.empty()) {
-            const uint32_t r = f.back();
-            f.pop_back();
-            return r;
+        const uint32_t size = classSize(cls);
+        uint32_t r;
+        const auto it = freeBySize.lower_bound({size, 0u});
+        if (it != freeBySize.end()) {
+            r = it->second;
+            carve(r, size);
+        } else {
+            r = hw;
+            hw += size;
         }
-        const uint32_t r = hw;
-        hw += uint32_t(1) << cls;
+        live[r] = owner;
         return r;
     }
+    // Takes the first `size` elements of the free extent at `first`; the rest of it stays free.
+    void carve(uint32_t first, uint32_t size) {
+        const uint32_t len = freeByPos.at(first);
+        TV_ASSERT(len >= size, "Arena::carve: extent too small");
+        eraseFree(first, len);
+        if (len > size)
+            insertFree(first + size, len - size);
+    }
     void give(Block& b) {
-        if (b.used != 0)
-            freeList[b.cls].push_back(b.first);
+        if (b.used != 0) {
+            live.erase(b.first);
+            release(b.first, classSize(b.cls));
+        }
         b = Block{};
+    }
+    // Shrinks a live block to the smaller class `newCls`; the tail becomes free.
+    void shrink(Block& b, uint8_t newCls) {
+        const uint32_t oldSize = classSize(b.cls), newSize = classSize(newCls);
+        TV_ASSERT(newSize <= oldSize, "Arena::shrink grows a block");
+        b.cls = newCls;
+        if (newSize < oldSize)
+            release(b.first + newSize, oldSize - newSize);
+    }
+    // Frees [first, first + len): merged with the neighbouring extents; an extent that reaches hw lowers hw.
+    void release(uint32_t first, uint32_t len) {
+        const auto next = freeByPos.find(first + len);
+        if (next != freeByPos.end()) {
+            const uint32_t nextLen = next->second;
+            eraseFree(first + len, nextLen);
+            len += nextLen;
+        }
+        auto prev = freeByPos.lower_bound(first);
+        if (prev != freeByPos.begin()) {
+            --prev;
+            if (prev->first + prev->second == first) {
+                const uint32_t prevFirst = prev->first, prevLen = prev->second;
+                eraseFree(prevFirst, prevLen);
+                first = prevFirst;
+                len += prevLen;
+            }
+        }
+        if (first + len == hw)
+            hw = first;
+        else
+            insertFree(first, len);
+    }
+    void insertFree(uint32_t first, uint32_t len) {
+        freeByPos[first] = len;
+        freeBySize.insert({len, first});
+        freeElems += len;
+    }
+    void eraseFree(uint32_t first, uint32_t len) {
+        freeByPos.erase(first);
+        freeBySize.erase({len, first});
+        freeElems -= len;
+    }
+    // The free extent that ends at `end`, if any.
+    bool holeBelow(uint32_t end, uint32_t& first, uint32_t& len) const {
+        auto it = freeByPos.lower_bound(end);
+        if (it == freeByPos.begin())
+            return false;
+        --it;
+        if (it->first + it->second != end)
+            return false;
+        first = it->first;
+        len = it->second;
+        return true;
+    }
+    // The lowest-addressed free extent below `limit` with length >= need (the first of the scan's
+    // kScanLimit lowest extents, else the best fit of the size index if it lies below `limit`).
+    bool lowestFit(uint32_t need, uint32_t limit, uint32_t& first) const {
+        if (freeBySize.empty() || freeBySize.rbegin()->first < need)
+            return false;
+        uint32_t scanned = 0;
+        for (auto it = freeByPos.begin(); it != freeByPos.end() && it->first < limit; ++it) {
+            if (it->second >= need) {
+                first = it->first;
+                return true;
+            }
+            if (++scanned >= kScanLimit) {
+                const auto best = freeBySize.lower_bound({need, 0u});
+                if (best == freeBySize.end() || best->second >= limit)
+                    return false;
+                first = best->second;
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -631,6 +758,8 @@ struct Acct {
     uint64_t bytes = 0;     // its size
     bool req = false;       // a tier request not yet submitted
     uint64_t gpuBytes = 0;  // M14d: the committed blocks' bytes in the GPU scene (chunkGpuBytes)
+    uint64_t usedBytes = 0; // ... of which the elements in use (no class padding)
+    uint64_t pow2Bytes = 0; // ... what power-of-two classes would have taken (the pools' classes before M14d)
 };
 
 struct Chunk {
@@ -706,6 +835,8 @@ struct World::Impl {
     // O(1) counters of streamStats/hasTruncation, maintained by sync() from each chunk's Acct.
     uint32_t tierCount[5] = {};     // committed chunks per tier
     uint64_t tierBytes[5] = {};     // M14d: committed GPU scene bytes per tier
+    uint64_t usedBytes = 0;         // M14d: the committed blocks' elements in use, in bytes
+    uint64_t pow2Bytes = 0;         // M14d: the committed blocks at power-of-two classes, in bytes
     uint64_t contentVoxels = 0;     // solid voxels of the committed chunks' full content
     uint32_t retainedCount = 0;
     uint64_t retainedBytes = 0;
@@ -720,6 +851,15 @@ struct World::Impl {
     Arena nodeArena, attrArena, recArena;
     uint32_t topCap = kMinTopCap;
     uint32_t topCount = 1;
+    // M14d pool compaction (compactPass): bytes of blocks moved since construction (in total and per array:
+    // nodes with lodNodes, attrs, records), commits so far, and the commit and time (CommitOptions::now) of
+    // the last resize (grow or shrink) of each array.
+    uint64_t compactMovedBytes = 0;
+    uint64_t compactMoved[3] = {};
+    int64_t commitSerial = 0;
+    double commitNow = 0.0;
+    int64_t lastResize[3] = {};
+    double lastResizeTime[3] = {};
     std::vector<LodSums> topSums;    // per top index: top nodes and chunk roots
     std::vector<uint8_t> topChanged; // per top index: LOD rebuilt in this commit
 
@@ -877,18 +1017,26 @@ struct World::Impl {
         nodes.resize(cap);
         lodNodes.resize(cap);
         grownNodes = true;
+        noteResize(0);
     }
     void ensureAttrs(uint32_t need) {
         if (need <= attrs.size())
             return;
         attrs.resize(std::bit_ceil(std::max<uint32_t>(need, uint32_t(attrs.size() + attrs.size() / 2))));
         grownAttrs = true;
+        noteResize(1);
     }
     void ensureRecords(uint32_t need) {
         if (need <= records.size())
             return;
         records.resize(std::bit_ceil(std::max<uint32_t>(need, uint32_t(records.size() + records.size() / 2))));
         grownRecords = true;
+        noteResize(2);
+    }
+    // A resize (grow or shrink) of array w starts its cooldown against shrinking (maybeShrink).
+    void noteResize(int w) {
+        lastResize[w] = commitSerial;
+        lastResizeTime[w] = commitNow;
     }
     void placeLayout(Chunk& c, const Layout& L);
     uint32_t placeRecords(Chunk& c, uint32_t n);
@@ -919,6 +1067,16 @@ struct World::Impl {
     void eraseDead(const std::vector<uint64_t>& keys);
     CommitResult runCommit(const CommitOptions& opt);
     void compactNow();
+    // Incremental compaction of the arenas (commit step 6) and shrinking of the arrays.
+    static constexpr uint64_t kElemBytes[3] = {sizeof(Node) + sizeof(NodeLod), sizeof(VoxelAttr), sizeof(LodRecord)};
+    Arena& arenaOf(int which) { return which == 0 ? nodeArena : which == 1 ? attrArena : recArena; }
+    const Arena& arenaOf(int which) const { return which == 0 ? nodeArena : which == 1 ? attrArena : recArena; }
+    uint64_t minFreeElems(int which) const;
+    template <class F>
+    void walkBlock(uint64_t mask, uint32_t childPos, uint32_t parentLevel, uint32_t delta, F& f) const;
+    uint64_t compactStep(int which, uint64_t budget, uint64_t spent, uint64_t& dataBytes);
+    uint64_t compactPass(uint64_t budgetBytes, uint64_t shrinkMinBytes);
+    void maybeShrink(uint64_t minSavedBytes);
     bool isReady(const Chunk& c, const CommitOptions& opt) const;
 
     bool checkNode(TreeView v, uint32_t idx, uint32_t level, std::vector<uint8_t>& seen) const;
@@ -947,14 +1105,14 @@ World::Impl::Impl(uint32_t level, std::span<const LodMaterial> mats, uint32_t th
 
 namespace {
 // M14d: the bytes a committed chunk reserves in the GPU scene: each of its blocks (nodes with their LOD
-// nodes, attributes, LOD records) at the size class the arena gave it (1 << cls elements, the power-of-two
-// rounding of the pool's allocator), not the elements in use. The arrays' own spare capacity
+// nodes, attributes, LOD records) at the size class the arena gave it (classSize(cls) elements, the size classes of the
+// pool's allocator: four per octave), not the elements in use. The arrays' own spare capacity
 // (spareCapacity: bit_ceil of the high water + headroom) and the transient old copy of a growing array are
 // not per chunk; PLAN §6 "GPU memory budget" counts them as headroom.
 uint64_t chunkGpuBytes(const Chunk& c) {
     if (!c.committed)
         return 0;
-    const auto cap = [](const Block& b) { return b.used != 0 ? uint64_t(1) << b.cls : uint64_t(0); };
+    const auto cap = [](const Block& b) { return b.used != 0 ? uint64_t(classSize(b.cls)) : uint64_t(0); };
     return cap(c.nodes) * (sizeof(Node) + sizeof(NodeLod)) + cap(c.attrs) * sizeof(VoxelAttr) +
            cap(c.records) * sizeof(LodRecord);
 }
@@ -970,6 +1128,15 @@ Acct acctOf(const Chunk& c) {
                   uint64_t(c.tree.attrs().size()) * sizeof(VoxelAttr);
     a.req = c.reqPending;
     a.gpuBytes = chunkGpuBytes(c);
+    if (c.committed) {
+        const auto used = [](const Block& b, uint64_t bytes) { return uint64_t(b.used) * bytes; };
+        const auto pow2 = [](const Block& b, uint64_t bytes) {
+            return b.used != 0 ? uint64_t(std::bit_ceil(b.used)) * bytes : uint64_t(0);
+        };
+        constexpr uint64_t nb = sizeof(Node) + sizeof(NodeLod);
+        a.usedBytes = used(c.nodes, nb) + used(c.attrs, sizeof(VoxelAttr)) + used(c.records, sizeof(LodRecord));
+        a.pow2Bytes = pow2(c.nodes, nb) + pow2(c.attrs, sizeof(VoxelAttr)) + pow2(c.records, sizeof(LodRecord));
+    }
     return a;
 }
 } // namespace
@@ -978,6 +1145,8 @@ void World::Impl::addAcct(const Acct& a) {
     if (a.committed) {
         ++tierCount[a.tier];
         tierBytes[a.tier] += a.gpuBytes;
+        usedBytes += a.usedBytes;
+        pow2Bytes += a.pow2Bytes;
         contentVoxels += a.voxels;
     }
     if (a.retained) {
@@ -992,6 +1161,8 @@ void World::Impl::removeAcct(const Acct& a) {
     if (a.committed) {
         --tierCount[a.tier];
         tierBytes[a.tier] -= a.gpuBytes;
+        usedBytes -= a.usedBytes;
+        pow2Bytes -= a.pow2Bytes;
         contentVoxels -= a.voxels;
     }
     if (a.retained) {
@@ -1017,6 +1188,23 @@ bool World::Impl::isReady(const Chunk& c, const CommitOptions& opt) const {
     return c.editsSinceDirty > opt.settleMaxExtraEdits;
 }
 
+// M14d: a chunk's rebuilt content of n elements stays in its block when the block's class holds it. A block
+// more than kKeepFactor (3/2) times as large as the content needs (a chunk that went from Full to a coarse
+// tier) is cut down in place to the class of n and its tail returns to the pool as a free extent.
+static constexpr uint32_t kKeepNum = 3, kKeepDen = 2;
+static bool reuseBlock(Arena& A, Block& b, uint32_t n) {
+    if (b.used == 0)
+        return false;
+    const uint8_t want = classOf(n);
+    const uint32_t need = classSize(want), have = classSize(b.cls);
+    if (have < need)
+        return false;
+    if (uint64_t(have) * kKeepDen > uint64_t(need) * kKeepNum)
+        A.shrink(b, want);
+    b.used = n;
+    return true;
+}
+
 void World::Impl::placeLayout(Chunk& c, const Layout& L) {
     const uint32_t n = uint32_t(L.nodes.size());
     const uint32_t a = uint32_t(L.attrs.size());
@@ -1024,24 +1212,24 @@ void World::Impl::placeLayout(Chunk& c, const Layout& L) {
     if (n == 0) {
         nodeArena.give(c.nodes);
         c.nodes = Block{};
-    } else if (c.nodes.used != 0 && (uint32_t(1) << c.nodes.cls) >= n) {
+    } else if (reuseBlock(nodeArena, c.nodes, n)) {
         c.nodes.used = n;
     } else {
         nodeArena.give(c.nodes);
         uint8_t cls = 0;
-        const uint32_t first = nodeArena.take(n, cls);
+        const uint32_t first = nodeArena.take(n, cls, chunkKey(c.coord));
         c.nodes = Block{first, n, cls};
         ensureNodes(nodeArena.hw);
     }
     if (a == 0) {
         attrArena.give(c.attrs);
         c.attrs = Block{};
-    } else if (c.attrs.used != 0 && (uint32_t(1) << c.attrs.cls) >= a) {
+    } else if (reuseBlock(attrArena, c.attrs, a)) {
         c.attrs.used = a;
     } else {
         attrArena.give(c.attrs);
         uint8_t cls = 0;
-        const uint32_t first = attrArena.take(a, cls);
+        const uint32_t first = attrArena.take(a, cls, chunkKey(c.coord));
         c.attrs = Block{first, a, cls};
         ensureAttrs(attrArena.hw);
     }
@@ -1061,13 +1249,13 @@ void World::Impl::placeLayout(Chunk& c, const Layout& L) {
 }
 
 uint32_t World::Impl::placeRecords(Chunk& c, uint32_t n) {
-    if (c.records.used != 0 && (uint32_t(1) << c.records.cls) >= n) {
+    if (reuseBlock(recArena, c.records, n)) {
         c.records.used = n;
         return c.records.first;
     }
     recArena.give(c.records);
     uint8_t cls = 0;
-    const uint32_t first = recArena.take(n, cls);
+    const uint32_t first = recArena.take(n, cls, chunkKey(c.coord));
     c.records = Block{first, n, cls};
     ensureRecords(recArena.hw);
     return first;
@@ -1497,6 +1685,7 @@ void World::Impl::relayoutAll(Batch& b) {
         std::copy(oldRec.begin() + o.recFirst, oldRec.begin() + o.recFirst + o.recUsed,
                   records.begin() + recBase);
         c.rootLod.recordBase = c.rootLod.recordBase - o.recFirst + recBase;
+        sync(c); // the blocks are new: their classes are those of the re-laid-out content
     }
 }
 
@@ -1649,6 +1838,8 @@ void World::Impl::eraseDead(const std::vector<uint64_t>& keys) {
 CommitResult World::Impl::runCommit(const CommitOptions& opt) {
     using Clock = std::chrono::steady_clock;
     CommitResult res;
+    ++commitSerial;
+    commitNow = opt.now;
     grownNodes = grownAttrs = grownRecords = false;
     rNodes.clear();
     rAttrs.clear();
@@ -1697,6 +1888,13 @@ CommitResult World::Impl::runCommit(const CommitOptions& opt) {
             break;
     }
 
+    // 6. M14d: incremental compaction and shrinking (not after a full re-layout: that one is tight).
+    if (!moved && opt.compactBytes != 0) {
+        const auto compactStart = Clock::now();
+        res.compactUploadBytes = compactPass(opt.compactBytes, opt.shrinkMinBytes);
+        res.compactSeconds = std::chrono::duration<double>(Clock::now() - compactStart).count();
+    }
+
     if (moved) {
         rNodes.clear();
         rAttrs.clear();
@@ -1708,6 +1906,22 @@ CommitResult World::Impl::runCommit(const CommitOptions& opt) {
     mergeRanges(rAttrs);
     mergeRanges(rLod);
     mergeRanges(rRec);
+    // Nothing at or above an array's high water is live (a compaction moved or freed it since a range
+    // was listed).
+    const auto clip = [](std::vector<ElementRange>& v, uint32_t limit) {
+        size_t out = 0;
+        for (ElementRange r : v) {
+            if (r.first >= limit)
+                continue;
+            r.count = std::min(r.count, limit - r.first);
+            v[out++] = r;
+        }
+        v.resize(out);
+    };
+    clip(rNodes, nodeArena.hw);
+    clip(rLod, nodeArena.hw);
+    clip(rAttrs, attrArena.hw);
+    clip(rRec, recArena.hw);
     res.nodes = rNodes;
     res.attrs = rAttrs;
     res.lodNodes = rLod;
@@ -1762,6 +1976,7 @@ static uint32_t spareCapacity(uint32_t size, uint64_t typical) {
 void World::Impl::compactNow() {
     CommitOptions opt;
     opt.wait = true;
+    opt.compactBytes = 0; // everything is re-laid out below
     runCommit(opt);
     Batch b;
     b.flip = true;
@@ -1783,6 +1998,217 @@ void World::Impl::compactNow() {
     attrs.resize(spareCapacity(attrArena.hw, typAttrs));
     records.resize(spareCapacity(recArena.hw, typRecs));
     grownNodes = grownAttrs = grownRecords = false;
+    for (int w = 0; w < 3; ++w)
+        noteResize(w);
+}
+
+// ---- Pool compaction (M14d) ----
+
+// Compaction starts in an array while its free elements exceed kCompactFreePercent of its extent and a
+// minimum (the larger of kCompactMinFreeBytes and kCompactMinFreeBlocks typical blocks); a step looks at the
+// kCompactTries highest live blocks, a commit takes at most kCompactMaxSteps steps.
+constexpr uint64_t kCompactFreePercent = 25;
+constexpr uint64_t kCompactMinFreeBytes = uint64_t(1) << 20;
+constexpr uint64_t kCompactMinFreeBlocks = 8;
+constexpr uint32_t kCompactTries = 32;
+constexpr uint32_t kCompactMaxSteps = 1024;
+// A step may go past the commit's budget only when it is the first of the commit, and then by at most
+// this factor of the budget (a block larger than the budget still moves, a few commits at a time at worst).
+constexpr uint64_t kCompactFirstStepFactor = 2;
+// Shrinking: an array whose high water is below kShrinkBelowPercent of its capacity is resized (to what
+// compact() would give it) if that saves kShrinkMinSavedPercent of the capacity and CommitOptions::
+// shrinkMinBytes; after any resize (grow or shrink) of the array the next shrink waits kResizeCooldownCommits
+// commits and, when commits carry a time (CommitOptions::now > 0), kResizeCooldownSeconds.
+constexpr uint64_t kShrinkBelowPercent = 25;
+constexpr uint64_t kShrinkMinSavedPercent = 25;
+constexpr int64_t kResizeCooldownCommits = 400;
+constexpr double kResizeCooldownSeconds = 10.0;
+
+uint64_t World::Impl::minFreeElems(int which) const {
+    const Arena& A = arenaOf(which);
+    const uint64_t liveElems = A.extent() - A.freeElems;
+    const uint64_t typical = A.live.empty() ? 0 : liveElems / A.live.size();
+    return std::max<uint64_t>(kCompactMinFreeBytes / kElemBytes[which], kCompactMinFreeBlocks * typical);
+}
+
+// Visits the nodes below a chunk root in a block: f(index, level, node) for every child run entry, descending
+// into the children of every node that is not truncated. `parentLevel` is the level of the node whose
+// children start at `childPos` (kChunkLevel for the chunk root); the child runs of the nodes below are at
+// their childBase + delta (a block that was moved by delta holds childBase values of its old position).
+template <class F>
+void World::Impl::walkBlock(uint64_t mask, uint32_t childPos, uint32_t parentLevel, uint32_t delta, F& f) const {
+    if (parentLevel <= 1)
+        return; // the children of a level-1 node are attributes
+    const uint32_t n = uint32_t(std::popcount(mask));
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t idx = childPos + k;
+        const Node x = nodes[idx];
+        f(idx, parentLevel - 1, x);
+        if (!isTruncated(x))
+            walkBlock(x.mask(), x.childBase + delta, parentLevel - 1, delta, f);
+    }
+}
+
+// One compaction step of an array. Of the kCompactTries highest live blocks, the first (highest) that can move,
+// with exactly its used elements rounded to a class, goes into the lowest free extent below it that holds
+// it; the rest of the extent stays free. If none of them has such an extent (the holes below are all
+// smaller than the blocks above them), the first with a free extent directly below it slides down to the
+// start of that extent (the copy overlaps the old block), which moves the hole above it. The old extent is
+// freed (merged with its free neighbours; hw falls if it was at the top). Returns the bytes the step adds to the
+// commit's in-place uploads (0: nothing moved) and in `dataBytes` the bytes of the block moved. `spent` is
+// what the commit's earlier steps added: a step is taken only if it fits in `budget`, except the first of a
+// commit, which may take kCompactFirstStepFactor times the budget.
+uint64_t World::Impl::compactStep(int which, uint64_t budget, uint64_t spent, uint64_t& dataBytes) {
+    Arena& A = arenaOf(which);
+    if (A.freeElems * 100 <= uint64_t(A.extent()) * kCompactFreePercent || A.freeElems <= minFreeElems(which))
+        return 0;
+    uint64_t keys[kCompactTries];
+    uint32_t count = 0;
+    for (auto it = A.live.rbegin(); it != A.live.rend() && count < kCompactTries; ++it)
+        keys[count++] = it->second;
+    const uint64_t room = spent == 0 ? kCompactFirstStepFactor * budget : budget - std::min(budget, spent);
+    std::vector<uint32_t> level1; // the chunk's level-1 nodes (attribute moves)
+    for (int phase = 0; phase < 2; ++phase) { // 0: into a free extent that holds it; 1: slide down
+        for (uint32_t i = 0; i < count; ++i) {
+            Chunk& c = chunks.at(keys[i]);
+            Block& b = which == 0 ? c.nodes : which == 1 ? c.attrs : c.records;
+            const uint32_t oldFirst = b.first;
+            const uint32_t used = b.used;
+            const uint32_t oldSize = classSize(b.cls);
+            const uint8_t newCls = classOf(used);
+            const uint32_t newSize = classSize(newCls);
+            uint32_t dest = 0, holeLen = 0;
+            if (phase == 0 ? !A.lowestFit(newSize, oldFirst, dest) : !A.holeBelow(oldFirst, dest, holeLen))
+                continue;
+            // What the step uploads: the moved elements, and the entries it rebases.
+            const uint64_t data = uint64_t(used) * kElemBytes[which];
+            if (data > room)
+                continue;
+            uint64_t cost = data;
+            level1.clear();
+            if (which == 0) {
+                cost += sizeof(Node); // the chunk root's top node
+            } else if (which == 1) {
+                const auto collect = [&](uint32_t idx, uint32_t level, const Node& x) {
+                    if (level == 1 && !isTruncated(x))
+                        level1.push_back(idx);
+                };
+                walkBlock(c.rootMask, c.nodes.first, kChunkLevel, 0, collect);
+                cost += level1.size() * sizeof(Node);
+            } else {
+                cost += (uint64_t(c.nodes.used) + 1) * sizeof(NodeLod); // every NodeLod of the block, and the top one
+            }
+            if (cost > room)
+                continue;
+
+            const uint32_t delta = dest - oldFirst; // wraps: added to childBase and recordBase values
+            if (which == 0) {
+                std::copy_n(nodes.begin() + oldFirst, used, nodes.begin() + dest);
+                std::copy_n(lodNodes.begin() + oldFirst, used, lodNodes.begin() + dest);
+                const auto fix = [&](uint32_t idx, uint32_t level, const Node& x) {
+                    if (level >= 2 && !isTruncated(x))
+                        nodes[idx].childBase += delta;
+                };
+                walkBlock(c.rootMask, dest, kChunkLevel, delta, fix);
+                nodes[c.topIdx].childBase = dest;
+                addRange(rNodes, c.topIdx, 1);
+                addRange(rNodes, dest, used);
+                addRange(rLod, dest, used);
+            } else if (which == 1) {
+                std::copy_n(attrs.begin() + oldFirst, used, attrs.begin() + dest);
+                for (uint32_t idx : level1) {
+                    nodes[idx].childBase += delta;
+                    addRange(rNodes, idx, 1);
+                }
+                addRange(rAttrs, dest, used);
+            } else {
+                std::copy_n(records.begin() + oldFirst, used, records.begin() + dest);
+                for (uint32_t k = 0; k < c.nodes.used; ++k)
+                    lodNodes[c.nodes.first + k].recordBase += delta;
+                lodNodes[c.topIdx].recordBase += delta;
+                c.rootLod.recordBase += delta;
+                addRange(rRec, dest, used);
+                addRange(rLod, c.nodes.first, c.nodes.used);
+                addRange(rLod, c.topIdx, 1);
+            }
+            A.live.erase(oldFirst);
+            A.live[dest] = keys[i];
+            b.first = dest;
+            b.cls = newCls;
+            if (phase == 0) {
+                A.carve(dest, newSize);
+                A.release(oldFirst, oldSize);
+            } else {
+                A.eraseFree(dest, holeLen); // the block takes the start of the hole and of the old block's space
+                A.release(dest + newSize, oldFirst + oldSize - (dest + newSize));
+            }
+            sync(c); // the class (its bytes) may have changed
+            dataBytes = data;
+            return cost;
+        }
+    }
+    return 0;
+}
+
+// Compaction steps, the three arrays in turn, while the commit's budget lasts; then the shrink check.
+// Returns the bytes the steps added to the in-place uploads.
+uint64_t World::Impl::compactPass(uint64_t budgetBytes, uint64_t shrinkMinBytes) {
+    uint64_t spent = 0;
+    uint32_t steps = 0;
+    for (bool progress = true; progress && spent < budgetBytes && steps < kCompactMaxSteps;) {
+        progress = false;
+        for (int w = 0; w < 3 && spent < budgetBytes && steps < kCompactMaxSteps; ++w) {
+            uint64_t data = 0;
+            const uint64_t cost = compactStep(w, budgetBytes, spent, data);
+            if (cost == 0)
+                continue;
+            spent += cost;
+            ++steps;
+            compactMoved[w] += data;
+            compactMovedBytes += data;
+            progress = true;
+        }
+    }
+    maybeShrink(shrinkMinBytes);
+    return spent;
+}
+
+// Shrinks an array whose high water is below kShrinkBelowPercent of its capacity to compact()'s capacity
+// rule (spareCapacity, with the mean block of the array's live blocks as the typical one), if that saves
+// kShrinkMinSavedPercent of the capacity and `minSavedBytes`, and the array was not resized in the cooldown.
+// All tests are O(1). The renderer sees the *Grown flag ("resized") and uploads the array whole into a
+// new buffer.
+void World::Impl::maybeShrink(uint64_t minSavedBytes) {
+    for (int w = 0; w < 3; ++w) {
+        const uint64_t cap = w == 0 ? nodes.size() : w == 1 ? attrs.size() : records.size();
+        const Arena& A = arenaOf(w);
+        if (uint64_t(A.hw) * 100 >= cap * kShrinkBelowPercent)
+            continue;
+        if (commitSerial - lastResize[w] < kResizeCooldownCommits ||
+            (commitNow > 0.0 && commitNow - lastResizeTime[w] < kResizeCooldownSeconds))
+            continue;
+        const uint64_t typical = A.live.empty() ? 0 : (A.extent() - A.freeElems) / A.live.size();
+        const uint64_t newCap = spareCapacity(A.hw, typical);
+        if (newCap >= cap || (cap - newCap) * 100 < cap * kShrinkMinSavedPercent ||
+            (cap - newCap) * kElemBytes[w] < minSavedBytes)
+            continue;
+        if (w == 0) {
+            nodes.resize(newCap);
+            lodNodes.resize(newCap);
+            nodes.shrink_to_fit();
+            lodNodes.shrink_to_fit();
+            grownNodes = true;
+        } else if (w == 1) {
+            attrs.resize(newCap);
+            attrs.shrink_to_fit();
+            grownAttrs = true;
+        } else {
+            records.resize(newCap);
+            records.shrink_to_fit();
+            grownRecords = true;
+        }
+        noteResize(w);
+    }
 }
 
 // ---- Edits ----
@@ -2164,7 +2590,7 @@ bool World::Impl::validate() const {
             const Acct a = acctOf(c);
             if (a.committed != c.acct.committed || a.tier != c.acct.tier || a.voxels != c.acct.voxels ||
                 a.retained != c.acct.retained || a.bytes != c.acct.bytes || a.req != c.acct.req ||
-                a.gpuBytes != c.acct.gpuBytes) {
+                a.gpuBytes != c.acct.gpuBytes || a.usedBytes != c.acct.usedBytes || a.pow2Bytes != c.acct.pow2Bytes) {
                 TV_LOG_ERROR("World::validate: stream counters of a chunk are stale");
                 return false;
             }
@@ -2276,8 +2702,8 @@ bool World::Impl::validate() const {
             TV_LOG_ERROR("World::validate: chunk block sizes differ from its tree");
             return false;
         }
-        if ((c->nodes.used != 0 && !claim(marks, c->nodes.first, uint32_t(1) << c->nodes.cls)) ||
-            (c->attrs.used != 0 && !claim(amarks, c->attrs.first, uint32_t(1) << c->attrs.cls))) {
+        if ((c->nodes.used != 0 && !claim(marks, c->nodes.first, classSize(c->nodes.cls))) ||
+            (c->attrs.used != 0 && !claim(amarks, c->attrs.first, classSize(c->attrs.cls)))) {
             TV_LOG_ERROR("World::validate: chunk block overlaps another block");
             return false;
         }
@@ -2324,18 +2750,95 @@ bool World::Impl::validate() const {
             }
         }
     }
-    for (uint32_t cls = 0; cls < nodeArena.freeList.size(); ++cls)
-        for (uint32_t first : nodeArena.freeList[cls])
-            if (!claim(marks, first, uint32_t(1) << cls)) {
-                TV_LOG_ERROR("World::validate: free node block overlaps a live one");
+    // The arenas (M14d), per array: the live index holds exactly the chunks' blocks; the live blocks (class
+    // sizes) and the free extents tile [base, hw) without gaps or overlaps (so their sizes add up to
+    // hw - base); no two free extents are adjacent and none ends at hw (coalesced); the indexes of the free
+    // extents agree; hw is within the capacity.
+    {
+        const auto checkArena = [&](const Arena& A, const char* name, int which, size_t capacity) {
+            if (A.hw < A.base || A.hw > capacity) {
+                TV_LOG_ERROR("World::validate: %s arena: hw %u outside [%u, capacity %zu]", name, A.hw, A.base, capacity);
                 return false;
             }
-    for (uint32_t cls = 0; cls < attrArena.freeList.size(); ++cls)
-        for (uint32_t first : attrArena.freeList[cls])
-            if (!claim(amarks, first, uint32_t(1) << cls)) {
-                TV_LOG_ERROR("World::validate: free attribute block overlaps a live one");
+            size_t liveBlocks = 0;
+            uint64_t liveElems = 0;
+            for (const Chunk* c : committed) {
+                const Block& b = which == 0 ? c->nodes : which == 1 ? c->attrs : c->records;
+                if (b.used == 0)
+                    continue;
+                ++liveBlocks;
+                liveElems += classSize(b.cls);
+                const auto it = A.live.find(b.first);
+                if (it == A.live.end() || it->second != chunkKey(c->coord) || b.first < A.base ||
+                    uint64_t(b.first) + classSize(b.cls) > A.hw || b.used > classSize(b.cls)) {
+                    TV_LOG_ERROR("World::validate: %s live index disagrees with a chunk's block", name);
+                    return false;
+                }
+            }
+            if (liveBlocks != A.live.size()) {
+                TV_LOG_ERROR("World::validate: %s live index has %zu blocks, chunks hold %zu", name, A.live.size(),
+                             liveBlocks);
                 return false;
             }
+            uint64_t freeElems = 0;
+            if (A.freeByPos.size() != A.freeBySize.size()) {
+                TV_LOG_ERROR("World::validate: %s free indexes differ in size", name);
+                return false;
+            }
+            for (const auto& [first, len] : A.freeByPos) {
+                freeElems += len;
+                if (len == 0 || A.freeBySize.count({len, first}) == 0) {
+                    TV_LOG_ERROR("World::validate: %s free extent %u+%u is not in the size index", name, first, len);
+                    return false;
+                }
+            }
+            if (freeElems != A.freeElems || liveElems + freeElems != uint64_t(A.hw) - A.base) {
+                TV_LOG_ERROR("World::validate: %s arena: live %llu + free %llu (counter %llu) != extent %llu", name,
+                             static_cast<unsigned long long>(liveElems), static_cast<unsigned long long>(freeElems),
+                             static_cast<unsigned long long>(A.freeElems),
+                             static_cast<unsigned long long>(A.hw - A.base));
+                return false;
+            }
+            // Sweep: live blocks and free extents in address order tile [base, hw).
+            uint32_t pos = A.base;
+            bool prevFree = false;
+            auto li = A.live.begin();
+            auto fi = A.freeByPos.begin();
+            while (pos < A.hw) {
+                const bool isFree = fi != A.freeByPos.end() && fi->first == pos;
+                if (isFree) {
+                    if (prevFree) {
+                        TV_LOG_ERROR("World::validate: %s arena: free extents at %u are adjacent", name, pos);
+                        return false;
+                    }
+                    pos += fi->second;
+                    ++fi;
+                } else if (li != A.live.end() && li->first == pos) {
+                    const Chunk& c = chunks.at(li->second);
+                    const Block& b = which == 0 ? c.nodes : which == 1 ? c.attrs : c.records;
+                    pos += classSize(b.cls);
+                    ++li;
+                } else {
+                    TV_LOG_ERROR("World::validate: %s arena: gap or overlap at %u", name, pos);
+                    return false;
+                }
+                prevFree = isFree;
+            }
+            if (pos != A.hw || prevFree || li != A.live.end() || fi != A.freeByPos.end()) {
+                TV_LOG_ERROR("World::validate: %s arena: the blocks do not end at hw %u (or a free extent ends there)",
+                             name, A.hw);
+                return false;
+            }
+            return true;
+        };
+        if (lodNodes.size() != nodes.size()) {
+            TV_LOG_ERROR("World::validate: lodNodes has %zu entries, nodes %zu", lodNodes.size(), nodes.size());
+            return false;
+        }
+        if (!checkArena(nodeArena, "node", 0, nodes.size()) || !checkArena(attrArena, "attribute", 1, attrs.size()) ||
+            !checkArena(recArena, "record", 2, records.size()))
+            return false;
+    }
     // Format, and LOD equal to buildLod's, node by node (records by content).
     const TreeView v = flatView();
     std::vector<uint8_t> live(v.nodes.size(), 0);
@@ -2570,6 +3073,19 @@ World::StreamStats World::streamStats() const {
         s.gpuBytes += m.tierBytes[i];
     }
     s.budget = m.budgetReport;
+    s.compactMovedBytes = m.compactMovedBytes;
+    s.usedBytes = m.usedBytes;
+    s.pow2Bytes = m.pow2Bytes;
+    for (int w = 0; w < 3; ++w) {
+        const Arena& A = m.arenaOf(w);
+        const uint64_t eb = World::Impl::kElemBytes[w];
+        s.arenas[w].extentBytes = uint64_t(A.extent()) * eb;
+        s.arenas[w].freeBytes = A.freeElems * eb;
+        s.arenas[w].thresholdBytes = m.minFreeElems(w) * eb;
+        s.arenas[w].movedBytes = m.compactMoved[w];
+        s.arenas[w].capacityBytes = uint64_t(w == 0 ? m.nodes.size() : w == 1 ? m.attrs.size() : m.records.size()) * eb;
+        s.freeBytes += s.arenas[w].freeBytes;
+    }
     s.reservedBytes = uint64_t(m.nodeArena.hw) * (sizeof(Node) + sizeof(NodeLod)) +
                       uint64_t(m.attrArena.hw) * sizeof(VoxelAttr) + uint64_t(m.recArena.hw) * sizeof(LodRecord);
     s.capacityBytes = uint64_t(m.nodes.size()) * (sizeof(Node) + sizeof(NodeLod)) +
@@ -2589,6 +3105,8 @@ uint64_t World::chunkGpuBytes(ivec3 chunkMin) const {
 CommitResult World::commit(const CommitOptions& options) { return m_impl->runCommit(options); }
 
 void World::compact() { m_impl->compactNow(); }
+
+uint32_t poolBlockSize(uint32_t n) { return n == 0 ? 0 : classSize(classOf(n)); }
 
 TreeView World::view() const { return m_impl->flatView(); }
 

@@ -118,9 +118,32 @@ As built (M11, src/voxel/hw_boxes.hpp, src/render/hw_scene.hpp, shaders/common/h
 for LOD, every non-empty group or node larger than 16 below the root ("cell" boxes, because a
 LOD leaf can be larger than an L2 node and cover empty space). One BLAS of AABBs per chunk
 (L4, 256³; rebuilt when an edit changes the chunk), one BLAS for the cell boxes (cached per
-chunk plus the few larger than a chunk; rebuilt when they change), and a TLAS per frame
-(built into per-slot storage) with the chunks, the cell boxes (masked off while LOD is off) and one
-instance per active object. For each candidate box the ray query loop runs the compute DDA
+chunk plus the few larger than a chunk; rebuilt when they change), and a TLAS per frame slot
+(kept storage) with the chunks, the cell boxes (masked off while LOD is off) and one
+instance per active object. Memory (M14d, `render/hw_scene.hpp` has the contract): the AABB inputs are
+transient (one Upload staging buffer per frame holds all the builds' AABBs and is released
+through the DeletionQueue; a BLAS does not need its input after the build); the prims (`GpuHwPrim`)
+live in one GpuOnly buffer with a range per chunk and one for the cell boxes from a best-fit
+range allocator (`render/hw_ranges.hpp`; a range is reused when the new boxes fit, the buffer
+grows 1.5x GPU-side with offsets unchanged), and an edit writes only its chunks' ranges
+(Upload staging, `vkCmdCopyBuffer`, barriers; an instance's custom index is its range offset);
+chunk BLASes are built with ALLOW_COMPACTION and compacted (at most 64 per frame, from the
+compacted sizes queried when they were built, read back by the slot's next frame; only when it saves
+at least max(10 %, 4 KiB), `--hw-compact-min KiB` overrides, 0 = whenever not larger; the original goes
+to the DeletionQueue); the cell BLAS is rebuilt on every coarse change and is never compacted; a frame's
+BLAS builds share one scratch buffer per slot in batched build calls (<= 8 MiB each; kept, released after
+120 slot-frames without a BLAS build, shrunk when the need stays under 1/4 for 120); each slot's TLAS is built with ALLOW_UPDATE and refitted (UPDATE, src = dst)
+while its instance list keeps its signature (BLAS addresses, custom indices, masks, SBT offsets:
+moving objects only change transforms), with a full BUILD every 64th update and whenever the
+signature changes (chunk rebuilt or compacted); a slot whose instances (transforms included) and BLAS
+contents are unchanged records nothing (static frames). `--hw-expect updates,compaction` (with `--hw-compact-min 0` on lavapipe) fails a run
+that never refitted (with the periodic rebuild) or compacted; test `gpu_hw_accel`. Measured on
+lavapipe (which reports a compacted size equal to the original: the path runs, nothing is
+saved): terrain 1024 with LOD (6784 fine + 2081 cell boxes), host-visible 286 KiB (AABBs 208 KiB,
+prims 69 KiB, instances 2.6 KiB) to 2.6 KiB and +80 KiB device-local (prims buffer incl. spare
+capacity); streamed terrain 2048 (8533 + 8563 boxes) 538 KiB to 3.5 KiB host-visible, +152 KiB
+device-local; the BLAS/TLAS storage is as before (0.9 and 1.6 MiB), compaction savings 0 there.
+For each candidate box the ray query loop runs the compute DDA
 restricted to that box (`tvTraceRayBox`, mirrored on the CPU by `voxel::raycastInBox`), or the
 object's own DDA, and keeps the nearest hit with an order-independent rule. Results equal the
 compute backend except where a ray grazes a cell edge or corner (a walk that starts at a box
@@ -359,11 +382,12 @@ GPU memory budget (M14d, `StreamBudget`, `StreamPolicy::update`, src/voxel/strea
 policy alone can want more than a card holds. `--stream-memory MiB` (0 = none) caps the bytes the committed
 chunks take in the GPU scene (`World::StreamStats::gpuBytes`: the nodes with their LOD data, attributes and
 LOD records of every committed chunk, each block counted at the size class the arena gave it, i.e. rounded
-up to a power of two, not its used elements; `reservedBytes` shows the arenas' extent and `capacityBytes`
-the flat arrays' allocated capacity). Not counted: the arrays' own spare capacity (`spareCapacity`: the
-high water plus headroom, rounded to a power of two, at most about 2.5 x the high water) and, while an
-array grows, the old buffer next to the new one; the default budget leaves that room (it is a fraction
-of the heap). Default budget (logged; `benchmark` JSON `stream.budget_source`): a discrete GPU 35 % of
+up to the pool's classes (four per octave, below), not its used elements; `usedBytes` is the elements in
+use, `pow2Bytes` what power-of-two classes would take, `reservedBytes` the arenas' extent and
+`capacityBytes` the flat arrays' allocated capacity). Not counted: the arrays' own spare capacity
+(`spareCapacity`: the high water plus headroom, rounded to a power of two, at most about 2.5 x the high
+water) and, while an array grows, the old buffer next to the new one; the default budget leaves that room
+(it is a fraction of the heap). Default budget (logged; `benchmark` JSON `stream.budget_source`): a discrete GPU 35 % of
 the largest DEVICE_LOCAL heap less the device-local memory the allocator has reserved at startup (the
 renderer's targets and pools; host-visible and staging blocks are not subtracted), at least 64 MiB;
 an integrated, CPU or virtual device (its DEVICE_LOCAL heap may be a small carve-out of the system
@@ -389,12 +413,66 @@ world is checked against the budget (an error is logged if it is over). The over
 `gpu_used_mib_max`, `budget_limited_frames`, `coarsened_max`, `dropped_max`, so runs on different GPUs
 are comparable. `--stream-check` has no budget unless `--stream-memory` is given (a budget makes the
 streamed world differ from the resident one by design). Measured on the heightfield terrain (a 256^3 chunk at the default settings, counted at the size classes):
-Full ~2.5 MiB near the ground (41.8 MiB for 17 Full chunks in `gpu_stream_memory`), L2 ~43 KiB, L3 and L4 a few
-KiB (the defaults before four chunks of a tier are resident), so the budget binds on the Full zone (a small `--stream-bias` or a
-camera low over the ground), not on the far field. Tests: the policy on synthetic sizes (`StreamBudget*`
+Full 1.3 - 1.5 MiB near the ground (2.1 - 2.5 MiB with the power-of-two classes of before the pool compaction
+below; `gpu_stream_memory` unbudgeted holds 170 Full chunks in 226 MiB), L2 ~29 KiB (43 KiB), L3 ~1 KiB, L4 less
+(`StreamBudget::defaultTierBytes`, used before four chunks of a tier are resident: 1536 KiB, 32 KiB, 2 KiB,
+1 KiB), so the budget binds on the Full zone (a small `--stream-bias` or a camera low over the ground), not on
+the far field. Tests: the policy on synthetic sizes (`StreamBudget*`
 unit tests) and `gpu_stream_memory(_hw)` (a 10 m terrain with 390 MiB wanted held under 64 MiB, `--verify`,
-validation clean). Not done: pool compaction (a chunk's block stays in its size class; the GPU buffers
-grow to the next power of two), device-local hardware-RT buffers and TLAS refit (the rest of M14d).
+validation clean). Not done: device-local hardware-RT buffers and TLAS refit (the rest of M14d).
+
+Pool compaction (M14d, `World`, src/voxel/world.hpp "Allocation" and "Compaction"). Memory per stored voxel
+and the pool's shape under churn:
+- Size classes. A block of n elements (nodes with their LOD nodes, attributes, LOD records: three arenas)
+  takes the smallest class >= n: exact up to 8 (1, 2, 4, 8), then four per octave, 2^k x {1, 1.25, 1.5, 1.75}
+  (8, 10, 12, 14, 16, 20, 24, 28, 32, 40, ...). Padding is at most 25 % above 8 elements and about 12 % on
+  average (powers of two: up to 100 %, about 46 % over the same range), which is 7-9 % over the used
+  elements on the terrain's chunks, down from 48-57 %.
+- Allocator. Each arena is a coalescing free-extent allocator: free extents kept by position (merged with
+  their neighbours when a block is freed; an extent that reaches the high water lowers it) and by length. A
+  block takes the free extent of the least length >= its class size (lowest address on ties) and the rest of
+  the extent stays free; with no such extent the high water grows. A rebuilt chunk keeps its block if the
+  new content fits its class; a block more than 1.5 x the size the content needs is cut down in place and its
+  tail freed (a chunk that goes from Full to L2 hands almost all of its block back).
+- Incremental compaction. Each commit, after integration, while an array's free elements exceed 25 % of its
+  extent and a minimum (the larger of 1 MiB and 8 typical blocks), moves the highest live block that can move
+  (of the 32 highest) into the lowest-addressed free extent below it that holds its class size (re-rounded to
+  its used elements, so excess padding is dropped; nothing moves into a larger class); when no such extent
+  exists below any of them it slides the first block that has a hole directly below down over that hole. Every
+  index into the block is rebased (node `childBase` values and the chunk root's, attribute `childBase` of the
+  level-1 nodes, `recordBase` of the NodeLods) and listed in `CommitResult` like a rebuilt chunk's, so the
+  renderer uploads it in place: an attribute move lists only the rebased level-1 nodes, a record move the
+  chunk's NodeLods. The budget counts upload bytes (moved elements plus the entries listed): at most
+  `CommitOptions::compactBytes` (default 2 MiB, `--pool-compact`; 0 = off) per commit, the first step of a
+  commit may take up to twice that (one block), the three arrays in turn, at most 1024 steps. With the 16 MiB
+  in-place staging buffer of the renderer, compaction plus a typical edit stays in place. Chunks with a job in
+  flight move like the others: results carry chunk-local indices and are placed in the chunk's current
+  blocks. `CommitResult::compactUploadBytes` reports what compaction added to the ranges; the benchmark
+  counts it apart from the edit's bytes and commit time (`compact_bytes`, `compact_ms`).
+- Shrinking. An array whose high water is below 25 % of its capacity after compaction is resized to
+  `compact()`'s capacity rule if that saves 25 % and `CommitOptions::shrinkMinBytes` (8 MiB); after any resize
+  (a grow too) of that array the next shrink waits 400 commits and, when commits carry a time, 10 s. The
+  bounds are O(1). `nodesGrown`/`attrsGrown`/`lodRecordsGrown` mean "resized" and the renderer uploads the
+  array whole into a new buffer of the new capacity (`GpuVoxelScene::upload` sizes buffers from
+  `World::*Capacity()`; nothing else needed changing).
+- Stats. `StreamStats::compactMovedBytes`, `freeBytes` and per array `arenas[]` (extent, free bytes, compaction
+  threshold, capacity, moved bytes); the overlay shows `pool: free ... compacted ... moved ... capacity`.
+  `World::validate()` checks per arena that live blocks and free extents tile [base, hw) exactly, free
+  extents are coalesced, the indexes agree and hw is within the capacity.
+- Tests: `WorldPoolClassesMath`, `WorldPoolFinerClassesSaveBytesOnTerrain`, `WorldCompactChurnSettlesAndShrinks`
+  (churn with compaction off leaves every array above its contract; compaction then moves blocks in all three
+  arrays until each is within it; a mirror of the GPU buffers kept only from the commit ranges equals the world;
+  content equals a fresh tight layout; shedding the world shrinks the arrays, not before the cooldown),
+  `WorldCompactOffKeepsHighWater`, `WorldCompactThresholdChoice`, `WorldCompactMirrorStress` (several seeds and
+  budgets, mirror compared after every commit, validate() along the way), and the GPU test `gpu_stream_compact`
+  (compute backend only: compaction does not depend on the backend; `--stream-fly --verify`: a fly along the
+  terrain with non-waiting commits, the GPU copy following by range uploads, the GPU traversal equal to the
+  CPU's, validation clean; then one waiting commit with a large compaction budget, after which every array must
+  be within its contract, and blocks must have moved if the pools were above the trigger).
+- Measured (terrain, `--stream-wait --stream-bias 0.5`; unchanged by the allocator since a settled world has no
+  churn): 1024: 9.35 MiB per million content voxels. The fly of `gpu_stream_compact` (4096, 41 frames) ends with
+  75.8 MiB reserved, 18.4 MiB free and 88 MiB capacity (143.1 / 33.4 / 176 MiB with the first version: exact-class
+  free lists), 8.6 MiB moved.
 
 ### 6.1 View-dependent LOD (M7)
 
@@ -666,7 +744,7 @@ Each milestone ends with something runnable and a measurable acceptance check.
 | M14a | Benchmark suite (§8): `--benchmark NAME|all` runs fixed scenes along fixed camera paths with the full frame (path tracing at 1 spp, 2 bounces, denoiser, light cache) at a given render size, after the streaming settle; records per-frame CPU and GPU time per pass, unique voxels, steps per ray and memory; edit latency of a 10 k-voxel edit; writes a JSON result and a summary against the §1 targets; `tools/bench_compare.py` compares two results; a tiny CI run proves it works | Runs on lavapipe in CI; on the reference GPUs it produces the numbers M14b-d are judged by. Done: `--benchmark all` (terrain_large, models_400, unique_4m, materials, water, objects, edit), JSON `truvoxel-bench-1`, `tools/bench_compare.py`, CTests `gpu_benchmark_smoke` / `gpu_benchmark_compare*`; see §8 "Benchmark suite (M14a)" for the scenarios, the edit-latency definition and the 1440p / 4 M-voxel note |
 | M14b | Primary and traversal speed: beam pre-pass (one coarse ray per 8 x 8 tile gives a conservative start distance), traversal tuning options (workgroup shape, subgroup use, stack/descent variants) selectable for benchmarking | Primary hits unchanged (`--verify`, `--backend-check`); fewer steps per ray on the benchmark scenes; faster on the reference GPUs |
 | M14c | ReSTIR DI for emissive voxels (§4.4): reservoir resampling of the light list with temporal and spatial reuse, opt-in until benchmarked; the reference checks run with it off and an unbiased configuration converges to the reference | Lower variance per frame on many-light scenes at equal cost Done: `--restir off|ris|temporal|full`, reservoirs in `shaders/restir.comp` (4 stages), CPU reference implements `ris` (separate RNG stream); `--scene lamps` (1024 emitters). Tests: `path_restir_ris_matches_off`, `gpu_restir_ris_*` (reference z-test, both backends), `gpu_restir_variance` (median over four render sizes of the single-sample RMSE ratio to off: ris <= 0.85, temporal/full <= 0.70), `gpu_restir_smoke_full*`. Opt-in pending benchmarks on the reference GPUs. |
-| M14d | Memory and streaming budget: a GPU memory budget in the stream policy (coarsen the farthest chunks; the 4 GB GTX 1650 floor), node/attr pool compaction, device-local hardware-RT buffers and TLAS refit | The benchmark world fits the budget on a 4 GB card; fewer MiB per stored voxel; no image change. First half done: terrain coarse generation (§6.5) and the stream memory budget (§6 "GPU memory budget"); pool compaction, device-local hardware-RT buffers and TLAS refit remain |
+| M14d | Memory and streaming budget: a GPU memory budget in the stream policy (coarsen the farthest chunks; the 4 GB GTX 1650 floor), node/attr pool compaction, device-local hardware-RT buffers and TLAS refit | The benchmark world fits the budget on a 4 GB card; fewer MiB per stored voxel; no image change. Done: terrain coarse generation (§6.5), the stream memory budget (§6 "GPU memory budget") and node/attr pool compaction (finer size classes, incremental in-place compaction, shrinking; §6 "Pool compaction"); device-local hardware-RT buffers and TLAS refit remain |
 
 Deferred tuning (after M9, folded into M14 unless needed earlier):
 - Moving objects (M8 part 2): per-slot world bounds on the GPU (cull like the CPU; exact
@@ -678,19 +756,21 @@ Deferred tuning (after M9, folded into M14 unless needed earlier):
   query, fewer samples for large bodies), rotate stored normals when baking, bake snapping that
   closes gaps to the contact surface.
 - Hardware RT (M11): a per-frame BLAS rebuild budget with the compute walk as fallback for
-  chunks not yet rebuilt; device-local prim and AABB buffers (they are host-visible now);
-  TLAS update/refit instead of a rebuild per frame (per-slot TLAS storage is already reused);
-  a persistent prims buffer with per-chunk ranges instead of a full repack per change; move
-  the in-place TLAS build from hw_scene.cpp into accel.cpp; skip fine boxes under cells that
+  chunks not yet rebuilt; skip fine boxes under cells that
   are always coarse LOD leaves (they are walked and miss); choosing `auto` as the default once
   the benchmark shows the hw backend faster on real GPUs (done for NVIDIA RTX; Arc pending a
-  benchmark on the A770M).
+  benchmark on the A770M). Done in M14d: device-local prims with per-chunk ranges, transient
+  AABB inputs, BLAS compaction, TLAS update/refit, the TLAS build moved into gpu/accel.cpp (§3.1).
+  Open from M14d: compaction and shrinking of the prims buffer (it only grows; freed ranges are
+  reused), compaction savings measured on a real GPU (lavapipe reports none), a per-frame cap on
+  BLAS builds (needs the compute walk fallback for chunks not yet built, which the hardware backend
+  does not have; until then a burst is built in one frame, its scratch split into <= 8 MiB calls).
 - Streaming (M12): coarse-first refinement (an L4 pass over
   the view before finer tiers, so the horizon fills in seconds); incremental top-region
   updates instead of a whole rebuild when the resident set changes; sectors and a disk cache.
   Done in M14d: the GPU memory budget in the stream policy (§6) and coarse tiers of heightfield
-  terrain computed from column heights without generating voxels (§6.5). Open from M14d: pool
-  compaction; a cheaper height evaluation for coarse tiers (the column heights are the cost).
+  terrain computed from column heights without generating voxels (§6.5), and the pool compaction
+  (§6). Open from M14d: a cheaper height evaluation for coarse tiers (the column heights are the cost).
 - Water: GPU simulation, analytic ocean swell with a simulated tile following the camera,
   voxel spray particles, a max-height mip over the water cells to skip empty sky, history
   reuse for moving water reflections. Visibility at diorama scale: 10 cm of water (40 voxels)

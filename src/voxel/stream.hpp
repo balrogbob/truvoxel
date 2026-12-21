@@ -143,9 +143,10 @@ struct StreamBudget {
     uint64_t tierBytes[5] = {};
     uint32_t tierChunks[5] = {};
     // Mean bytes of a chunk of each tier before there is a sample (Full, L2, L3, L4): what the heightfield
-    // terrain measures (M14d, a 256^3 chunk counted at its arena size classes: Full ~2.5 MiB near the
-    // ground, L2 ~45 KiB, L3 and L4 a few KiB).
-    uint64_t defaultTierBytes[5] = {0, uint64_t(2048) << 10, uint64_t(40) << 10, uint64_t(2) << 10, 1024};
+    // terrain measures (M14d, a 256^3 chunk counted at the arenas' size classes of four per octave: Full
+    // 1.3 - 1.5 MiB near the ground, L2 ~29 KiB, L3 ~1 KiB, L4 less; with power-of-two classes they were
+    // 2.1 - 2.5 MiB and ~43 KiB).
+    uint64_t defaultTierBytes[5] = {0, uint64_t(1536) << 10, uint64_t(32) << 10, uint64_t(2) << 10, 1024};
     // State and results of the last update().
     bool limited = false;       // in/out: the budget is being enforced
     uint32_t limitedRuns = 0;   // in/out: updates since the limit started (it ends after kStreamBudgetDwell)

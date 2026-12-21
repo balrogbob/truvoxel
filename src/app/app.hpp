@@ -22,7 +22,12 @@ inline constexpr bool kDefaultValidation = true;
 enum class BackendOption : uint8_t { Compute, Hardware, Auto };
 
 // --hw-expect bit flags (AppOptions::hwExpect).
-enum HwExpect : uint32_t { kHwExpectCoarse = 1u << 0, kHwExpectObjects = 1u << 1 };
+enum HwExpect : uint32_t {
+    kHwExpectCoarse = 1u << 0,
+    kHwExpectObjects = 1u << 1,
+    kHwExpectUpdates = 1u << 2,    // at least one TLAS UPDATE (refit) and one periodic rebuild happened
+    kHwExpectCompaction = 1u << 3, // at least one BLAS was compacted (see hwCompactMinKiB: below that saving a BLAS is not compacted)
+};
 
 struct AppOptions {
     uint32_t width = 1280;   // window size in screen coordinates (framebuffer may differ on HiDPI)
@@ -204,6 +209,7 @@ struct AppOptions {
     uint32_t brushRadius = 8;
     uint32_t editBudget = 64;
     uint32_t editSettleMs = 0;
+    uint32_t poolCompactMiB = 2; // --pool-compact MiB (0..1024): CommitOptions::compactBytes of the frame commits; 0 = off
     uint32_t editWorkers = 0;    // --edit-workers N (0..256): chunk rebuild threads; 0 = automatic
     // --edit-check: 4 warm-up frames, then 8 scripted sphere edits (radii 6..40, some straddling a
     // chunk plane). Each edit is applied in one frame and the following frames run non-blocking
@@ -297,6 +303,12 @@ struct AppOptions {
     // (lodLevel > 4). objects: object instances exist in the TLAS and the verified frame has a hit
     // on an object. Bit flags (HwExpect).
     uint32_t hwExpect = 0;
+    // --hw-compact-min KiB (0..1048576): the least saving (KiB) that makes the hardware scene compact a
+    // BLAS (HwScene::setCompactMinKiB); 0 = compact whenever the compacted size is not larger (tests: lavapipe
+    // reports the original size, so --hw-expect compaction needs 0). kHwCompactDefault = the scene's default,
+    // max(10 % of the BLAS, 4 KiB).
+    static constexpr uint32_t kHwCompactDefault = 0xFFFFFFFFu;
+    uint32_t hwCompactMinKiB = kHwCompactDefault;
     // M12 streaming (voxel/stream.hpp, voxel/world.hpp "Streaming", docs/PLAN.md §6 "As built
     // (M12)"). --stream (terrain only; --scene-size up to 65536 with it, 16384 otherwise): the scene
     // is the streamed terrain source of world::terrainSource (watertight), the world starts empty
@@ -342,6 +354,11 @@ struct AppOptions {
     // (the verified frame runs on a settled world; the end drain settles too).
     // Logs tier counts, content voxels, GPU MiB, generated chunks and the settle times. Exit 1 on failure.
     bool streamCheck = false;
+    // --stream-fly (needs --stream; M14d): the camera flies 0.4 * size voxels along +x over 41 frames as in
+    // --stream-check (c), with non-waiting commits and no settle: chunks stream in and out, the pool
+    // compacts, and the GPU scene follows by in-place updates. Meant for --verify (the last frame's GPU
+    // traversal against the CPU's on the world as the fly left it) and --frames >= 42.
+    bool streamFly = false;
     // --stream-exact (needs --stream; M13e): the streamed coarse tiers (L2..L4) are generated at full
     // resolution, as in M12, instead of by ChunkSource::generateCoarse (World::setCoarseGeneration off).
     // --stream-check and --verify always run exact: they compare the streamed world with the resident

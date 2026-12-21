@@ -66,7 +66,8 @@
 //         "targets": [ { "name", "value", "limit", "op", "status": "PASS" | "FAIL" | "n/a", "note" } ],
 //         "edit": { "voxels_target": 10000, "trials": [ { "blocking", "radius", "voxels", "frame_applied",
 //                   "visible", "latency_frames", "latency_ms", "commit_ms", "update_ms", "chunks_rebuilt",
-//                   "bytes" } ], "latency_frames_max", "latency_ms_median" }       (scenario edit only)
+//                   "bytes" (the edit's own uploads), "compact_bytes", "compact_ms" (the pool compaction's, M14d: apart,
+//                   not in commit_ms or bytes) } ], "latency_frames_max", "latency_ms_median" }       (scenario edit only)
 //         "per_frame": { "frame_ms": [...], "cpu_ms": [...], "gpu_ms": [...], "unique_voxels": [...],
 //                   "hit_pixels": [...], "avg_steps": [...], "max_steps": [...], "scene_mib": [...],
 //                   "commit_ms": [...], "camera": [[x, y, z, yaw, pitch], ...],
@@ -179,7 +180,7 @@ public:
                       voxel::CommitOptions& options);
     // After the frame's commit.
     void afterCommit(uint64_t frame, bool worldDirty, double commitMs, double updateMs, uint32_t chunksRebuilt,
-                     uint64_t bytes);
+                     uint64_t bytes, uint64_t compactBytes = 0, double compactMs = 0.0);
     // True: the app waits for this frame's fence after submitting it, before endFrame (edit latency).
     bool wantsFenceWait(uint64_t frame) const;
     // After `profiler.beginFrame` of `frame`: the profiler's and the renderer's results belong to

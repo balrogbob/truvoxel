@@ -212,7 +212,9 @@ struct EditTrial {
     double latencyMs = 0.0;
     double commitMs = 0.0, updateMs = 0.0;
     uint32_t chunksRebuilt = 0;
-    uint64_t bytes = 0;
+    uint64_t bytes = 0;         // the edit's own uploads (the pool compaction's are counted apart)
+    uint64_t compactBytes = 0;  // M14d: bytes of pool compaction uploaded by the trial's commits
+    double compactMs = 0.0;     // ... and the commits' CPU time spent on it (not in commitMs)
     bool noSurface = false;
 };
 
@@ -475,7 +477,7 @@ void Run::beforeCommit(uint64_t frame, voxel::World& world, const Camera& camera
 }
 
 void Run::afterCommit(uint64_t frame, bool worldDirty, double commitMs, double updateMs, uint32_t chunksRebuilt,
-                      uint64_t bytes) {
+                      uint64_t bytes, uint64_t compactBytes, double compactMs) {
     Impl& d = *m_impl;
     d.frameCommitMs = commitMs + updateMs;
     if (!d.waiting) return;
@@ -484,6 +486,8 @@ void Run::afterCommit(uint64_t frame, bool worldDirty, double commitMs, double u
     t.updateMs += updateMs;
     t.chunksRebuilt += chunksRebuilt;
     t.bytes += bytes;
+    t.compactBytes += compactBytes;
+    t.compactMs += compactMs;
     if (!worldDirty) {
         t.visible = true;
         t.latencyFrames = static_cast<uint32_t>(frame - t.frameApplied);
@@ -958,6 +962,8 @@ static void writeScenario(JsonOut& j, Run& run, const AppOptions& opt, bool ok, 
             j.key("update_ms"); j.value(t.updateMs);
             j.key("chunks_rebuilt"); j.value(t.chunksRebuilt);
             j.key("bytes"); j.value(t.bytes);
+            j.key("compact_bytes"); j.value(t.compactBytes);
+            j.key("compact_ms"); j.value(t.compactMs);
             j.endObject();
         }
         j.endArray();
@@ -1265,10 +1271,11 @@ int runSuite(const AppOptions& user, const std::function<int(const AppOptions&, 
         std::printf("edit latency (%s): voxels per edit, frames after the next frame until visible (0 = the next frame), ms until done\n",
                     d.scenario->name);
         for (const EditTrial& t : d.trials)
-            std::printf("  %s radius %2u voxels %6llu: %s, %u frame(s), %.2f ms (commit %.2f ms, update %.2f ms, %u chunk(s), %llu B)\n",
+            std::printf("  %s radius %2u voxels %6llu: %s, %u frame(s), %.2f ms (commit %.2f ms, update %.2f ms, %u chunk(s), %llu B; pool compaction apart: %.2f ms, %llu B)\n",
                         t.blocking ? "blocking    " : "non-blocking", t.radius, static_cast<unsigned long long>(t.voxels),
                         t.visible ? "visible" : "NOT VISIBLE", t.latencyFrames, t.latencyMs, t.commitMs, t.updateMs,
-                        t.chunksRebuilt, static_cast<unsigned long long>(t.bytes));
+                        t.chunksRebuilt, static_cast<unsigned long long>(t.bytes), t.compactMs,
+                        static_cast<unsigned long long>(t.compactBytes));
     }
     std::printf("results written to %s\n", out.c_str());
     std::fflush(stdout);

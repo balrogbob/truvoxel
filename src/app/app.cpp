@@ -98,6 +98,7 @@ constexpr uint32_t kStreamRaysX = 160;           // --stream-check (b): primary 
 constexpr uint32_t kStreamRaysY = 90;
 constexpr uint32_t kStreamExactMaxSize = 2048;   // (b) builds the full world up to this size
 constexpr uint32_t kStreamValidateMaxSize = 1024; // World::validate() at the settle points up to this
+constexpr uint64_t kStreamFlyFinalCompactBytes = uint64_t(1) << 30; // --stream-fly: the final commit's compaction budget
 constexpr double kStreamExactLimit = 0.001;      // (b) grazing rays: at most 0.1 %
 constexpr uint64_t kStreamTierHits = 50;         // (b) a tier with hits in view: at least this many
 constexpr uint32_t kCoarseCheckFrames = 2;       // --coarse-check: frame 0 settles, frame 1 compares
@@ -396,6 +397,10 @@ void printUsage(std::FILE* out) {
                  "                     button erases, right button places stone at the screen centre\n"
                  "                     (mouse look: moving the captured mouse turns the camera)\n"
                  "  --edit-budget N    dirty chunks rebuilt per commit (1..65536, default 64)\n"
+                 "  --pool-compact MiB most bytes the world's pool compaction adds to a commit's in-place uploads\n"
+                 "                     (moved node/attribute/record blocks and rebased entries; the first step\n"
+                 "                     of a commit may take twice that) (0..1024, default 2; 0 = off: the pools\n"
+                 "                     keep their holes and never shrink)\n"
                  "  --edit-settle MS   settle window before a dirty chunk is rebuilt (0..1000, default 0)\n"
                  "  --edit-workers N   chunk rebuild threads (0..256, default 0 = automatic)\n"
                  "  --edit-check       8 scripted edits, each settled (non-blocking commits) and updated in\n"
@@ -468,6 +473,12 @@ void printUsage(std::FILE* out) {
                  "  --stream-exact     with --stream: the coarse tiers (L2..L4) are generated at full resolution\n"
                  "                     (exact, as M12) instead of approximately (M13e, on by default); --stream-check\n"
                  "                     and --verify run exact in any case; not with --coarse-check\n"
+                 "  --stream-fly       the camera flies along +x over 41 frames with non-waiting commits, no settle\n"
+                 "                     (chunks stream in and out; the pool compacts in place); use with --verify\n"
+                 "                     and --frames 48 (needs --stream; not with --pool-compact 0). At the end one\n"
+                 "                     waiting commit with a large compaction budget runs and the run fails if a pool\n"
+                 "                     is still above its free-space contract (free > 25 %% of its extent and above its\n"
+                 "                     threshold) or if the pools were above it and nothing ever moved\n"
                  "  --stream-check     scripted, 42 frames (implies --stream; --lod-bias is set to --stream-bias):\n"
                  "                     the settled tiers against the policy, the traversal check, the streamed image\n"
                  "                     against the resident world (--scene-size up to 2048), a fly across the\n"
@@ -490,7 +501,12 @@ void printUsage(std::FILE* out) {
                  "  --hw-expect coarse,objects  with --verify (or --backend-check) and --backend hw: the run\n"
                  "                     fails unless the hardware scene has coarse boxes and a verified hit in a\n"
                  "                     LOD cell larger than 16 (coarse), or object instances and a verified hit\n"
-                 "                     on an object (objects); repeatable\n"
+                 "                     on an object (objects); or, over the whole run, TLAS updates and a periodic\n"
+                 "                     TLAS rebuild (updates: refit; every 64th update of a slot) or a BLAS compacted (compaction);\n"
+                 "                     repeatable\n"
+                 "  --hw-compact-min KiB  the least saving (0..1048576 KiB) that makes the hw scene compact a BLAS; default\n"
+                 "                     max(10 %% of the BLAS, 4 KiB); 0 = whenever not larger (lavapipe does not shrink BLASes,\n"
+                 "                     so --hw-expect compaction needs 0 there)\n"
                  "  --verify, --pt-reference, --temporal-check, --denoise-check, --taa-check, the\n"
                  "                     --cache-* checks, --stability-check, --lod-check, --edit-check,\n"
                  "                     --object-check, --physics-check, --water-check, --backend-check and\n"
@@ -589,7 +605,7 @@ BackendOption parseBackend(const char* flag, const char* value) {
     usageError(std::string(flag) + " expects compute, hw or auto, got '" + value + "'");
 }
 
-// --hw-expect coarse|objects, a comma list (the option may repeat). Returns the HwExpect bits.
+// --hw-expect coarse|objects|updates|compaction, a comma list (the option may repeat). Returns the HwExpect bits.
 uint32_t parseHwExpect(const char* flag, const char* value, uint32_t current) {
     uint32_t bits = current;
     const std::string list(value);
@@ -600,7 +616,9 @@ uint32_t parseHwExpect(const char* flag, const char* value, uint32_t current) {
         const std::string token = list.substr(begin, end - begin);
         if (token == "coarse") bits |= kHwExpectCoarse;
         else if (token == "objects") bits |= kHwExpectObjects;
-        else usageError(std::string(flag) + " expects coarse or objects, got '" + token + "'");
+        else if (token == "updates") bits |= kHwExpectUpdates;
+        else if (token == "compaction") bits |= kHwExpectCompaction;
+        else usageError(std::string(flag) + " expects coarse, objects, updates or compaction, got '" + token + "'");
         begin = end + 1;
     }
     return bits;
@@ -665,7 +683,9 @@ struct CommitRecord {
     uint32_t chunksPending = 0;
     double commitMs = 0.0;   // World::commit
     double updateMs = 0.0;   // GpuVoxelScene::recordUpdate (or the whole upload)
-    uint64_t bytes = 0;      // bytes of the ranges written
+    uint64_t bytes = 0;      // bytes of the ranges written, less the pool compaction's
+    uint64_t compactBytes = 0; // M14d: bytes the pool compaction added to the ranges (World::CommitResult)
+    double compactMs = 0.0;  // M14d: CPU time of the compaction (not in commitMs)
     bool inPlace = true;     // false: the whole world was uploaded (a grown array or staging overflow)
 };
 
@@ -788,14 +808,29 @@ void buildOverlay(DebugText& text, const OverlayInfo& o) {
         else
             text.print(1, row++, DebugText::Cyan, "stream memory: %.1f MiB (reserved %.1f), no budget",
                        static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.reservedBytes) / kMiB);
+        // M14d: the pools' free bytes between blocks, the bytes compaction moved and the arrays' capacity.
+        text.print(1, row++, DebugText::Cyan, "pool: free %.1f MiB  compacted %.1f MiB moved  capacity %.1f MiB",
+                   static_cast<double>(s.freeBytes) / kMiB, static_cast<double>(s.compactMovedBytes) / kMiB,
+                   static_cast<double>(s.capacityBytes) / kMiB);
     }
     // M11: the backend of this frame and, for hardware, the hardware scene (render/hw_scene.hpp).
     if (o.backend == TraceBackend::Hardware) {
         text.print(1, row++, DebugText::Green, "backend: hardware ray queries (F9)");
         text.print(1, row++, DebugText::White,
-                   "hw: chunk BLASes %u  fine boxes %u  coarse boxes %u  instances %u  BLAS built last frame %u  %.1f MB",
+                   "hw: chunk BLASes %u  fine boxes %u  coarse boxes %u  instances %u  BLAS built last frame %u  "
+                   "%.1f MB (device %.1f, host %.1f)",
                    o.hw.chunkBlases, o.hw.fineBoxes, o.hw.coarseBoxes, o.hw.instances, o.hw.blasBuiltLastFrame,
-                   static_cast<double>(o.hw.bytes) / kMiB);
+                   static_cast<double>(o.hw.bytes) / kMiB, static_cast<double>(o.hw.deviceLocalBytes) / kMiB,
+                   static_cast<double>(o.hw.hostVisibleBytes) / kMiB);
+        text.print(1, row++, DebugText::White,
+                   "hw accel: TLAS %s (updates %llu, builds %llu)  BLAS compacted %llu (-%.1f MB)  prims %llu/%llu boxes",
+                   o.hw.tlasUpdatesLastFrame != 0 ? "update" : "build",
+                   static_cast<unsigned long long>(o.hw.tlasUpdatesTotal),
+                   static_cast<unsigned long long>(o.hw.tlasBuildsTotal),
+                   static_cast<unsigned long long>(o.hw.blasCompactedTotal),
+                   static_cast<double>(o.hw.compactionBytesSaved) / kMiB,
+                   static_cast<unsigned long long>(o.hw.primsUsedBoxes),
+                   static_cast<unsigned long long>(o.hw.primsCapacityBoxes));
     } else if (o.hwAvailable) {
         text.print(1, row++, DebugText::White, "backend: compute traversal (F9: hardware ray queries)");
     } else {
@@ -3564,6 +3599,8 @@ AppOptions parseOptions(int argc, char** argv) {
             opts.brushRadius = parseUnsigned(arg, takeValue(argc, argv, i), 1, 256);
         } else if (std::strcmp(arg, "--edit-budget") == 0) {
             opts.editBudget = parseUnsigned(arg, takeValue(argc, argv, i), 1, 65536);
+        } else if (std::strcmp(arg, "--pool-compact") == 0) {
+            opts.poolCompactMiB = parseUnsigned(arg, takeValue(argc, argv, i), 0, 1024);
         } else if (std::strcmp(arg, "--edit-settle") == 0) {
             opts.editSettleMs = parseUnsigned(arg, takeValue(argc, argv, i), 0, 1000);
         } else if (std::strcmp(arg, "--edit-workers") == 0) {
@@ -3603,6 +3640,8 @@ AppOptions parseOptions(int argc, char** argv) {
                                               kBackendCheckMaxFrames);
         } else if (std::strcmp(arg, "--hw-expect") == 0) {
             opts.hwExpect = parseHwExpect(arg, takeValue(argc, argv, i), opts.hwExpect);
+        } else if (std::strcmp(arg, "--hw-compact-min") == 0) {
+            opts.hwCompactMinKiB = parseUnsigned(arg, takeValue(argc, argv, i), 0, 1048576);
         } else if (std::strcmp(arg, "--stream") == 0) {
             opts.stream = true;
         } else if (std::strcmp(arg, "--stream-bias") == 0) {
@@ -3623,6 +3662,9 @@ AppOptions parseOptions(int argc, char** argv) {
             streamOptionGiven = true;
         } else if (std::strcmp(arg, "--stream-check") == 0) {
             opts.streamCheck = true;
+        } else if (std::strcmp(arg, "--stream-fly") == 0) {
+            opts.streamFly = true;
+            streamOptionGiven = true;
         } else if (std::strcmp(arg, "--stream-exact") == 0) {
             opts.streamExact = true;
             streamOptionGiven = true;
@@ -3652,7 +3694,9 @@ AppOptions parseOptions(int argc, char** argv) {
     }
     if (opts.models) opts.stream = true; // M13: --scene models is streamed (as the terrain)
     if (!opts.stream && streamOptionGiven)
-        usageError("--stream-bias, --stream-distance, --stream-budget, --stream-wait and --stream-exact need --stream");
+        usageError("--stream-bias, --stream-distance, --stream-budget, --stream-wait, --stream-fly and --stream-exact need --stream");
+    if (opts.streamFly && opts.poolCompactMiB == 0)
+        usageError("--stream-fly checks the pool compaction: it cannot be combined with --pool-compact 0");
     if (opts.streamWait && opts.streamCheck)
         usageError("--stream-wait cannot be combined with --stream-check (it settles at its own frames)");
     if (opts.streamWait && opts.coarseCheck)
@@ -4581,6 +4625,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     VoxelRenderer renderer(context, allocator, heap, pipelines, deletions, kFramesInFlight);
     // M11: --backend-check and a check run with --backend hw need hardware ray tracing; without it
     // they skip (exit code 77). Other runs warn and render with compute (see hwOn below).
+    if (options.hwCompactMinKiB != AppOptions::kHwCompactDefault) renderer.setHwCompactMinKiB(options.hwCompactMinKiB);
     const bool hwAvailable = renderer.hardwareRtAvailable();
     const bool hwRequired = options.backendCheck != 0 ||
                             (options.checkRun && options.backend == BackendOption::Hardware);
@@ -4845,6 +4890,15 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                     static_cast<double>(s.retainedBytes) / kMiB, static_cast<unsigned long long>(s.generated),
                     static_cast<unsigned long long>(s.contentVoxels), static_cast<double>(gpuScene.bytes()) / kMiB,
                     static_cast<double>(s.gpuBytes) / kMiB, static_cast<double>(s.budget.bytes) / kMiB);
+        TV_LOG_INFO("stream pool: free %.2f MiB of reserved %.2f MiB; compaction moved %.2f MiB; capacity %.1f MiB",
+                    static_cast<double>(s.freeBytes) / kMiB, static_cast<double>(s.reservedBytes) / kMiB,
+                    static_cast<double>(s.compactMovedBytes) / kMiB, static_cast<double>(s.capacityBytes) / kMiB);
+        TV_LOG_INFO("stream pool: used %.2f MiB, at size classes %.2f MiB (power-of-two classes would be %.2f MiB); "
+                    "%.3f MiB per million content voxels",
+                    static_cast<double>(s.usedBytes) / kMiB, static_cast<double>(s.gpuBytes) / kMiB,
+                    static_cast<double>(s.pow2Bytes) / kMiB,
+                    s.contentVoxels != 0 ? static_cast<double>(s.gpuBytes) / kMiB / (static_cast<double>(s.contentVoxels) * 1e-6)
+                                         : 0.0);
         TV_LOG_INFO("stream memory per tier (MiB): Full %.2f  L2 %.2f  L3 %.2f  L4 %.2f; reserved %.1f MiB",
                     static_cast<double>(s.tierBytes[1]) / kMiB, static_cast<double>(s.tierBytes[2]) / kMiB,
                     static_cast<double>(s.tierBytes[3]) / kMiB, static_cast<double>(s.tierBytes[4]) / kMiB,
@@ -4906,7 +4960,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
     const bool scripted = referencing || temporalChecking || denoiseChecking || taaChecking ||
                           cacheChecking || stabilityChecking || lodChecking || editChecking ||
                           objectChecking || physicsChecking || waterChecking || backendChecking ||
-                          streamChecking || benchmarking;
+                          streamChecking || options.streamFly || benchmarking;
     // --backend-check spawns them too (still, so both backends see the same objects).
     // M13: --model-objects are object slots too (after the demo objects), so they are on whenever the
     // demo objects are.
@@ -5237,7 +5291,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         }
         // --stream-check: the camera flies along +x from its start to the final position at frame
         // kStreamFinalFrame (frame 0 is at the start).
-        if (streamChecking) {
+        if (streamChecking || options.streamFly) {
             const float t = static_cast<float>(std::min<uint64_t>(frameNumber, kStreamFinalFrame)) /
                             static_cast<float>(kStreamFinalFrame);
             camera.position = streamStart + streamDirection * (streamLength * t);
@@ -5431,6 +5485,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             commitOptions.maxChunks = streaming ? options.streamBudget + (hudPending > 0 ? options.editBudget : 0)
                                                 : options.editBudget;
             commitOptions.now = std::chrono::duration<double>(now - startTime).count();
+            commitOptions.compactBytes = uint64_t(options.poolCompactMiB) << 20;
             commitOptions.settleSeconds = options.editSettleMs * 0.001;
             // --physics-check: every commit completes, so the last frame's world is clean. A frame whose
             // step baked a body waits too: the baked voxels show in the frame the body disappears.
@@ -5454,7 +5509,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             record.valid = commit.needsUpload() || commit.lightsChanged;
             record.chunksRebuilt = commit.chunksRebuilt;
             record.chunksPending = commit.chunksPending;
-            record.commitMs = std::chrono::duration<double, std::milli>(updateStart - commitStart).count();
+            record.compactMs = commit.compactSeconds * 1000.0;
+            record.commitMs = std::chrono::duration<double, std::milli>(updateStart - commitStart).count() -
+                              record.compactMs;
             hudInFlight = commit.chunksInFlight;
             hudPending = commit.chunksPending;
             bool inPlace = true;
@@ -5468,7 +5525,9 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                     gpuScene.upload(voxelWorld, materials, lights, uploader, deletions, frameNumber);
                 }
                 renderer.sceneEdited();
-                record.bytes = commitBytes(commit);
+                const uint64_t totalBytes = commitBytes(commit);
+                record.compactBytes = std::min(commit.compactUploadBytes, totalBytes);
+                record.bytes = totalBytes - record.compactBytes;
                 record.inPlace = inPlace;
                 record.updateMs = std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - updateStart).count();
@@ -5499,7 +5558,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
             }
             if (bench)
                 bench->afterCommit(frameNumber, voxelWorld.dirty(), record.commitMs, record.updateMs,
-                                   record.chunksRebuilt, record.bytes);
+                                   record.chunksRebuilt, record.bytes, record.compactBytes, record.compactMs);
             // --edit-check: the frames of the current edit accumulate; the edit settles when the
             // world is clean (or after kEditCheckMaxSettle frames, which fails the check).
             if (editChecking && editWaiting) {
@@ -6001,6 +6060,7 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         // The drain: every dirty chunk rebuilt and integrated (the device is idle, so none is in flight).
         voxel::CommitOptions drain;
         drain.wait = true;
+        drain.compactBytes = 0; // the check expects the drain to change nothing
         const voxel::CommitResult drained = voxelWorld.commit(drain);
         // M11: keep the hardware scene in step (no frame follows); deferred while compute runs.
         if (hwActiveAt(frameNumber)) {
@@ -6089,6 +6149,42 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
         }
     }
 
+    // --stream-fly (M14d), after the verified frame (the GPU copy is not used any more): one waiting commit
+    // with a large compaction budget. Each pool must then be within its contract (free bytes at most 25 % of
+    // its extent, or under its threshold), and if the pools were above the trigger before it, blocks must
+    // have moved (during the fly or in this commit). A fly that never needed compaction passes: the
+    // in-place updates were exercised by the verified frame whenever blocks did move.
+    if (options.streamFly && streaming) {
+        logStreamState("fly end", 0.0);
+        const auto contract = [](const voxel::World::StreamStats& s) {
+            for (const auto& a : s.arenas)
+                if (a.freeBytes * 4 > a.extentBytes && a.freeBytes > a.thresholdBytes) return false;
+            return true;
+        };
+        const voxel::World::StreamStats pre = voxelWorld.streamStats();
+        voxel::CommitOptions finalCommit;
+        finalCommit.wait = true;
+        finalCommit.compactBytes = kStreamFlyFinalCompactBytes;
+        voxelWorld.commit(finalCommit);
+        const voxel::World::StreamStats post = voxelWorld.streamStats();
+        TV_LOG_INFO("stream-fly: pools before the final commit %s the contract; moved %.2f MiB in all (%.2f MiB in the final "
+                    "commit); free %.2f MiB of extent %.2f MiB, reserved %.1f MiB, capacity %.1f MiB",
+                    contract(pre) ? "within" : "above", static_cast<double>(post.compactMovedBytes) / kMiB,
+                    static_cast<double>(post.compactMovedBytes - pre.compactMovedBytes) / kMiB,
+                    static_cast<double>(post.freeBytes) / kMiB,
+                    static_cast<double>(post.arenas[0].extentBytes + post.arenas[1].extentBytes +
+                                        post.arenas[2].extentBytes) / kMiB,
+                    static_cast<double>(post.reservedBytes) / kMiB, static_cast<double>(post.capacityBytes) / kMiB);
+        if (!contract(post)) {
+            TV_LOG_ERROR("stream-fly: a pool is above its free-space contract after the final compaction");
+            runFailed = true;
+        }
+        if (!contract(pre) && post.compactMovedBytes == 0) {
+            TV_LOG_ERROR("stream-fly: the pools were above the compaction trigger but no block ever moved");
+            runFailed = true;
+        }
+    }
+
     // M11 --backend-check: compute frame against hardware frame (the hardware frame's verify ran above).
     if (backendChecking) {
         if (!backendRecord.recorded || !lastFrameRecorded) {
@@ -6140,6 +6236,40 @@ static void runScoped(const AppOptions& options, ImportedContent& imported, bool
                 runFailed = true;
             }
         }
+        if ((options.hwExpect & kHwExpectUpdates) != 0) {
+            // The TLAS is refitted while its instance list is unchanged, and a full BUILD is forced every
+            // 64 updates of a slot: a run that expects updates must see both.
+            if (hw.tlasUpdatesTotal == 0) {
+                TV_LOG_ERROR("hw: --hw-expect updates: no TLAS update was recorded");
+                runFailed = true;
+            }
+            if (hw.tlasPeriodicRebuildsTotal == 0) {
+                TV_LOG_ERROR("hw: --hw-expect updates: %llu updates but no periodic rebuild (every 64 per slot)",
+                             static_cast<unsigned long long>(hw.tlasUpdatesTotal));
+                runFailed = true;
+            }
+        }
+        if ((options.hwExpect & kHwExpectCompaction) != 0) {
+            if (hw.blasCompactedTotal == 0) {
+                TV_LOG_ERROR("hw: --hw-expect compaction: no BLAS was compacted (%llu BLAS built)",
+                             static_cast<unsigned long long>(hw.blasBuiltTotal));
+                runFailed = true;
+            }
+        }
+        TV_LOG_INFO("hw accel: TLAS updates %llu, builds %llu (%llu periodic), static frames %llu; BLAS built %llu, compacted %llu, saved %llu bytes; "
+                    "device %llu bytes, host %llu bytes (staging of the last frame %llu), prims %llu/%llu boxes, fine boxes %u, coarse boxes %u",
+                    static_cast<unsigned long long>(hw.tlasUpdatesTotal),
+                    static_cast<unsigned long long>(hw.tlasBuildsTotal),
+                    static_cast<unsigned long long>(hw.tlasPeriodicRebuildsTotal),
+                    static_cast<unsigned long long>(hw.tlasStaticFramesTotal),
+                    static_cast<unsigned long long>(hw.blasBuiltTotal),
+                    static_cast<unsigned long long>(hw.blasCompactedTotal),
+                    static_cast<unsigned long long>(hw.compactionBytesSaved),
+                    static_cast<unsigned long long>(hw.deviceLocalBytes),
+                    static_cast<unsigned long long>(hw.hostVisibleBytes),
+                    static_cast<unsigned long long>(hw.stagingBytes),
+                    static_cast<unsigned long long>(hw.primsUsedBoxes),
+                    static_cast<unsigned long long>(hw.primsCapacityBoxes), hw.fineBoxes, hw.coarseBoxes);
         TV_LOG_INFO("hw: last frame %s; chunk BLASes %u, coarse boxes %u, instances %u; verified hits: "
                     "%llu in cells larger than 16, %llu on objects",
                     lastHardware ? "hardware" : "compute", hw.chunkBlases, hw.coarseBoxes, hw.instances,

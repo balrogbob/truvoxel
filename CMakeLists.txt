@@ -296,10 +296,12 @@ if(BUILD_TESTING)
         tests/physics_islands_test.cpp
         tests/water_surface_test.cpp
         tests/hw_boxes_test.cpp
+        tests/hw_ranges_test.cpp
         tests/truncate_test.cpp
         tests/stream_test.cpp
         tests/stream_budget_test.cpp
         tests/world_stream_test.cpp
+        tests/world_compact_test.cpp
         tests/coarse_gen_test.cpp
         tests/terrain_coarse_test.cpp
         tests/water_sim_test.cpp
@@ -503,6 +505,16 @@ if(BUILD_TESTING)
              --scene terrain --scene-size 256 --pt-reference 64)
     add_test(NAME gpu_edit_check_hw COMMAND truvoxel --backend hw --render-size 240x135 --validation
              --scene terrain --scene-size 512 --edit-check)
+    # M14d hardware scene memory: moving objects keep the instance list stable (TLAS refit, the
+    # periodic rebuild after 64 updates of a slot), the streamed chunks rebuild BLASes that are then
+    # compacted, prims ranges are written on the GPU; the verified frame must still be exact. The
+    # run fails (exit code) unless updates, the periodic rebuild and compactions happened
+    # (--hw-expect); the log line "hw accel:" has the totals.
+    add_test(NAME gpu_hw_accel COMMAND truvoxel --backend hw --verify --scene terrain --scene-size 1024
+             --stream --objects 8 --render-size 96x54 --validation --frames 200
+             --hw-compact-min 0 --hw-expect objects,updates,compaction)
+    set_tests_properties(gpu_hw_accel PROPERTIES LABELS gpu TIMEOUT 300 SKIP_RETURN_CODE 77
+                         FAIL_REGULAR_EXPRESSION "validation: [1-9][0-9]* error")
     set_tests_properties(gpu_verify_hw gpu_verify_hw_objects
                          PROPERTIES LABELS gpu TIMEOUT 120 SKIP_RETURN_CODE 77)
     set_tests_properties(gpu_verify_hw_lod gpu_backend_check gpu_backend_check_lod_objects
@@ -740,6 +752,19 @@ if(BUILD_TESTING)
         FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
     set_tests_properties(gpu_stream_memory_hw PROPERTIES LABELS gpu TIMEOUT 600 SKIP_RETURN_CODE 77
         FAIL_REGULAR_EXPRESSION "stream memory: the settled world;verify: FAILED;\\[error\\]")
+
+    # M14d pool compaction (world.hpp "Compaction"): a fly along the terrain (--stream-fly: 41 frames of camera
+    # motion with non-waiting commits, chunks stream in and out, the node/attribute/record pools compact in
+    # place and the GPU copy follows by range uploads or a resized array), then --verify: the GPU traversal of the
+    # last frame equals the CPU's on the world as the fly left it, validation clean. After the verified frame one
+    # waiting commit with a large compaction budget runs; the run fails if a pool is then above its contract (free
+    # bytes over 25 % of its extent and over its threshold), or if the pools were above the trigger and no block
+    # ever moved. Compute backend only: the compaction does not depend on the backend (both read the same buffers,
+    # and the hardware boxes are position based).
+    add_test(NAME gpu_stream_compact COMMAND truvoxel --scene terrain --scene-size 4096 --stream --stream-bias 0.5
+             --stream-fly --camera 32768,30700,31000,0,-20 --verify --frames 48 --render-size 96x54 --validation)
+    set_tests_properties(gpu_stream_compact PROPERTIES LABELS gpu TIMEOUT 600
+        FAIL_REGULAR_EXPRESSION "verify: FAILED;\\[error\\]")
 
     # M14c ReSTIR DI (docs/PLAN.md section 4.4, "ReSTIR DI (M14c)" in src/render/pt_common.hpp): --restir ris
     # on the many-light `lamps` scene (1024 single-voxel emitters) against the CPU reference's ris estimator

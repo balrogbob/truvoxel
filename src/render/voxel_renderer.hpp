@@ -315,6 +315,8 @@ public:
     void hwChunksChanged(voxel::TreeView tree, uint32_t rootLevel, std::span<const ivec3> chunks);
     // Stats of the hardware scene (zeros when unavailable); backend of the last addPasses.
     HwSceneStats hwStats() const;
+    // HwScene::setCompactMinKiB (no-op without ray tracing).
+    void setHwCompactMinKiB(uint32_t kib);
     TraceBackend lastBackend() const { return m_lastBackend; }
 
     // Declares this frame's passes (see top of file) into `graph`, writing the shaded image

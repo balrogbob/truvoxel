@@ -31,8 +31,10 @@
 //      became dirty, ties by chunk coordinate z, y, x); the rest stay dirty for later
 //      commits. maxChunks == 0 = no limit.
 //   2. Each rebuilt dirty chunk: its block is written anew (compact order) into a block of
-//      the flat arrays (the old block is reused if the new one fits, otherwise freed and a
-//      new one allocated); an emptied chunk frees its blocks and leaves the top region.
+//      the flat arrays (the old block is kept if the new content fits its class; a block more
+//      than 1.5 times the size the content needs is cut down in place and its tail freed;
+//      otherwise it is freed and a new one allocated); an emptied chunk frees its blocks and
+//      leaves the top region.
 //   3. If the set of non-empty chunks changed, the top region is rebuilt whole; otherwise
 //      only the rebuilt chunk roots are rewritten (mask, childBase).
 //   4. LOD: for each rebuilt or LOD-dirty chunk, LodBuilder::subtree over its root writes
@@ -44,16 +46,59 @@
 //      revisited). Equal to buildLod(view(), materials) up to the placement of records.
 //   5. Light: if any rebuilt chunk changed which voxels are emissive (before or after),
 //      CommitResult::lightsChanged is set (the caller rebuilds its light list).
-// Allocation: blocks come from size classes (powers of two, in elements) of each flat array,
-// with per-class free lists and a high-water mark; the top region and its records sit at
-// the start of their arrays with spare capacity. The arrays' sizes (highWater) only grow
-// within a commit; when an array would exceed its capacity, its capacity grows (x1.5,
-// rounded up to a size class) and CommitResult::grown is set (the caller reallocates its
-// GPU buffer and uploads that array whole). compact() re-lays everything out with no free
-// blocks (size-class padding inside blocks and the top region's spare slots hold stale data
-// that nothing reads), with spare capacity (size * 1.25 or 4 typical chunk blocks more,
-// whichever is larger, rounded up to a power of two) so ordinary edits after it do not grow
-// an array.
+// Allocation: each flat array has an arena over [base, highWater): blocks of whole size classes and free
+// extents, in address order, tile it without gaps. A block of n elements has the size of the smallest
+// class >= n (poolBlockSize): exact for n <= 8 (1, 2, 4, 8), above that four per octave, 2^k * {1, 1.25,
+// 1.5, 1.75} for k >= 3 (8, 10, 12, 14, 16, 20, 24, 28, 32, 40, ...), so the padding is at most 25 % (about
+// 12 % on average). Free space is a coalescing set of extents (a freed block merges with the free extents
+// next to it; an extent that reaches the high water lowers it), kept by position and by length. An
+// allocation takes the free extent of the least length >= its size (the lowest on ties), splits it and
+// leaves the rest free; with none it grows the high water. The top region and its records sit at the start
+// of their arrays with spare capacity. When an array would exceed its capacity, its capacity grows (x1.5,
+// rounded up to a power of two) and CommitResult::nodesGrown/attrsGrown/lodRecordsGrown ("resized") is set
+// (the caller reallocates its GPU buffer and uploads that array whole). compact() re-lays everything out
+// with no free extents (size-class padding inside blocks and the top region's spare slots hold stale data
+// that nothing reads), with spare capacity (size * 1.25 or 4 typical chunk blocks more, whichever is
+// larger, rounded up to a power of two) so ordinary edits after it do not grow an array.
+//
+// Compaction (M14d; CommitOptions::compactBytes, commit step 6). A streaming world churns chunks
+// between tiers, so free extents pile up between the blocks; without compaction the high water never falls
+// and the GPU buffers never shrink. After the commit's integration (never after a full re-layout, which
+// is tight), per array (nodes with lodNodes, attrs, lod records):
+//   - It is compacted while its free elements exceed 25 % of its extent (hw - base) and also a minimum:
+//     the larger of 1 MiB and 8 typical blocks (the mean class size of its live blocks).
+//   - A step looks at the 32 live blocks with the highest `first`, highest first, and moves the first that
+//     can: its `used` elements go into the lowest-addressed free extent below it that holds
+//     poolBlockSize(used) elements, as a block of exactly that size (excess padding is dropped; nothing
+//     moves into a larger class); the rest of the extent stays free. If none of the 32 has such an extent
+//     (every hole below is smaller than the blocks above it), the first with a free extent directly below it
+//     slides down to the start of that extent (the copy overlaps the old block), which moves the hole up. The
+//     old space is freed, merged with its free neighbours, and hw falls if it was at the top. The chunk's
+//     stream accounting is refreshed.
+//   - Everything that points into the moved block is rebased: for a node block the childBase of its
+//     internal nodes (levels >= 2, not truncated) and of the chunk root's top node, and the parallel
+//     lodNodes; for an attribute block the childBase of the chunk's level-1 nodes (each listed alone);
+//     for a record block the recordBase of the chunk's NodeLods (the block's lodNodes and the chunk root's,
+//     whose NodeLod is in the top region). The moved and rebased ranges are listed in CommitResult like a
+//     rebuilt chunk's, so the caller uploads them in place. Voxels do not change: chunksChanged does not
+//     list moved chunks.
+//   - The budget counts upload bytes: a step charges its moved elements (times their element bytes) plus
+//     the rebased entries it lists. A step is taken while it fits in what is left of compactBytes; the
+//     first step of a commit may take up to twice compactBytes (one block), so a block larger than the
+//     budget still moves. CommitResult::compactUploadBytes is the total charged (an edit's ranges that
+//     overlap a compaction's merge, so the commit's real upload can be less). The three arrays take turns;
+//     at most 1024 steps per commit. Chunks with a job in flight move like others: jobs carry
+//     chunk-local indices and results are placed into the chunk's current blocks at integrate time.
+// Ranges beyond an array's high water (written and then moved or freed in the same commit) are dropped
+// from CommitResult. validate() checks the arenas: live blocks and free extents tile [base, hw), free
+// extents are coalesced, indexes agree.
+// Shrinking. After compaction, an array whose high water is below 25 % of its capacity is resized to
+// compact()'s capacity rule (above; the typical block is the mean live block), if that saves at least 25 %
+// of the capacity and CommitOptions::shrinkMinBytes (8 MiB) and the array was not resized (grown or
+// shrunk) in the last 400 commits and, when commits carry a time (CommitOptions::now > 0), the last 10
+// seconds. The *Grown flag is set and the caller uploads the array whole into a buffer of the new (smaller)
+// capacity. compactBytes == 0 turns compaction and shrinking off (the high water then falls only when the
+// block at the top is freed, and at compact()).
 //
 // Background workers (rebuilds off the main thread). The heavy part of a chunk rebuild
 // (packing its block and building its LOD) runs on a pool of worker threads:
@@ -159,6 +204,12 @@ struct CommitOptions {
     double settleSeconds = 0.0;      // settle window; 0 = rebuild at the next commit
     uint32_t settleMaxExtraEdits = 2;
     bool wait = false;               // drain: rebuild and integrate every dirty chunk now
+    uint64_t compactBytes = uint64_t(2) << 20; // M14d: most bytes the incremental compaction adds to a
+                                     // commit's in-place uploads (moved blocks and rebased entries; the first
+                                     // step may take up to twice that); 0 = no compaction or shrinking (see
+                                     // "Compaction" above). Default 2 MiB: with the 16 MiB update staging
+                                     // buffer, a typical edit still goes in place
+    uint64_t shrinkMinBytes = uint64_t(8) << 20; // M14d: an array is shrunk only if that saves this much
     uint32_t waitBatch = 0;          // M14d: with wait, submit at most this many jobs at a time and
                                      // integrate them before the next batch (bounds the memory of a big
                                      // settle: queued jobs and finished results); 0 = all at once
@@ -178,10 +229,16 @@ struct CommitResult {
     std::vector<ElementRange> attrs;
     std::vector<ElementRange> lodNodes;
     std::vector<ElementRange> lodRecords;
-    // Arrays whose capacity grew: upload that array whole into a new buffer.
+    // Arrays whose capacity changed (grew, or M14d shrank: "resized"): upload that array whole into a
+    // new buffer of world.*Capacity().
     bool nodesGrown = false;
     bool attrsGrown = false;
     bool lodRecordsGrown = false; // lodNodes grow with nodes (same length)
+    // M14d: what the incremental compaction of this commit added to the ranges above (bytes charged to
+    // its budget: moved blocks and rebased entries) and its CPU time; for benchmarks to tell it from an
+    // edit's upload.
+    uint64_t compactUploadBytes = 0;
+    double compactSeconds = 0.0;
     bool lightsChanged = false;
     // M11: min corners of the chunks whose voxels this commit integrated (the dirty chunks
     // rebuilt, emptied chunks included, and (M12) chunks whose tier changed; not
@@ -203,6 +260,10 @@ struct CommitResult {
     // re-lay them out without listing ranges; the caller then uploads the grown arrays whole).
     bool needsUpload() const { return changed() || nodesGrown || attrsGrown || lodRecordsGrown; }
 };
+
+// The block size (elements) the pools give a block of n elements: the smallest class >= n (see
+// "Allocation"); 0 for n == 0. At most 1.25 n for n > 8, n rounded up to a power of two below.
+uint32_t poolBlockSize(uint32_t n);
 
 class World {
 public:
@@ -277,13 +338,26 @@ public:
         uint64_t contentVoxels = 0;   // solid voxels of the full content of every committed
                                       // chunk, whatever its tier (the world's size)
         // M14d: GPU scene bytes of the committed chunks (nodes with their LOD, attributes, LOD
-        // records, each block at its arena size class, i.e. rounded up to a power of two; what the
-        // stream budget counts), in total and per tier (index = ChunkTier), and
+        // records, each block at its arena size class, i.e. rounded up to the pool's classes, four per
+        // octave; what the stream budget counts), in total and per tier (index = ChunkTier), and
         // the arenas' reserved extent (high water: the used bytes plus the free blocks between).
         uint64_t gpuBytes = 0;
         uint64_t tierBytes[5] = {};
         uint64_t reservedBytes = 0;
         uint64_t capacityBytes = 0; // the flat arrays' allocated capacity (power-of-two spare included)
+        // M14d compaction: bytes of blocks moved since construction, the free bytes between the blocks
+        // (all arrays), and per array (0 nodes with lodNodes, 1 attrs, 2 lod records) the extent
+        // (hw - base), its free bytes, the compaction threshold (free bytes above it, and above 25 % of
+        // the extent, start a compaction) and the capacity.
+        uint64_t compactMovedBytes = 0;
+        uint64_t usedBytes = 0; // the committed blocks' elements in use (gpuBytes without class padding)
+        uint64_t pow2Bytes = 0; // what gpuBytes would be with power-of-two classes (the pools' rule before M14d)
+        uint64_t freeBytes = 0;
+        struct ArenaStats {
+            uint64_t extentBytes = 0, freeBytes = 0, thresholdBytes = 0, capacityBytes = 0;
+            uint64_t movedBytes = 0; // bytes of blocks the compaction moved in this array since construction
+        };
+        ArenaStats arenas[3] = {};
         StreamBudgetReport budget; // the last report given to setBudgetReport
     };
     StreamStats streamStats() const; // O(1) (counters kept by commit)
